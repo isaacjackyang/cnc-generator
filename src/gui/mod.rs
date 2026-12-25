@@ -1,0 +1,956 @@
+//! Graphical user interface (egui): choices with pictures, 3D preview with the moving carriage, dimensions and parts list.
+
+mod editor;
+mod icons;
+mod view3d;
+mod window;
+
+use crate::agent;
+use crate::export::{What, export};
+use crate::geom::plain;
+use crate::machine::{Machine, Spec};
+use crate::model::{Model, TOLERANCE};
+use crate::params::*;
+use crate::render::{Scene, View, encode_png};
+use crate::table::Table;
+use crate::xyz::Xyz;
+use eframe::egui::{self, Align2, Color32, FontData, FontFamily, FontId, RichText, Stroke, vec2};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+use view3d::View3D;
+
+pub use window::run;
+
+/// Start-up options.
+#[derive(Default)]
+pub struct Options {
+    /// Spec to open.
+    pub spec: Option<Spec>,
+    /// Save a picture of the window to this PNG file once the machine is shown, then quit.
+    pub screenshot: Option<PathBuf>,
+}
+
+/// Machine of a version of the parameters, with its picture, and how many seconds it took.
+struct Built {
+    version: u64,
+    result: Result<(Arc<Machine>, Scene), String>,
+    seconds: f64,
+}
+
+/// The result of `f` and its duration in seconds. A defect of the program is reported instead of leaving the window waiting forever.
+fn timed<T>(f: impl FnOnce() -> Result<T, String>) -> (Result<T, String>, f64) {
+    let t0 = Instant::now();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    (result.unwrap_or_else(|_| Err("內部錯誤 (internal error)".into())), t0.elapsed().as_secs_f64())
+}
+
+/// What waits for an answer, because it throws away parameters that have not been saved.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Close,
+    Open,
+    Example(Example),
+    TableExample(TableExample),
+    XyzExample(XyzExample),
+}
+
+/// What the window works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Axis,
+    Table,
+    Xyz,
+}
+
+impl Page {
+    const ALL: [Page; 3] = [Page::Axis, Page::Table, Page::Xyz];
+
+    fn of(m: &Machine) -> Page {
+        match m {
+            Machine::Axis(_) => Page::Axis,
+            Machine::Table(_) => Page::Table,
+            Machine::Xyz(_) => Page::Xyz,
+        }
+    }
+}
+
+/// Seconds from one end of the travel to the other in the animation.
+const WAY_SECONDS: f64 = 3.0;
+
+const ACCENT: Color32 = Color32::from_rgb(25, 105, 200);
+const WARN: Color32 = Color32::from_rgb(176, 110, 0);
+const ERR: Color32 = Color32::from_rgb(200, 30, 30);
+const OK: Color32 = Color32::from_rgb(20, 130, 60);
+
+pub struct App {
+    ctx: egui::Context,
+    page: Page,
+    axis: AxisSpec,
+    table: TableSpec,
+    xyz: XyzSpec,
+    /// Axis of the table whose parameters are shown, see `Machine::nth`.
+    chosen: usize,
+    /// The user has changed the parameters of the page since they were saved or opened.
+    edited: [bool; 3],
+    /// Question about them that is on screen.
+    asked: Option<Step>,
+    /// The user wants to close the window without saving them.
+    careless: bool,
+    version: u64,
+    /// The version for which a build was started.
+    requested: u64,
+    building: bool,
+    /// The version whose parts are checked for clashes in the background.
+    checked: Arc<AtomicU64>,
+    /// Files that are being written.
+    writing: Option<mpsc::Receiver<Result<String, String>>>,
+    changed_at: Option<Instant>,
+    /// The machine that is shown, perhaps the last valid one.
+    model: Option<Arc<Machine>>,
+    error: Option<String>,
+    build_secs: f64,
+    tx: mpsc::Sender<Built>,
+    rx: mpsc::Receiver<Built>,
+    view: View3D,
+    /// What decides how large the machine is that the camera looks at.
+    looked_at: Option<String>,
+    /// Places of the carriages from -1 (left, front, below) to 1 (right, back, above), and where they go.
+    pos: [f64; 3],
+    forward: [bool; 3],
+    playing: bool,
+    status: String,
+    status_err: bool,
+    screenshot: Option<PathBuf>,
+    /// Whether the picture of the window could be saved, as soon as this is known.
+    shot: Option<Result<(), String>>,
+    settled_frames: u32,
+}
+
+/// Fonts for Traditional Chinese in the order of preference.
+const FONTS: [&str; 7] = [
+    "msjh.ttc",
+    "msyh.ttc",
+    "mingliu.ttc",
+    "kaiu.ttf",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+];
+
+/// The fonts of egui have no Chinese characters: one of the system comes first.
+fn fonts() -> egui::FontDefinitions {
+    static SYSTEM: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+    let system = SYSTEM.get_or_init(|| {
+        let folder = PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts");
+        // an absolute path replaces the folder
+        FONTS.iter().find_map(|name| std::fs::read(folder.join(name)).ok()).map(|data| Arc::new(FontData::from_owned(data)))
+    });
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(font) = system {
+        fonts.font_data.insert("system".into(), font.clone());
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system".into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push("system".into());
+    }
+    fonts
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, opts: Options) -> Self {
+        let mut app = App::closed(opts);
+        app.attach(ctx);
+        app
+    }
+
+    /// Everything but a window.
+    fn closed(opts: Options) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (mut axis, mut table, mut xyz, mut page) = (AxisSpec::default(), TableSpec::default(), XyzSpec::default(), Page::Axis);
+        match opts.spec {
+            Some(Spec::Axis(s)) => axis = s,
+            Some(Spec::Table(s)) => (table, page) = (*s, Page::Table),
+            Some(Spec::Xyz(s)) => (xyz, page) = (*s, Page::Xyz),
+            None => {}
+        }
+        App {
+            ctx: egui::Context::default(),
+            page,
+            axis,
+            table,
+            xyz,
+            chosen: 0,
+            edited: [false; 3],
+            asked: None,
+            careless: false,
+            version: 1,
+            requested: 0,
+            building: false,
+            checked: Arc::default(),
+            writing: None,
+            changed_at: None,
+            model: None,
+            error: None,
+            build_secs: 0.0,
+            tx,
+            rx,
+            view: View3D::default(),
+            looked_at: None,
+            pos: [0.0; 3],
+            forward: [true; 3],
+            playing: false,
+            status: "就緒。在左邊選擇底座、導軌、傳動與馬達位置。".into(),
+            status_err: false,
+            screenshot: opts.screenshot,
+            shot: None,
+            settled_frames: 0,
+        }
+    }
+
+    /// Goes on in the window of `ctx`.
+    fn attach(&mut self, ctx: &egui::Context) {
+        ctx.set_theme(egui::Theme::Light);
+        ctx.set_fonts(fonts());
+        self.ctx = ctx.clone();
+        self.view.forget_picture();
+        self.settled_frames = 0;
+    }
+
+    /// Parameters of the single axis.
+    pub fn spec(&self) -> &AxisSpec {
+        &self.axis
+    }
+    pub fn table_spec(&self) -> &TableSpec {
+        &self.table
+    }
+    pub fn xyz_spec(&self) -> &XyzSpec {
+        &self.xyz
+    }
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// Parameters of the page that is shown.
+    fn current(&self) -> Spec {
+        match self.page {
+            Page::Axis => Spec::Axis(self.axis.clone()),
+            Page::Table => Spec::Table(Box::new(self.table.clone())),
+            Page::Xyz => Spec::Xyz(Box::new(self.xyz.clone())),
+        }
+    }
+
+    pub fn set_spec(&mut self, spec: Spec) {
+        match spec {
+            Spec::Axis(s) => (self.axis, self.page) = (s, Page::Axis),
+            Spec::Table(s) => (self.table, self.page) = (*s, Page::Table),
+            Spec::Xyz(s) => (self.xyz, self.page) = (*s, Page::Xyz),
+        }
+        self.edited[self.page as usize] = false;
+        self.on_change();
+    }
+
+    /// Shows another page. The parameters of all are kept.
+    pub fn turn_to(&mut self, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.on_change();
+        }
+    }
+
+    /// The machine for the current parameters, as soon as it is there.
+    pub fn machine(&self) -> Option<&Arc<Machine>> {
+        self.model.as_ref().filter(|_| self.settled() && self.error.is_none())
+    }
+    /// The same if it is a single axis, a table, or a machine with three axes.
+    pub fn model(&self) -> Option<&Model> {
+        self.machine().and_then(|m| m.axis())
+    }
+    pub fn table(&self) -> Option<&Table> {
+        self.machine().and_then(|m| m.table())
+    }
+    pub fn three(&self) -> Option<&Xyz> {
+        self.machine().and_then(|m| m.xyz())
+    }
+
+    /// The machine that is shown if it belongs to this page; it may be older than the parameters.
+    fn shown(&self) -> Option<&Arc<Machine>> {
+        self.model.as_ref().filter(|m| Page::of(m) == self.page)
+    }
+
+    /// True when the axis (or the error) for the current parameters is on screen.
+    pub fn settled(&self) -> bool {
+        !self.building && self.requested == self.version
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn on_change(&mut self) {
+        self.version += 1;
+        self.changed_at = Some(Instant::now());
+    }
+
+    fn poll(&mut self) {
+        if let Some(done) = self.writing.as_ref().and_then(|w| w.try_recv().ok()) {
+            self.writing = None;
+            match done {
+                Ok(text) => self.set_status(text, false),
+                Err(e) => self.set_status(format!("無法輸出: {e}"), true),
+            }
+        }
+        while let Ok(done) = self.rx.try_recv() {
+            self.building = false;
+            if done.version != self.version {
+                continue;
+            }
+            match done.result {
+                Ok((model, scene)) => {
+                    let of = |s: &AxisSpec| format!("{:?} {:?} {:.0}", s.drive.kind, s.base.kind, s.travel);
+                    let two = |s: &TableSpec, legs: f64| format!("{:?} {:?} {:?} {legs:.0} {} {}", s.kind, (s.x_pose, s.second().1, s.raise), s.y_pose, of(&s.x), of(&s.y));
+                    let what = Some(match &*model {
+                        Machine::Axis(m) => of(&m.spec),
+                        Machine::Table(t) => two(&t.spec, t.dims.legs),
+                        Machine::Xyz(t) => format!("{:?} {:?} {:?} {:.0} {} {}", t.spec.mount, t.spec.stand_zh(), t.spec.stand.place, t.dims.size[2] / 50.0, of(&t.spec.z), two(&t.spec.table, 0.0)),
+                    });
+                    self.view.set_scene(scene, self.looked_at.is_none());
+                    if self.looked_at != what {
+                        self.view.refit();
+                    }
+                    self.looked_at = what;
+                    self.build_secs = done.seconds;
+                    self.model = Some(model);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+    }
+
+    /// Builds the machine of the current parameters in the background.
+    fn schedule(&mut self) {
+        if self.building || self.requested == self.version {
+            return;
+        }
+        let wait = self.changed_at.map_or(Duration::ZERO, |t| Duration::from_millis(150).saturating_sub(t.elapsed()));
+        if !wait.is_zero() {
+            return self.ctx.request_repaint_after(wait);
+        }
+        let (version, spec, tx, ctx) = (self.version, self.current(), self.tx.clone(), self.ctx.clone());
+        self.requested = version;
+        let latest = self.checked.clone();
+        latest.store(version, Ordering::Relaxed);
+        self.building = true;
+        std::thread::spawn(move || {
+            let (result, seconds) = timed(|| {
+                let model = Machine::build(&spec, TOLERANCE)?;
+                let scene = Scene::new(model.parts(), model.items(), model.reach());
+                Ok((Arc::new(model), scene))
+            });
+            let model = result.as_ref().ok().map(|r| r.0.clone());
+            let _ = tx.send(Built { version, result, seconds });
+            ctx.request_repaint();
+            // this takes longer and is only worth it for the last change
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(m) = model.filter(|_| latest.load(Ordering::Relaxed) == version) {
+                let _ = timed(|| Ok(m.clashes().len()));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, err: bool) {
+        self.status = msg.into();
+        self.status_err = err;
+    }
+
+    // ---------------------------------------------------------------- files
+
+    /// Whether parameters would be lost that have not been saved. Closing loses those of all pages.
+    fn at_risk(&self, step: Step) -> bool {
+        match step {
+            // the file may belong to any page
+            Step::Close | Step::Open => self.edited.contains(&true),
+            Step::Example(_) => self.edited[0],
+            Step::TableExample(_) => self.edited[1],
+            Step::XyzExample(_) => self.edited[2],
+        }
+    }
+
+    /// Replaces the parameters, or asks first if the current ones have not been saved.
+    fn replace(&mut self, step: Step) {
+        if self.at_risk(step) { self.asked = Some(step) } else { self.go_on(step) }
+    }
+
+    fn go_on(&mut self, step: Step) {
+        self.asked = None;
+        match step {
+            Step::Open => self.load_spec(),
+            Step::Example(e) => {
+                self.set_spec(Spec::Axis(e.spec()));
+                self.set_status(format!("已載入範例：{}", e.label_zh()), false);
+            }
+            Step::TableExample(e) => {
+                self.set_spec(Spec::Table(Box::new(e.spec())));
+                self.set_status(format!("已載入範例：{}", e.label_zh()), false);
+            }
+            Step::XyzExample(e) => {
+                self.set_spec(Spec::from(e.spec()));
+                self.set_status(format!("已載入範例：{}", e.label_zh()), false);
+            }
+            Step::Close => {
+                self.careless = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn question(&mut self, ctx: &egui::Context) {
+        let Some(step) = self.asked else { return };
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(18);
+        let r = egui::Modal::new(egui::Id::new("unsaved")).frame(frame).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("設定還沒有儲存").size(18.0).strong());
+            ui.add_space(4.0);
+            ui.label(if step == Step::Close { "關閉視窗後，修改過的設定會消失。" } else { "目前的設定會被取代。" });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let save = ui.button(RichText::new("儲存參數…").strong()).clicked();
+                let go = ui.button(if step == Step::Close { "不儲存，直接關閉" } else { "不儲存，繼續" }).clicked();
+                (save, go, ui.button("取消").clicked())
+            })
+            .inner
+        });
+        let (save, go, cancel) = r.inner;
+        if save {
+            // the page with the changes may be another one
+            if let Some(page) = Page::ALL.into_iter().find(|p| self.edited[*p as usize]).filter(|_| !self.edited[self.page as usize]) {
+                self.turn_to(page);
+            }
+            if self.save_spec() && !self.at_risk(step) {
+                self.go_on(step);
+            }
+        } else if go {
+            self.go_on(step);
+        } else if cancel || r.should_close() {
+            self.asked = None;
+        }
+    }
+
+    fn load_spec(&mut self) {
+        let Some(p) = rfd::FileDialog::new().set_title("開啟參數檔").add_filter("CNC 參數 JSON", &["json"]).pick_file() else { return };
+        match agent::read_spec(&p) {
+            Ok(s) => {
+                self.set_spec(s);
+                self.set_status(format!("已載入 {}", p.display()), false);
+            }
+            Err(e) => self.set_status(format!("無法讀取參數檔: {e}"), true),
+        }
+    }
+
+    fn save_spec(&mut self) -> bool {
+        let dialog = rfd::FileDialog::new().set_title("儲存參數檔").add_filter("CNC 參數 JSON", &["json"]).set_file_name(["linear_axis.json", "xy_table.json", "xyz_machine.json"][self.page as usize]);
+        dialog.save_file().is_some_and(|p| self.save_spec_to(&p))
+    }
+
+    /// Writes the parameters to a file. Returns whether this has worked.
+    pub fn save_spec_to(&mut self, p: &Path) -> bool {
+        let written = agent::write_spec(&self.current(), p);
+        match &written {
+            Ok(()) => {
+                self.edited[self.page as usize] = false;
+                self.set_status(format!("已儲存 {}", p.display()), false);
+            }
+            Err(e) => self.set_status(format!("無法儲存: {e}"), true),
+        }
+        written.is_ok()
+    }
+
+    /// Asks for a folder and writes files into it.
+    fn export(&mut self, what: &[What]) {
+        if let Some(folder) = rfd::FileDialog::new().set_title("選擇輸出資料夾").pick_folder() {
+            self.export_to(&folder, what);
+        }
+    }
+
+    /// Writes files in the background. Files of the same names are replaced.
+    pub fn export_to(&mut self, folder: &Path, what: &[What]) {
+        let Some(model) = self.machine().cloned() else { return };
+        let (tx, rx) = mpsc::channel();
+        let (folder, what, ctx) = (folder.to_path_buf(), what.to_vec(), self.ctx.clone());
+        self.writing = Some(rx);
+        self.set_status(format!("正在輸出到 {} …", folder.display()), false);
+        std::thread::spawn(move || {
+            let (files, _) = timed(|| export(&model, &folder, &what));
+            let _ = tx.send(files.map(|f| format!("已輸出 {} 個檔案到 {}", f.len(), folder.display())));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.writing.is_some()
+    }
+
+    pub fn status(&self) -> (&str, bool) {
+        (&self.status, self.status_err)
+    }
+
+    // ---------------------------------------------------------------- panels
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("CNC 產生器").size(20.0).strong());
+            ui.add_space(4.0);
+            let mut page = self.page;
+            editor::switch(ui, &mut page, &[(Page::Axis, "單軸致動器", "一支軸"), (Page::Table, "雙軸平台", "兩個方向：十字型或 H 型"), (Page::Xyz, "三軸平台", "再加上 Z 軸")]);
+            self.turn_to(page);
+            ui.separator();
+            let mut picked = None;
+            egui::ComboBox::from_id_salt("example").selected_text("從範例開始…").width(210.0).show_ui(ui, |ui| {
+                let axis = Example::ALL.iter().map(|e| (e.label_zh(), Step::Example(*e)));
+                let table = TableExample::ALL.iter().map(|e| (e.label_zh(), Step::TableExample(*e)));
+                let xyz = XyzExample::ALL.iter().map(|e| (e.label_zh(), Step::XyzExample(*e)));
+                let all: Vec<(&str, Step)> = match self.page {
+                    Page::Axis => axis.collect(),
+                    Page::Table => table.collect(),
+                    Page::Xyz => xyz.collect(),
+                };
+                for (label, step) in all {
+                    if ui.selectable_label(false, label).clicked() {
+                        picked = Some(step);
+                    }
+                }
+            });
+            if let Some(step) = picked {
+                self.replace(step);
+            }
+            if ui.button("開啟參數…").on_hover_text("載入參數檔 (JSON)").clicked() {
+                self.replace(Step::Open);
+            }
+            if ui.button("儲存參數…").on_hover_text("將目前設定存成參數檔 (JSON)").clicked() {
+                self.save_spec();
+            }
+            ui.separator();
+            ui.add_enabled_ui(self.machine().is_some() && self.writing.is_none(), |ui| {
+                let mut what = None;
+                if ui.button(RichText::new("輸出全部…").strong()).on_hover_text("把 STEP、STL、DXF、BOM 零件表、設計計算書、圖片與參數存到一個資料夾").clicked() {
+                    what = Some(What::ALL.to_vec());
+                }
+                if ui.button("BOM 零件表…").on_hover_text("Excel (xlsx) 與 CSV").clicked() {
+                    what = Some(vec![What::Bom]);
+                }
+                if ui.button("設計計算書…").on_hover_text("Word (docx)：公式、代入數值、檢核總表").clicked() {
+                    what = Some(vec![What::Book]);
+                }
+                ui.menu_button("只輸出… ⏷", |ui| {
+                    for w in What::ALL {
+                        if ui.button(w.label_zh()).clicked() {
+                            what = Some(vec![w]);
+                            ui.close();
+                        }
+                    }
+                });
+                if let Some(w) = what {
+                    self.export(&w);
+                }
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let color = if self.status_err { ERR } else { ui.visuals().text_color() };
+            ui.label(RichText::new(&self.status).color(color));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                if !self.settled() {
+                    ui.label("模型計算中…");
+                    ui.add(egui::Spinner::new());
+                } else if let Some(m) = self.machine() {
+                    let text = format!("✔ 模型就緒：{} 種零件、共 {} 件 · {:.2} s", m.parts().len(), m.items().len(), self.build_secs);
+                    ui.label(RichText::new(text).color(OK));
+                }
+            });
+        });
+    }
+
+    fn view_ui(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("3D 預覽").size(15.0).strong());
+            let views = [
+                ("立體", View::Iso),
+                ("背側", View::IsoBack),
+                ("底側", View::Below),
+                ("前", View::Front),
+                ("後", View::Back),
+                ("左", View::Left),
+                ("右", View::Right),
+                ("上", View::Top),
+            ];
+            for (label, v) in views {
+                if ui.button(label).clicked() {
+                    self.view.look(v);
+                }
+            }
+            ui.checkbox(&mut self.view.show_edges, "邊線");
+        });
+        let half = self.model.as_ref().map_or([0.0; 3], |m| m.reach());
+        let size = vec2(width, ui.available_height() - 4.0 - 28.0 * half.iter().filter(|h| **h > 0.0).count().max(1) as f32);
+        let rect = self.view.ui(ui, size, std::array::from_fn(|k| self.pos[k] * half[k]), self.playing).rect;
+        self.play_bar(ui, half);
+        let painter = ui.painter_at(rect);
+        let weak = ui.visuals().weak_text_color();
+        if self.view.scene().is_some() {
+            let hint = "左鍵旋轉 · 右鍵平移 · 滾輪縮放 · 雙擊重設";
+            painter.text(rect.right_bottom() - vec2(10.0, 8.0), Align2::RIGHT_BOTTOM, hint, FontId::proportional(12.0), weak);
+        }
+        if let Some(e) = self.error() {
+            let stale = if self.view.scene().is_some() { "\n(畫面為上一個有效的模型)" } else { "" };
+            let galley = painter.layout(format!("✖ {e}{stale}"), FontId::proportional(15.0), ERR, rect.width() - 60.0);
+            let r = egui::Rect::from_min_size(rect.left_top() + vec2(16.0, 14.0), galley.size());
+            painter.rect(r.expand(8.0), 6.0, Color32::from_rgb(255, 240, 240), Stroke::new(1.0_f32, ERR), egui::StrokeKind::Middle);
+            painter.galley(r.min, galley, ERR);
+        }
+    }
+
+    /// Moves the carriages.
+    fn play_bar(&mut self, ui: &mut egui::Ui, half: [f64; 3]) {
+        ui.horizontal(|ui| {
+            let label = if self.playing { "⏸ 暫停" } else { "▶ 播放" };
+            if ui.add_sized([76.0, 24.0], egui::Button::new(label)).on_hover_text("讓滑台來回移動").clicked() {
+                self.playing = !self.playing;
+            }
+            let table = half[1] > 0.0;
+            self.slider(ui, 0, half[0], if table { "X 滑台位置" } else { "滑台位置" });
+        });
+        for (k, label) in [(1, "Y 滑台位置"), (2, "Z 滑台高度")] {
+            if half[k] > 0.0 {
+                ui.horizontal(|ui| {
+                    ui.add_space(76.0 + ui.spacing().item_spacing.x);
+                    self.slider(ui, k, half[k], label);
+                });
+            }
+        }
+    }
+
+    fn slider(&mut self, ui: &mut egui::Ui, k: usize, half: f64, label: &str) {
+        let l = ui.label(label);
+        ui.spacing_mut().slider_width = (ui.available_width() - 110.0).clamp(60.0, 620.0);
+        // counted from the left, front or lower end of the travel
+        let mut at = (self.pos[k] + 1.0) * half;
+        let r = ui.add(egui::Slider::new(&mut at, 0.0..=(2.0 * half).max(1e-6)).fixed_decimals(1).suffix(" mm")).labelled_by(l.id);
+        if r.changed() && half > 0.0 {
+            (self.pos[k], self.playing) = ((at / half - 1.0).clamp(-1.0, 1.0), false);
+        }
+    }
+
+    fn animate(&mut self, ctx: &egui::Context) {
+        if self.playing {
+            // a window that was hidden does not jump
+            let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
+            for k in 0..3 {
+                // every carriage has its own pace, so that all get everywhere
+                let way = WAY_SECONDS * [1.0, 1.618, 0.77][k];
+                self.pos[k] += 2.0 * dt / way * if self.forward[k] { 1.0 } else { -1.0 };
+                if self.pos[k].abs() >= 1.0 {
+                    (self.forward[k], self.pos[k]) = (self.pos[k] < 0.0, self.pos[k].clamp(-1.0, 1.0));
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn results_panel(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(ui.available_width());
+        let Some(m) = self.shown().cloned() else { return };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("主要尺寸").size(15.0).strong());
+            if self.error.is_some() {
+                ui.colored_label(WARN, "上一個有效的設計");
+            }
+        });
+        let alone = m.axis().is_some();
+        if let Some(t) = m.table() {
+            pairs(ui, "table", table_sizes(t));
+        }
+        if let Some(t) = m.xyz() {
+            pairs(ui, "xyz", xyz_sizes(t));
+        }
+        if !alone {
+            ui.separator();
+            let two = m.nth(2).is_some();
+            let mut all = vec![(0, if two { "X1 軸 結果" } else { "X 軸 結果" }, if two { "下面前面的軸" } else { "左右移動的軸" })];
+            if two {
+                all.push((2, "X2 軸 結果", "下面後面的軸"));
+            }
+            all.push((1, "Y 軸 結果", "前後移動的軸"));
+            if m.nth(3).is_some() {
+                all.push((3, "Z 軸 結果", "上下移動的軸"));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if all.len() < 4 {
+                    ui.label(RichText::new("單軸").size(15.0).strong());
+                }
+                editor::switch(ui, &mut self.chosen, &all);
+            });
+        }
+        let Some(one) = m.nth(if alone { 0 } else { self.chosen }).or_else(|| m.nth(0)) else { return };
+        let mut sizes = axis_sizes(one);
+        if alone {
+            sizes.push(("總重（不含負載）", format!("{:.2} kg", m.mass())));
+        }
+        // the numbers of several axes need more room than those of an axis
+        let scroll = |ui: &mut egui::Ui| {
+            pairs(ui, "dims", sizes);
+            ui.separator();
+            ui.label(RichText::new("計算").size(15.0).strong());
+            pairs(ui, "calc", axis_numbers(one));
+        };
+        if !alone {
+            egui::ScrollArea::vertical().id_salt("numbers").max_height(0.36 * ui.available_height()).auto_shrink([false, true]).show(ui, scroll);
+        } else {
+            scroll(ui);
+        }
+        for n in m.warnings().iter().chain(m.notes()) {
+            ui.colored_label(WARN, format!("⚠ {n}"));
+        }
+        match m.known_clashes() {
+            None => ui.weak("干涉檢查中…"),
+            Some([]) => ui.colored_label(OK, "✔ 零件之間沒有干涉"),
+            Some(all) => {
+                let names: Vec<String> = all.iter().take(4).map(|c| format!("{} × {}", c.parts[0], c.parts[1])).collect();
+                ui.colored_label(ERR, format!("✖ {} 處干涉：{}", all.len(), names.join("、")))
+            }
+        };
+        ui.separator();
+        ui.label(RichText::new("零件表").size(15.0).strong());
+        egui::ScrollArea::vertical().id_salt("parts").auto_shrink([false, false]).show(ui, |ui| {
+            let mut group = None;
+            let width = (ui.available_width() - 175.0).max(100.0);
+            egui::Grid::new("bom").num_columns(3).striped(true).spacing([8.0, 3.0]).show(ui, |ui| {
+                for r in m.rows() {
+                    if group != Some(r.source) {
+                        group = Some(r.source);
+                        ui.label(RichText::new(r.source.label_zh()).strong().color(ACCENT));
+                        ui.end_row();
+                    }
+                    ui.label(&r.name);
+                    ui.scope(|ui| {
+                        ui.set_width(width);
+                        ui.add(egui::Label::new(&r.spec).truncate()).on_hover_text(&r.spec);
+                    });
+                    ui.label(format!("×{}", r.count));
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    /// Keeps the window open until the user has decided about parameters that are not saved.
+    fn ask_first(&mut self) {
+        if !self.careless && self.screenshot.is_none() && self.at_risk(Step::Close) && self.ctx.input(|i| i.viewport().close_requested()) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.asked = Some(Step::Close);
+        }
+    }
+
+    /// `--screenshot`: once everything is on screen, save the window contents and quit.
+    fn self_portrait(&mut self, ctx: &egui::Context) {
+        let Some(path) = &self.screenshot else { return };
+        if self.shot.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let checked = self.error.is_some() || self.model.as_ref().is_some_and(|m| m.known_clashes().is_some());
+        self.settled_frames = if self.settled() && checked { self.settled_frames + 1 } else { 0 };
+        ctx.request_repaint();
+        if self.settled_frames == 10 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        let picture = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+        if let Some(image) = picture {
+            let [w, h] = image.size;
+            let data: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+            let saved = encode_png(w, h, &data, true).and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string()));
+            self.shot = Some(saved.map_err(|e| format!("{}: {e}", path.display())));
+        }
+    }
+
+    /// After the window has been closed: has the picture been saved, if one was wanted?
+    fn portrait_result(&mut self) -> Result<(), String> {
+        let missing = || Err("視窗在存圖前就關閉了 (the window was closed before the picture was saved)".into());
+        self.shot.take().unwrap_or_else(|| if self.screenshot.is_some() { missing() } else { Ok(()) })
+    }
+}
+
+type Pairs = Vec<(&'static str, String)>;
+
+fn pairs(ui: &mut egui::Ui, id: &str, rows: Pairs) {
+    egui::Grid::new(id).num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+        for (name, value) in rows {
+            ui.label(name);
+            ui.label(RichText::new(value).strong());
+            ui.end_row();
+        }
+    });
+}
+
+fn mm(v: f64) -> String {
+    format!("{} mm", plain(v, 1))
+}
+
+fn table_sizes(t: &Table) -> Pairs {
+    let (d, l) = (&t.dims, &t.loads);
+    let mut rows = vec![("外形 X×Y×Z", d.size.map(|v| plain(v, 0)).join(" × ") + " mm"), ("Y 滑台面高度", mm(d.face))];
+    if d.legs > 0.0 {
+        rows.push(("兩腳間距", mm(d.legs)));
+    }
+    if let (Some(k), Some(c)) = (&d.link, &t.link) {
+        if k.kind == Link::Belt {
+            rows.push(("長皮帶", format!("{} 齒 {}（{}）", k.belt_teeth, mm(k.length), if k.stock { "現成長度" } else { "訂製接合" })));
+            rows.push(("長皮帶拉力", format!("{:.0} N（容許 {:.0} N）", c.pull, c.pull_allowed)));
+        } else {
+            rows.push(("長軸", format!("Ø{} × {}", k.shaft, mm(k.length))));
+            rows.push(("長軸扭轉落後", if c.lag < 0.001 { "< 0.001 mm".into() } else { format!("{} mm", plain(c.lag, 3)) }));
+        }
+    }
+    rows.push(("連接板厚度", mm(d.plate)));
+    if d.riser > 0.0 {
+        rows.push(("滑台上的墊高", mm(d.riser)));
+    }
+    rows.push((if d.legs > 0.0 { "一支 X 軸最多承載" } else { "X 軸承載" }, format!("{} kg", plain(l.carried + t.spec.x.load.mass, 2))));
+    let life = |v: f64| if v > 1e6 { "> 1000000 km".to_string() } else { format!("{v:.0} km") };
+    rows.push(("滑塊壽命 X／Y", format!("{}／{}", life(l.bearings[0].life), life(l.bearings[1].life))));
+    rows.push((if d.legs > 0.0 { "橫樑下垂" } else { "Y 軸懸臂下垂" }, if l.bending < 0.001 { "< 0.001 mm".into() } else { format!("{} mm", plain(l.bending, 3)) }));
+    rows.push(("總重（不含負載）", format!("{:.2} kg", t.mass())));
+    rows
+}
+
+fn xyz_sizes(t: &Xyz) -> Pairs {
+    let (d, l, s) = (&t.dims, &t.loads, &t.spec);
+    let range = |r: [f64; 2]| format!("{} ~ {} mm", plain(r[0], 1), plain(r[1], 1));
+    let mut rows = vec![("外形 X×Y×Z", d.size.map(|v| plain(v, 0)).join(" × ") + " mm")];
+    rows.push((
+        match s.mount {
+            ZMount::OnY => "Z 滑台下緣離機台面",
+            ZMount::YzApart => "Z 滑台下緣離 X 滑台",
+            ZMount::Apart | ZMount::XzApart => "Z 滑台下緣離 Y 滑台",
+        },
+        range(d.room),
+    ));
+    rows.push(("Z 軸固定部分最低點", mm(d.base)));
+    if d.reach > 0.0 {
+        rows.push(("Z 滑台面伸出量", mm(d.reach)));
+    }
+    rows.push(("連接板厚度", mm(d.plate)));
+    if let Some(k) = &d.stand {
+        let portal = s.stand.kind == StandKind::Portal;
+        if !s.on_floor() {
+            rows.push((if k.frame.is_some() { "立柱（X 後面）" } else if portal { "龍門立柱" } else { "單柱" }, format!("{}×{} 長 {}", plain(k.section[0], 0), plain(k.section[1], 0), mm(k.post))));
+        }
+        match &k.frame {
+            Some(f) => {
+                rows.push(("Z 三角架 直樑／橫樑", format!("{} / {}", plain(f.upright[0], 0), mm(f.beam[0]))));
+                rows.push(("Z 斜撐", f.brace.map_or("沒有".into(), |b| format!("兩支，長 {}", mm(b.long())))));
+                rows.push(("三角架離 X 滑台", mm(f.under)));
+            }
+            None => rows.push((if portal { "柱間淨寬" } else { "中心到立柱" }, mm(k.throat))),
+        }
+    }
+    if let Some(k) = &l.sag {
+        rows.push((if s.mount == ZMount::YzApart { "Z 刀具下垂" } else if s.stand.kind == StandKind::Portal { "橫樑下垂" } else { "懸臂下垂" }, if k.total() < 0.001 { "< 0.001 mm".into() } else { format!("{} mm", plain(k.total(), 3)) }));
+    }
+    if let Some(k) = &t.table {
+        let v = k.loads.bending;
+        rows.push((if k.dims.legs > 0.0 { "Y 軸橫樑下垂" } else { "Y 軸懸臂下垂" }, if v < 0.001 { "< 0.001 mm".into() } else { format!("{} mm", plain(v, 3)) }));
+    }
+    rows.push(("Z 軸總重（含負載）", format!("{} kg", plain(l.total, 2))));
+    let life = |v: f64| if v > 1e6 { "> 10⁶".to_string() } else { format!("{v:.0}") };
+    rows.push(("滑塊壽命 X／Y／Z", t.bearings().map(|b| life(b.life)).join("／") + " km"));
+    rows.push(("總重（不含負載）", format!("{:.2} kg", t.mass())));
+    rows
+}
+
+fn axis_sizes(m: &Model) -> Pairs {
+    let d = &m.layout.dims;
+    let mut rows = vec![
+        ("底座 長×寬×高", format!("{} × {} × {}", plain(d.base_length, 1), plain(d.base_width, 1), mm(d.base_height))),
+        ("滑台 長×寬×厚", format!("{} × {} × {}", plain(d.carriage[0], 1), plain(d.carriage[1], 1), mm(d.carriage[2]))),
+        ("滑台頂面高度", mm(d.base_height + d.carriage_z + d.carriage[2])),
+        ("導軌間距", mm(d.spacing)),
+        ("端板厚度", mm(d.end_thickness)),
+    ];
+    if d.offset_teeth[0] > 0 {
+        rows.push(("減速比", format!("{} : 1（{}T → {}T）", plain(d.ratio, 3), d.offset_teeth[0], d.offset_teeth[1])));
+        rows.push(("偏置軸距", mm(d.offset_distance)));
+    }
+    if d.coupler[0] > 0.0 {
+        rows.push(("聯軸器", format!("Ø{} × {} mm（額定 {} N·m）", plain(d.coupler[0], 1), plain(d.coupler[1], 1), plain(d.coupler[2], 2))));
+    }
+    if d.belt_length > 0.0 {
+        rows.push(("主皮帶一圈", mm(d.belt_length)));
+    }
+    rows
+}
+
+fn axis_numbers(m: &Model) -> Pairs {
+    let c = &m.calc;
+    let mut rows = vec![("馬達每轉移動", format!("{} mm", plain(c.per_turn, 3)))];
+    if c.steps_per_mm > 0.0 {
+        rows.push(("每 mm 脈波數", format!("{}（1/16 微步）", plain(c.steps_per_mm, 3))));
+    }
+    rows.push(("馬達轉速", format!("{:.0} rpm", c.motor_rpm)));
+    rows.push(("需要扭矩", format!("{} N·m", plain(c.torque, 3))));
+    let from = if c.estimated { "可用扭矩（估計）" } else { "可用扭矩（型錄）" };
+    rows.push((from, format!("{} N·m", plain(c.torque_available, 2))));
+    if c.torque_lasting > 0.0 {
+        rows.push(("均方根／連續扭矩", format!("{}／{} N·m", plain(c.torque_rms, 3), plain(c.torque_lasting, 2))));
+        rows.push(("負載慣量比", format!("{} 倍", plain(c.inertia_ratio(), 1))));
+    }
+    rows.push(("扭矩餘裕", format!("{} 倍", plain(c.safety(), 1))));
+    if c.critical_rpm > 0.0 {
+        let most = if c.ball_rpm > 0.0 { c.critical_rpm.min(c.ball_rpm) } else { c.critical_rpm };
+        rows.push(("螺桿轉速／上限", format!("{:.0}／{most:.0} rpm", c.driven_rpm)));
+    }
+    if c.belt_pull > 0.0 {
+        rows.push(("皮帶拉力／容許", format!("{:.0}／{:.0} N", c.force, c.belt_pull)));
+    }
+    if c.deflection > 0.0 {
+        rows.push(("光軸下垂", format!("{} mm", plain(c.deflection, 3))));
+    }
+    rows.push(("走完行程", format!("{} s", plain(c.travel_time, 1))));
+    rows
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll();
+        self.animate(&ctx);
+        egui::Panel::top("top").show_inside(ui, |ui| {
+            ui.add_space(4.0);
+            self.top_bar(ui);
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show_inside(ui, |ui| {
+            ui.add_space(2.0);
+            self.status_bar(ui);
+            ui.add_space(2.0);
+        });
+        let before = self.current();
+        let w = ui.available_width();
+        egui::Panel::left("params").resizable(true).default_size(370.0).min_size(350.0).show_inside(ui, |ui| self.editor_panel(ui));
+        egui::Panel::right("results").resizable(true).default_size((0.24 * w).clamp(300.0, 400.0)).min_size(280.0).show_inside(ui, |ui| self.results_panel(ui));
+        egui::CentralPanel::default().show_inside(ui, |ui| self.view_ui(ui));
+        if self.current() != before {
+            self.edited[self.page as usize] = true;
+            self.on_change();
+        }
+        self.ask_first();
+        self.question(&ctx);
+        self.schedule();
+        self.self_portrait(&ctx);
+    }
+}

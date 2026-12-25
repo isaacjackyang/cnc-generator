@@ -1,0 +1,461 @@
+//! The design calculation as a document: inputs, formulas with their numbers, and checks against what the parts allow.
+
+use crate::calc::*;
+use crate::catalog::*;
+use crate::geom::plain;
+use crate::model::Model;
+use crate::office::{Block, Tone, document};
+use crate::params::*;
+use crate::parts;
+
+/// What the base of an axis is made of.
+pub fn base_text(s: &AxisSpec, d: &crate::layout::Dims) -> String {
+    if s.base.kind == BaseKind::Plate {
+        return format!("板材 {}", s.base.material.label_zh());
+    }
+    let g = crate::catalog::profile(s.base.series).grid;
+    let known = match crate::catalog::catalog_section(s.base.series, d.cells, s.base.high) {
+        Some(k) => format!("型錄 {}，{} kg/m，I = {}／{} cm⁴", k.name, k.mass, plain(1e-4 * k.inertia[0], 2), plain(1e-4 * k.inertia[1], 2)),
+        None => "型錄沒有這個組合，重量與慣性矩依圖形計算".into(),
+    };
+    format!("鋁擠型 {} {}×{}，{} 支（{known}）", s.base.series.label_zh(), g * s.base.high as f64, g * d.cells as f64, d.profiles)
+}
+
+/// Something that must not go beyond a limit.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Check {
+    pub name: String,
+    pub value: String,
+    pub limit: String,
+    /// How many times the limit is larger than the value; 0 if this says nothing.
+    pub margin: f64,
+    pub ok: bool,
+}
+
+/// A life in km; beyond a million its digits say nothing.
+pub(crate) fn km(life: f64) -> String {
+    if life > 1e6 { "> 1000000 km".into() } else { format!("{life:.0} km") }
+}
+
+/// All checks of the calculation, and the search for clashes if it has been done.
+pub fn checks(m: &Model) -> Vec<Check> {
+    let (s, c, d, k) = (&m.spec, &m.calc, &m.layout.dims, &m.layout.motor);
+    let mut all = Vec::new();
+    let mut add = |name: &str, value: String, limit: String, margin: f64, ok| all.push(Check { name: name.into(), value, limit, margin, ok });
+    let nm = |v: f64| format!("{} N·m", plain(v, 3));
+    let guess = if c.estimated { "（估計）" } else { "" };
+    let short = c.torque_available / c.torque.max(1e-9);
+    add("馬達瞬間扭矩", nm(c.torque), format!("{}{guess}，餘裕 ≥ {SAFETY}", nm(c.torque_available)), short, short >= SAFETY);
+    if !k.stepper() {
+        let lasting = c.torque_lasting / c.torque_rms.max(1e-9);
+        add("馬達均方根扭矩", nm(c.torque_rms), format!("{}，餘裕 ≥ {SAFETY}", nm(c.torque_lasting)), lasting, lasting >= SAFETY);
+        let ratio = c.inertia_ratio();
+        add("負載慣量比", format!("{} 倍", plain(ratio, 2)), format!("≤ {INERTIA_RATIO} 倍"), INERTIA_RATIO / ratio, ratio <= INERTIA_RATIO);
+    }
+    add("馬達轉速", format!("{:.0} rpm", c.motor_rpm), format!("≤ {:.0} rpm", k.max_rpm), k.max_rpm / c.motor_rpm, c.motor_rpm <= k.max_rpm);
+    let force = |v: f64| format!("{v:.1} N");
+    let most = |v: f64| format!("≤ {v:.0} N");
+    if s.drive.kind == DriveKind::Screw {
+        add("螺桿臨界轉速", format!("{:.0} rpm", c.driven_rpm), format!("≤ {:.0} rpm", c.critical_rpm), c.critical_rpm / c.driven_rpm, c.driven_rpm <= c.critical_rpm);
+        add("螺桿挫曲", force(c.force), most(c.buckling), c.buckling / c.force, c.force <= c.buckling);
+        if let Some((u, _)) = s.drive.units() {
+            add("支撐座軸向負荷", force(c.force), format!("{}（{}）", most(u.load), u.name), u.load / c.force, c.force <= u.load);
+            add("支撐座轉速", format!("{:.0} rpm", c.driven_rpm), format!("≤ {:.0} rpm", u.rpm), u.rpm / c.driven_rpm, c.driven_rpm <= u.rpm);
+        }
+        if c.ball_rpm > 0.0 {
+            add("滾珠螺桿轉速上限", format!("{:.0} rpm", c.driven_rpm), format!("≤ {:.0} rpm", c.ball_rpm), c.ball_rpm / c.driven_rpm, c.driven_rpm <= c.ball_rpm);
+            add("滾珠螺桿壽命", km(c.screw_life), format!("≥ {LIFE:.0} km"), c.screw_life / LIFE, c.screw_life >= LIFE);
+        } else {
+            let p = c.thread_pressure;
+            add("螺帽牙面壓力", format!("{} N/mm²", plain(p, 2)), format!("≤ {THREAD_PRESSURE} N/mm²"), THREAD_PRESSURE / p, p <= THREAD_PRESSURE);
+        }
+    } else {
+        add("主皮帶拉力", force(c.force), most(c.belt_pull), c.belt_pull / c.force, c.force <= c.belt_pull);
+    }
+    if c.offset_pull > 0.0 {
+        add("偏置皮帶拉力", force(c.offset_force), most(c.offset_pull), c.offset_pull / c.offset_force, c.offset_force <= c.offset_pull);
+    }
+    let [z, least] = c.pulley_teeth;
+    if z > 0 {
+        add("最小帶輪齒數", format!("{z} 齒"), format!("≥ {least} 齒"), z as f64 / least as f64, z >= least);
+    }
+    if d.coupler[2] > 0.0 {
+        let t = coupler_torque(s, k, c);
+        add("聯軸器扭矩", nm(t), format!("≤ {}", nm(d.coupler[2])), d.coupler[2] / t, t <= d.coupler[2]);
+    }
+    if c.block_load > 0.0 {
+        add("滑塊壽命", km(c.block_life), format!("≥ {LIFE:.0} km"), c.block_life / LIFE, c.block_life >= LIFE);
+    }
+    if c.deflection > 0.0 {
+        add("光軸下垂", format!("{} mm", plain(c.deflection, 3)), format!("≤ {BENDING} mm"), BENDING / c.deflection, c.deflection <= BENDING);
+    }
+    if c.stop_way > 0.0 {
+        let most = s.stops.most();
+        add("擋塊壓縮量", format!("{} %", plain(100.0 * c.stop_strain, 2)), format!("≤ {} %", plain(100.0 * most, 0)), most / c.stop_strain, c.stop_strain <= most);
+    }
+    if s.load.mounting == Mounting::Vertical {
+        let (how, ok) = holding(s, k);
+        add("斷電防墜", how.into(), "自鎖螺桿或煞車".into(), 0.0, ok);
+    }
+    if let Some(all) = m.known_clashes() {
+        add("零件干涉", format!("{} 處", all.len()), "0 處".into(), 0.0, all.is_empty());
+    }
+    all
+}
+
+pub(crate) type Rows = Vec<Vec<(String, Tone)>>;
+
+/// Quantity, formula, the formula with its numbers, and the result.
+pub(crate) fn row(name: &str, formula: &str, numbers: String, result: String) -> Vec<(String, Tone)> {
+    vec![(name.into(), Tone::Plain), (formula.into(), Tone::Plain), (numbers, Tone::Plain), (result, Tone::Strong)]
+}
+
+pub(crate) fn formulas(rows: Rows) -> Block {
+    Block::Table { widths: vec![22, 30, 32, 16], head: ["項目", "公式", "代入", "結果"].map(String::from).into(), rows }
+}
+
+pub(crate) fn pairs(list: Vec<(&str, String)>) -> Block {
+    // two pairs in a line
+    let cells: Vec<[(String, Tone); 2]> = list.into_iter().map(|(a, b)| [(a.to_string(), Tone::Plain), (b, Tone::Strong)]).collect();
+    let rows = cells
+        .chunks(2)
+        .map(|c| {
+            let mut line = c.concat();
+            line.resize(4, (String::new(), Tone::Plain));
+            line
+        })
+        .collect();
+    Block::Table { widths: vec![18, 32, 18, 32], head: vec![], rows }
+}
+
+fn source(m: MotorSeries) -> &'static str {
+    match m {
+        MotorSeries::MotionKing => "MotionKing 型錄 MK1301 Rev.05（17H2A、23H2A）與 34H2A 資料表",
+        MotorSeries::StepperOnline => "StepperOnline 圖面 A0842",
+        MotorSeries::Leadshine => "Leadshine CS 系列閉迴路步進型錄",
+        MotorSeries::Delta => "台達 ASDA-A2R 系列型錄（ECMA 馬達）",
+        MotorSeries::Yaskawa => "安川 Σ-7 旋轉型伺服馬達產品手冊（SGM7J）",
+    }
+}
+
+/// Sentence and table with all checks. `hint`: where more is said about those that failed.
+pub(crate) fn summary(all: &[Check], hint: &str) -> [Block; 2] {
+    let bad = all.iter().filter(|c| !c.ok).count();
+    let text = if bad == 0 { format!("{} 項檢核全部通過。", all.len()) } else { format!("{} 項檢核中有 {bad} 項不通過{hint}。", all.len()) };
+    let rows = all.iter().map(|c| {
+        let margin = if c.margin > 0.0 && c.margin < 1000.0 { format!("{} 倍", plain(c.margin, 2)) } else if c.margin > 0.0 { "> 1000 倍".into() } else { "—".into() };
+        let verdict = if c.ok { ("通過".to_string(), Tone::Good) } else { ("不通過".to_string(), Tone::Bad) };
+        vec![(c.name.to_string(), Tone::Plain), (c.value.clone(), Tone::Strong), (c.limit.clone(), Tone::Plain), (margin, Tone::Plain), verdict]
+    });
+    [Block::Text(text), Block::Table { widths: vec![20, 20, 32, 14, 14], head: ["檢核項目", "計算值", "容許值", "餘裕", "判定"].map(String::from).into(), rows: rows.collect() }]
+}
+
+/// The document as a list of blocks. `picture`: PNG file and its size.
+pub fn blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Block> {
+    let (s, c, d, k) = (&m.spec, &m.calc, &m.layout.dims, &m.layout.motor);
+    let p = plain;
+    let screw_model = (s.drive.kind == DriveKind::Screw).then(|| screw(s.drive.screw));
+    let main = belt(s.drive.belt);
+    let direct = s.motor.coupling == Coupling::Direct;
+    let vertical = s.load.mounting == Mounting::Vertical;
+    let mut out = vec![Block::Title("單軸致動器 設計計算書".into())];
+    let blank = |t: &str| vec![(t.to_string(), Tone::Plain), (String::new(), Tone::Plain)];
+    out.push(Block::Table { widths: vec![10, 23, 10, 23, 10, 24], head: vec![], rows: vec![[blank("設計"), blank("審核"), blank("日期")].concat()] });
+    if let Some((png, size)) = picture {
+        out.push(Block::Picture(png, size));
+    }
+
+    // the result comes first
+    out.push(Block::Heading("1. 檢核總表".into()));
+    out.extend(summary(&checks(m), "，見下表與第 10 節"));
+    out.push(Block::Heading("2. 設計條件".into()));
+    out.push(pairs(vec![
+        ("有效行程 S", format!("{} mm", p(s.travel, 1))),
+        ("安裝方向", s.load.mounting.label_zh().into()),
+        ("負載質量", format!("{} kg", p(s.load.mass, 2))),
+        ("額外推力 Fe", format!("{} N", p(s.load.force, 1))),
+        ("最高速度 v", format!("{} mm/s", p(s.load.speed, 1))),
+        ("加速度 a", format!("{} mm/s²", p(s.load.acceleration, 1))),
+    ]));
+
+    out.push(Block::Heading("3. 機構規格".into()));
+    let guide = match s.guide.kind {
+        GuideKind::Rail => format!("{} × 2 支，每軌 {} 個滑塊", s.guide.rail.label_zh(), s.guide.blocks),
+        GuideKind::Shaft => format!("光軸 Ø{} × 2 支（{}），每軌 {} 個滑塊", s.guide.shaft_diameter, s.guide.shaft_mount.label_zh(), s.guide.blocks),
+    };
+    let drive = match &screw_model {
+        Some(k) => format!("{}（{}），導程 {} mm", k.name, k.code, p(k.lead, 2)),
+        None => format!("{}，帶輪 {} 齒，皮帶{}", main.name, d.pulley_teeth, s.drive.belt_plane.label_zh()),
+    };
+    let ends = match (s.drive.units(), &screw_model) {
+        (Some((a, b)), _) => format!("固定側 {}，支撐側 {}", a.name, b.name),
+        (None, Some(k)) => format!("端板內裝 {} 軸承", k.bearing.name),
+        _ => "—".into(),
+    };
+    let mut list = vec![
+        ("底座材料", base_text(s, d)),
+        ("滑台／其他板件", format!("{}／{}", s.carriage.material.label_zh(), s.plates.label_zh())),
+        ("底座", format!("{} {} × {} × {} mm", s.base.kind.label_zh(), p(d.base_length, 1), p(d.base_width, 1), p(d.base_height, 1))),
+        ("滑台", format!("{} × {} × {} mm", p(d.carriage[0], 1), p(d.carriage[1], 1), p(d.carriage[2], 1))),
+        ("導軌", guide),
+        ("傳動", drive),
+        ("螺桿兩端", ends),
+        ("馬達", format!("{} {}（{}）{}", if k.stepper() { "步進" } else { "伺服" }, k.name, k.frame, if s.motor.brake && !k.stepper() { "，附煞車" } else { "" })),
+        ("馬達連接", if direct { if d.coupler[0] > 0.0 { format!("直結，{}聯軸器 Ø{} × {}", s.motor.coupler.kind.label_zh(), p(d.coupler[0], 1), p(d.coupler[1], 1)) } else { "直結，帶輪裝在馬達軸".into() } } else { format!("{} {}T → {}T，軸距 {} mm", s.motor.coupling.label_zh(), d.offset_teeth[0], d.offset_teeth[1], p(d.offset_distance, 2)) }),
+        (if k.stepper() { "保持扭矩" } else { "額定／峰值扭矩" }, if k.stepper() { format!("{} N·m", p(k.torque, 3)) } else { format!("{}／{} N·m", p(k.torque, 3), p(k.peak, 3)) }),
+        ("馬達電流", format!("{} A", p(k.current, 2))),
+    ];
+    if d.belt_length > 0.0 {
+        list.push(("主皮帶節線長", format!("{} mm", p(d.belt_length, 1))));
+    }
+    list.push(("總重（不含負載）", format!("{} kg", p(m.mass(), 2))));
+    out.push(pairs(list));
+
+    out.push(Block::Heading("4. 速度與時間".into()));
+    let mut rows: Rows = Vec::new();
+    let i = p(d.ratio, 4);
+    match &screw_model {
+        Some(k) => rows.push(row("馬達每轉移動 L", "L = Ph / i", format!("{} / {i}", p(k.lead, 3)), format!("{} mm", p(c.per_turn, 4)))),
+        None => rows.push(row("馬達每轉移動 L", "L = z · p / i", format!("{} × {} / {i}", d.pulley_teeth, p(main.pitch, 2)), format!("{} mm", p(c.per_turn, 4)))),
+    }
+    rows.push(row("馬達轉速 n", "n = 60 · v / L", format!("60 × {} / {}", p(s.load.speed, 1), p(c.per_turn, 4)), format!("{:.1} rpm", c.motor_rpm)));
+    rows.push(row("從動軸轉速 n2", "n2 = n / i", format!("{:.1} / {i}", c.motor_rpm), format!("{:.1} rpm", c.driven_rpm)));
+    if c.steps_per_mm > 0.0 {
+        rows.push(row("每 mm 脈波數", "200 × 16 / L", format!("3200 / {}", p(c.per_turn, 4)), format!("{} 脈波/mm", p(c.steps_per_mm, 3))));
+    }
+    // a short way ends before the full speed is reached
+    let short = c.steady_time == 0.0 && s.load.speed * s.load.speed / s.load.acceleration > s.travel;
+    let ramp = if short { ("ta = √(S / a)", format!("√({} / {})", p(s.travel, 1), p(s.load.acceleration, 1))) } else { ("ta = v / a", format!("{} / {}", p(s.load.speed, 1), p(s.load.acceleration, 1))) };
+    rows.push(row("加速時間 ta", ramp.0, ramp.1, format!("{} s", p(c.ramp_time, 3))));
+    rows.push(row("等速時間 tc", "tc = S / v − v / a（不小於 0）", format!("{0} / {1} − {1} / {2}", p(s.travel, 1), p(s.load.speed, 1), p(s.load.acceleration, 1)), format!("{} s", p(c.steady_time, 3))));
+    rows.push(row("單程時間 T", "T = 2 · ta + tc", format!("2 × {} + {}", p(c.ramp_time, 3), p(c.steady_time, 3)), format!("{} s", p(c.travel_time, 3))));
+    out.push(formulas(rows));
+
+    out.push(Block::Heading("5. 推力".into()));
+    let mass = p(c.moving_mass, 3);
+    let seals = 2.0 * s.guide.blocks as f64;
+    let mut rows: Rows = vec![
+        row("移動質量 M", "M = 滑台組件 + 負載", format!("{} + {}", p(c.own_mass, 3), p(s.load.mass, 2)), format!("{mass} kg")),
+        row("加速力 Fa", "Fa = M · a", format!("{mass} × {}", p(1e-3 * s.load.acceleration, 4)), format!("{:.2} N", c.force_inertia)),
+    ];
+    rows.push(if vertical {
+        row("摩擦力 Ff", "Ff = 滑塊數 · fs", format!("{seals} × {SEAL}"), format!("{:.2} N", c.force_friction))
+    } else {
+        row("摩擦力 Ff", "Ff = μ · M · g + 滑塊數 · fs", format!("{FRICTION} × {mass} × {G} + {seals} × {SEAL}"), format!("{:.2} N", c.force_friction))
+    });
+    if vertical {
+        rows.push(row("重力 Fg", "Fg = M · g", format!("{mass} × {G}"), format!("{:.2} N", c.force_weight)));
+    }
+    rows.push(row("加速時總推力 F", "F = Fa + Ff + Fg + Fe", format!("{:.2} + {:.2} + {:.2} + {:.2}", c.force_inertia, c.force_friction, c.force_weight, s.load.force), format!("{:.2} N", c.force)));
+    let twin = c.twin_mass > 0.0;
+    let both = p(c.moving_mass + c.twin_mass, 3);
+    if twin {
+        let m2 = p(c.twin_mass, 3);
+        rows.push(row(
+            "馬達總推力 FΣ",
+            "FΣ = F + M2 · a + μ · M2 · g + 滑塊數 · fs",
+            format!("{:.2} + {m2} × {} + {FRICTION} × {m2} × {G} + {seals} × {SEAL}（M2：另一支 X 軸推動的質量）", c.force, p(1e-3 * s.load.acceleration, 4)),
+            format!("{:.2} N", c.motor_force),
+        ));
+        rows.push(row("其中加速力 FΣa", "FΣa = (M + M2) · a", format!("{both} × {}", p(1e-3 * s.load.acceleration, 4)), format!("{:.2} N", c.motor_inertia_force)));
+    }
+    out.push(formulas(rows));
+
+    out.push(Block::Heading("6. 慣量（換算到馬達軸）".into()));
+    let moving = if twin { "Jm = (M + M2) · (L / 2π)²" } else { "Jm = M · (L / 2π)²" };
+    let mut rows: Rows = vec![
+        row("移動質量慣量 Jm", moving, format!("{both} × ({} / 2π)²", p(c.per_turn, 4)), format!("{} kg·cm²", p(c.inertia_moving, 4))),
+        row("旋轉零件慣量 Jr", "Jr = Σ J · (n零件 / n)²", "由各零件 3D 實體積分".into(), format!("{} kg·cm²", p(c.inertia_turning, 4))),
+        row("馬達轉子慣量 J0", "型錄值", k.name.into(), format!("{} kg·cm²", p(c.inertia_rotor, 4))),
+    ];
+    rows.push(row("負載慣量比", "(Jm + Jr) / J0", format!("({} + {}) / {}", p(c.inertia_moving, 4), p(c.inertia_turning, 4), p(c.inertia_rotor, 4)), format!("{} 倍", p(c.inertia_ratio(), 2))));
+    out.push(formulas(rows));
+
+    out.push(Block::Heading("7. 馬達扭矩".into()));
+    let (l, eta) = (p(1e-3 * c.per_turn, 6), p(c.efficiency, 3));
+    let steady = c.motor_force - c.motor_inertia_force;
+    let mut rows: Rows = vec![
+        row("等速扭矩 Tc", if twin { "Tc = (FΣ − FΣa) · L / (2π · η)" } else { "Tc = (F − Fa) · L / (2π · η)" }, format!("{steady:.2} × {l} / (2π × {eta})"), format!("{} N·m", p(c.torque_steady, 4))),
+        row("角加速度 α", "α = 2π · a / L", format!("2π × {} / {}", p(s.load.acceleration, 1), p(c.per_turn, 4)), format!("{:.1} rad/s²", c.alpha)),
+        row(
+            "加速扭矩 Ta",
+            if twin { "Ta = Tc + FΣa · L / (2π · η) + (J0 + Jr) · α" } else { "Ta = Tc + Fa · L / (2π · η) + (J0 + Jr) · α" },
+            format!("{} + {:.2} × {l} / (2π × {eta}) + ({} + {})×10⁻⁴ × {:.1}", p(c.torque_steady, 4), c.motor_inertia_force, p(c.inertia_rotor, 4), p(c.inertia_turning, 4), c.alpha),
+            format!("{} N·m", p(c.torque, 4)),
+        ),
+        row("減速扭矩 Td", "Td = 2 · Tc − Ta", format!("2 × {} − {}", p(c.torque_steady, 4), p(c.torque, 4)), format!("{} N·m", p(c.torque_braking, 4))),
+        row(
+            "均方根扭矩 Trms",
+            "√((Ta²·ta + Tc²·tc + Td²·ta) / T)",
+            "來回連續運轉、中間不停頓".into(),
+            format!("{} N·m", p(c.torque_rms, 4)),
+        ),
+    ];
+    if k.stepper() {
+        let how = if c.estimated { format!("0.7 · T保持 · (1 − 0.6 · n / {:.0})", k.rpm) } else { "型錄轉速－扭矩曲線".into() };
+        rows.push(row("該轉速可用扭矩", &how, format!("n = {:.0} rpm", c.motor_rpm), format!("{} N·m", p(c.torque_available, 3))));
+    } else {
+        rows.push(row("該轉速峰值扭矩", "型錄轉速－扭矩曲線", format!("n = {:.0} rpm", c.motor_rpm), format!("{} N·m", p(c.torque_available, 3))));
+        rows.push(row("該轉速連續扭矩", "額定值；超過額定轉速按等功率下降", format!("n = {:.0} rpm，額定 {:.0} rpm", c.motor_rpm, k.rpm), format!("{} N·m", p(c.torque_lasting, 3))));
+    }
+    rows.push(row("扭矩餘裕", if k.stepper() { "可用扭矩 / Ta" } else { "min(峰值 / Ta，連續 / Trms)" }, String::new(), format!("{} 倍", p(c.safety(), 2))));
+    out.push(formulas(rows));
+
+    out.push(Block::Heading("8. 傳動件".into()));
+    let mut rows: Rows = Vec::new();
+    let free = p(d.free_length, 1);
+    if let Some(k) = &screw_model {
+        rows.push(row("螺桿容許轉速 nc", "nc = 15.1×10⁷ · d1 / Lf²（已含安全係數 0.8）", format!("15.1×10⁷ × {} / {free}²", p(k.root, 3)), format!("{:.0} rpm", c.critical_rpm)));
+        rows.push(row("螺桿容許推力 Pk", "Pk = 0.5 · 2 · π² · E · I / Lf²，I = π · d1⁴ / 64", format!("E = {E_STEEL:.0} N/mm²，d1 = {}，Lf = {free}", p(k.root, 3)), format!("{:.0} N", c.buckling)));
+        if k.ball {
+            rows.push(row("滾珠螺桿轉速上限", "d · n ≤ 50000（滾製螺桿）", format!("50000 / {}", p(k.d, 1)), format!("{:.0} rpm", c.ball_rpm)));
+            rows.push(row("滾珠螺桿壽命 Ls", "Ls = Ph · (Ca / (fw · F))³", format!("{} × ({:.0} / ({SHOCK} × {:.1}))³", p(k.lead, 1), k.rating, c.force), km(c.screw_life)));
+        } else {
+            rows.push(row("螺帽牙面壓力 p", "p = F / At，At = 螺紋接觸面積", format!("{:.1} / {:.0}", c.force, k.rating / crate::catalog::THREAD_PRESSURE), format!("{} N/mm²", p(c.thread_pressure, 2))));
+        }
+    } else {
+        rows.push(row("主皮帶拉力", "= F", format!("容許 {:.0} N（{}）", c.belt_pull, main.name), format!("{:.1} N", c.force)));
+    }
+    if !direct {
+        let gears = s.motor.coupling == Coupling::Gear;
+        let z = d.offset_teeth[0];
+        let r = if gears { 0.5 * d.module * z as f64 } else { parts::pulley_radii(&belt(k.belt), z)[0] };
+        rows.push(row(if gears { "齒輪切線力" } else { "偏置皮帶拉力" }, "Ft = Ta / r1", format!("1000 × {} / {}", p(c.torque, 4), p(r, 3)), format!("{:.1} N", c.offset_force)));
+    }
+    if d.coupler[2] > 0.0 {
+        let most = if k.stepper() { "保持扭矩" } else { "額定扭矩與峰值一半取大者" };
+        rows.push(row("聯軸器負荷", most, format!("額定 {} N·m", p(d.coupler[2], 2)), format!("{} N·m", p(coupler_torque(s, k, c), 3))));
+    }
+    if c.stop_way > 0.0 {
+        let [size, long, area] = d.stop;
+        let shape = size / (4.0 * long);
+        let e = crate::calc::stop_modulus(s.stops.kind, shape);
+        let count = (c.stop_stiffness * long / (e * area)).round();
+        rows.push(row("撞上擋塊的等效質量", "m = M + ΣJ / (Lx / 2π)²", "直線移動加上馬達、螺桿或帶輪的轉動慣量".into(), format!("{} kg", p(c.stop_mass, 2))));
+        rows.push(row("一端擋塊的剛性 k", "k = E · n · A / t", format!("E = {} N/mm²（形狀係數 {}），n = {count}，A = {} mm²，t = {}", p(e, 0), p(shape, 2), p(area, 0), p(long, 1)), format!("{:.0} N/mm", c.stop_stiffness)));
+        rows.push(row("擋塊壓縮量 x", "½ · m · v² = ½ · k · x²", format!("以工作速度 {} mm/s 撞上，馬達已斷電", p(s.load.speed, 1)), format!("{} mm（{} %）", p(c.stop_way, 3), p(100.0 * c.stop_strain, 2))));
+        rows.push(row("最大衝擊力", "F = k · x", format!("{:.0} × {}", c.stop_stiffness, p(c.stop_way, 3)), format!("{:.0} N", c.stop_force)));
+    }
+    out.push(formulas(rows));
+
+    out.push(Block::Heading("9. 導軌".into()));
+    if c.block_load > 0.0 {
+        let rating = rating(s);
+        let press = c.block_load / SHOCK * seals;
+        let load = if vertical { "Fe" } else { "(M · g + Fe)" };
+        let mut rows: Rows = vec![
+            row("單一滑塊負荷 P", &format!("P = fw · {load} / 滑塊數"), format!("{SHOCK} × {press:.1} / {seals}"), format!("{:.1} N", c.block_load)),
+            row("額定壽命 Lh", "Lh = 50 · (C / P)³", format!("50 × ({:.0} / {:.1})³", 1e3 * rating, c.block_load), km(c.block_life)),
+        ];
+        if c.deflection > 0.0 {
+            let dia = s.guide.shaft_diameter;
+            rows.push(row("光軸中央下垂 δ", "δ = (W / 2) · Lf³ / (48 · E · I)，I = π · D⁴ / 64", format!("W = {press:.1} N，D = {dia}，Lf = {free}"), format!("{} mm", p(c.deflection, 4))));
+        }
+        out.push(formulas(rows));
+        out.push(Block::Text("負載視為壓在滑台正中央；負載偏心或懸臂時，要另外加上力矩造成的滑塊負荷。".into()));
+    } else {
+        out.push(Block::Text("垂直安裝而且沒有額外推力：滑塊只承受負載偏心造成的力矩，要依實際重心位置另外計算。".into()));
+    }
+
+    out.push(Block::Heading("10. 警告與注意事項".into()));
+    let remarks: Vec<&String> = c.warnings.iter().chain(&m.layout.notes).collect();
+    if remarks.is_empty() {
+        out.push(Block::Text("沒有。".into()));
+    }
+    out.extend(remarks.into_iter().map(|t| Block::Bullet(t.clone())));
+
+    out.push(Block::Heading("11. 假設與資料來源".into()));
+    let mut list = vec![
+        "本計算書由 cnc-gen 依輸入參數自動產生，用於選型概算；不含疲勞、焊接、地震等強度證明，正式製作前請由設計者覆核。".to_string(),
+        format!("摩擦係數 μ = {FRICTION}，每個滑塊的密封阻力 fs = {SEAL} N，衝擊係數 fw = {SHOCK}，傳動效率 η = {}。", p(c.efficiency, 3)),
+        "螺桿以一端固定、一端支撐計算；光軸以兩端簡支、負載在中央計算。".into(),
+        format!("馬達尺寸與規格：{}。", source(k.series)),
+    ];
+    if !k.curve.is_empty() {
+        list.push("馬達轉速－扭矩曲線由型錄圖面讀取，誤差約 5 %；步進馬達的曲線與驅動器電壓有關。".into());
+    }
+    if c.estimated {
+        list.push("這顆步進馬達的型錄沒有轉速－扭矩曲線，可用扭矩是估計值；餘裕接近 1.5 倍時請向廠商索取曲線確認。".into());
+    }
+    if s.motor.torque > 0.0 {
+        list.push(format!("馬達扭矩由使用者指定為 {} N·m，曲線按比例換算。", p(s.motor.torque, 3)));
+    }
+    match &screw_model {
+        Some(k) if k.ball => list.push("滾珠螺桿尺寸、額定動負荷、臨界轉速與挫曲公式：TBI Motion 滾珠螺桿型錄（轉造級 SFU／SFB）。牙底徑以鋼珠節圓 d + 0.4 mm 減鋼珠直徑估計。".into()),
+        Some(k) => {
+            if k.bronze {
+                list.push(format!("青銅螺帽尺寸與螺紋接觸面積：Automotion Components L1331（{}）；牙底徑：DIN 103。", k.code));
+            }
+            list.push("梯形螺桿以乾摩擦係數 0.2 計算效率；自鎖以潤滑後的 0.1 判斷。有振動時仍可能下滑。容許牙面壓力 5 N/mm²；螺帽在高速連續運轉時的發熱沒有計算。".into());
+        }
+        None => {}
+    }
+    if s.drive.units().is_some() {
+        list.push("支撐座尺寸、軸端加工尺寸、靜軸向負荷與轉速：TBI Motion FK／FF（Anaheim Automation 型錄頁）。軸承壽命沒有計算；鎖緊螺帽外徑是估計值。".into());
+    }
+    if screw_model.is_none() || s.motor.coupling == Coupling::Belt {
+        list.push("皮帶容許張力：GT3、HTD 取自 Gates PowerGrip 設計手冊（玻纖芯開口皮帶，依寬度），GT2 2M 取自 SDP/SI 手冊，S3M／S5M 取 MISUMI 值再依其說明乘 1/2、2/3。不同芯線與廠牌差異很大，請以實際採購的皮帶為準。".into());
+    }
+    if d.coupler[2] > 0.0 && s.motor.coupler.kind != CouplerKind::Jaw {
+        list.push("這種聯軸器的額定扭矩是市售品的一般值，下單前請與供應商確認。".into());
+    }
+    out.extend(list.into_iter().map(Block::Bullet));
+    out
+}
+
+/// The whole document as a Word file.
+pub fn book(m: &Model) -> Result<Vec<u8>, String> {
+    let size = (1600, 800);
+    let png = crate::render::render_png(&m.layout.parts, &m.layout.items, m.reach(), crate::render::View::Iso, size, [0.0; 3])?;
+    // the check for clashes belongs into the table
+    m.clashes();
+    Ok(document(&blocks(m, Some((png, size))), "單軸致動器 設計計算書"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(s: &AxisSpec) -> Model {
+        Model::build(s, 0.1).unwrap()
+    }
+
+    #[test]
+    fn checks_and_warnings_agree() {
+        let mut specs: Vec<AxisSpec> = Example::ALL.iter().map(|e| e.spec()).collect();
+        for e in Example::ALL {
+            // too fast, too heavy, too weak, standing upright
+            for (speed, mass, acceleration, mounting) in [(900.0, 3.0, 500.0, Mounting::Horizontal), (50.0, 150.0, 3000.0, Mounting::Horizontal), (50.0, 5.0, 500.0, Mounting::Vertical)] {
+                for model in [MotorModel::Csm21704, MotorModel::Ecma0401] {
+                    let mut s = e.spec();
+                    (s.load.speed, s.load.mass, s.load.acceleration, s.load.mounting, s.motor.model) = (speed, mass, acceleration, mounting, model);
+                    specs.push(s);
+                }
+            }
+        }
+        let mut bad = 0;
+        for s in &specs {
+            let m = model(s);
+            let failed: Vec<Check> = checks(&m).into_iter().filter(|c| !c.ok).collect();
+            assert_eq!(failed.is_empty(), m.calc.warnings.is_empty(), "{failed:?} {:?}", m.calc.warnings);
+            bad += failed.len();
+        }
+        assert!(bad > 20, "{bad}");
+    }
+
+    #[test]
+    fn the_document_shows_the_numbers() {
+        let mut s = Example::HeavyBallScrew.spec();
+        s.motor.model = MotorModel::Ecma0604;
+        let m = model(&s);
+        let text = format!("{:?}", blocks(&m, None));
+        for part in ["ECMA-C△0604□S", "均方根扭矩", "SFU1605", "偏置皮帶拉力", "台達", "L = Ph / i"] {
+            assert!(text.contains(part), "{part}");
+        }
+        assert!(text.contains(&format!("{} N·m", plain(m.calc.torque, 4))) && !text.contains("NaN") && !text.contains("inf"));
+        let doc = book(&m).unwrap();
+        assert!(doc.starts_with(b"PK") && doc.len() > 50_000);
+        // the clashes were looked for
+        assert!(checks(&m).iter().any(|c| c.name == "零件干涉" && c.ok), "{:?}", m.clashes());
+    }
+}

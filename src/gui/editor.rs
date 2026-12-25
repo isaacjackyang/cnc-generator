@@ -1,0 +1,908 @@
+//! Left panel: the choices and dimensions of the axis.
+
+use super::icons::{self, Icon};
+use super::{ACCENT, App, Page};
+use crate::catalog;
+use crate::geom::plain;
+use crate::layout::Dims;
+use crate::params::*;
+use crate::catalog::shaft_sizes;
+use crate::table::TableDims;
+use crate::xyz::XyzDims;
+use eframe::egui::{self, Align2, Color32, DragValue, FontId, Grid, Response, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType, vec2};
+use std::ops::RangeInclusive;
+
+fn section(ui: &mut Ui, num: &str, title: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if !num.is_empty() {
+            ui.label(RichText::new(num).size(16.0).strong().color(ACCENT));
+        }
+        ui.label(RichText::new(title).size(16.0).strong());
+    });
+    ui.add(egui::Separator::default().spacing(3.0));
+}
+
+fn grid(ui: &mut Ui, id: &str, rows: impl FnOnce(&mut Ui)) {
+    Grid::new(id).num_columns(2).spacing([10.0, 5.0]).min_col_width(96.0).show(ui, rows);
+}
+
+/// Gives an input a name of its own for people who only hear it.
+fn named(r: Response, name: &str) -> Response {
+    r.ctx.accesskit_node_builder(r.id, |node| node.set_label(name));
+    r
+}
+
+/// A number. A value from a file that is out of range stays as it is and is reported, instead of being changed silently.
+fn number_row(ui: &mut Ui, label: &str, v: &mut f64, unit: &str, range: RangeInclusive<f64>, speed: f64, hint: &str) {
+    let l = ui.label(label);
+    ui.add(DragValue::new(v).range(range).clamp_existing_to_range(false).speed(speed).max_decimals(3).suffix(unit)).labelled_by(l.id).on_hover_text(hint);
+    ui.end_row();
+}
+
+/// A number that is chosen automatically while it is 0. `present`: what it is then.
+fn auto_row(ui: &mut Ui, label: &str, v: &mut f64, unit: &str, range: RangeInclusive<f64>, present: Option<f64>, hint: &str) {
+    let l = ui.label(label);
+    ui.horizontal(|ui| {
+        let mut auto = *v == 0.0;
+        if named(ui.checkbox(&mut auto, "自動").on_hover_text(hint), &format!("{label} 自動")).changed() {
+            let start = (present.unwrap_or(*range.start()) * 100.0).round() / 100.0;
+            *v = if auto { 0.0 } else { start.clamp(*range.start(), *range.end()) };
+        }
+        if auto {
+            ui.weak(present.map_or(String::new(), |v| format!("{}{unit}", plain(v, 2))));
+        } else {
+            ui.add(DragValue::new(v).range(range).clamp_existing_to_range(false).speed(0.5).max_decimals(2).suffix(unit)).labelled_by(l.id);
+        }
+    });
+    ui.end_row();
+}
+
+fn auto_count(ui: &mut Ui, label: &str, v: &mut u32, unit: &str, range: RangeInclusive<u32>, present: Option<u32>, hint: &str) {
+    let mut f = *v as f64;
+    let range = *range.start() as f64..=*range.end() as f64;
+    auto_row(ui, label, &mut f, unit, range, present.map(|p| p as f64), hint);
+    *v = f.round() as u32;
+}
+
+/// Drop-down list.
+fn list<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, v: &mut T, all: &[T], text: impl Fn(T) -> String) {
+    ui.label(label);
+    let r = egui::ComboBox::from_id_salt(id).selected_text(text(*v)).width(190.0).show_ui(ui, |ui| {
+        for x in all {
+            ui.selectable_value(v, *x, text(*x));
+        }
+    });
+    r.response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, label));
+    ui.end_row();
+}
+
+fn models(series: MotorSeries) -> impl Iterator<Item = MotorModel> {
+    MotorModel::ALL.iter().copied().filter(move |m| catalog::motor(*m).series == series)
+}
+
+fn motor_label(m: MotorModel) -> String {
+    let k = catalog::motor(m);
+    let power = if k.stepper() { String::new() } else { format!("{:.0} W ", k.power) };
+    format!("{}　{} {power}{} N·m", k.name, k.frame, plain(k.torque, 2))
+}
+
+/// The motor that fits a condition and is the closest one to another motor in size, then in torque.
+fn like(old: MotorModel, fits: impl Fn(&catalog::MotorSize) -> bool) -> MotorModel {
+    let was = catalog::motor(old);
+    let far = |m: &MotorModel| {
+        let k = catalog::motor(*m);
+        (k.size - was.size).abs() + (k.torque / was.torque).ln().abs()
+    };
+    let all = MotorModel::ALL.iter().copied().filter(|m| fits(&catalog::motor(*m)));
+    all.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(old)
+}
+
+/// Choices side by side, as one switch.
+pub(super) fn switch<T: Copy + PartialEq>(ui: &mut Ui, v: &mut T, all: &[(T, &str, &str)]) {
+    switch_of(ui, "", v, all);
+}
+
+/// `of`: what it belongs to, for people who only hear it.
+fn switch_of<T: Copy + PartialEq>(ui: &mut Ui, of: &str, v: &mut T, all: &[(T, &str, &str)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (x, label, hint) in all {
+            let on = *v == *x;
+            let text = RichText::new(*label).color(if on { Color32::WHITE } else { ui.visuals().text_color() });
+            let mut b = egui::Button::new(text).min_size(vec2(62.0, 24.0));
+            if on {
+                b = b.fill(ACCENT);
+            }
+            let r = ui.add(b).on_hover_text(*hint);
+            r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, format!("{of}{label}")));
+            if r.clicked() {
+                *v = *x;
+            }
+        }
+    });
+}
+
+fn switch_row<T: Copy + PartialEq>(ui: &mut Ui, label: &str, v: &mut T, all: &[(T, &str, &str)]) {
+    ui.label(label);
+    switch(ui, v, all);
+    ui.end_row();
+}
+
+/// Material of plates.
+fn stock_row(ui: &mut Ui, id: &str, label: &str, v: &mut Stock) {
+    list(ui, id, label, v, Stock::ALL, |x| {
+        let k = catalog::stock(x);
+        format!("{}　{} g/cm³　降伏 {} N/mm²", x.label_zh(), k.density, k.strength)
+    });
+}
+
+/// Standard and size of a profile.
+fn series_rows(ui: &mut Ui, id: &str, v: &mut Series) {
+    let mut japanese = v.japanese();
+    switch_row(ui, "鋁擠型規格", &mut japanese, &[(false, "歐規", "槽 6／8／10，滑塊螺帽用歐規的"), (true, "日規", "4／6／8 系列，用 M4／M6／M8 螺帽；和歐規的螺帽不通用")]);
+    let of = |j: bool| Series::ALL.iter().copied().filter(move |x| x.japanese() == j);
+    if japanese != v.japanese() {
+        let grid = catalog::profile(*v).grid;
+        *v = of(japanese).min_by(|p, q| (catalog::profile(*p).grid - grid).abs().total_cmp(&(catalog::profile(*q).grid - grid).abs())).unwrap_or(*v);
+    }
+    list(ui, id, "型號", v, &of(japanese).collect::<Vec<_>>(), |x| x.label_zh().into());
+}
+
+/// Choices with pictures.
+fn cards<T: Copy + PartialEq>(ui: &mut Ui, v: &mut T, all: &[(T, &str, Icon, &str)]) {
+    let gap = 6.0;
+    let w = (ui.available_width() - (all.len() - 1) as f32 * gap) / all.len() as f32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (x, label, icon, hint) in all {
+            let selected = *v == *x;
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 82.0), Sense::click());
+            resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, *label));
+            let style = ui.visuals();
+            let (bg, border, ink) = if selected {
+                (Color32::from_rgb(228, 239, 252), Stroke::new(1.8_f32, ACCENT), ACCENT)
+            } else if resp.hovered() || resp.has_focus() {
+                (style.widgets.hovered.weak_bg_fill, Stroke::new(1.0_f32, ACCENT), style.text_color())
+            } else {
+                (style.extreme_bg_color, style.widgets.noninteractive.bg_stroke, style.text_color())
+            };
+            let p = ui.painter_at(rect);
+            p.rect(rect.shrink(1.0), 6.0, bg, border, egui::StrokeKind::Middle);
+            icons::paint(&p, egui::Rect::from_min_max(rect.min + vec2(8.0, 8.0), rect.max - vec2(8.0, 24.0)), *icon, ink);
+            p.text(rect.center_bottom() - vec2(0.0, 12.0), Align2::CENTER_CENTER, *label, FontId::proportional(13.5), ink);
+            if resp.on_hover_text(*hint).clicked() {
+                *v = *x;
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
+/// What the sides of an axis are called.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    /// The axis of the first page.
+    Alone,
+    /// Lower axis, and how it is linked to its twin.
+    X(Pose, Link),
+    Y(Pose),
+    /// Upright axis, and where its carriage looks.
+    Z(Ahead),
+}
+
+/// Direction in which the carriage of the Z axis looks.
+#[derive(Clone, Copy, PartialEq)]
+enum Ahead {
+    Right,
+    Left,
+    Front,
+    Back,
+}
+
+impl Ahead {
+    fn of(s: &XyzSpec) -> Ahead {
+        match (s.mount == ZMount::XzApart, s.way() > 0.0) {
+            (false, true) => Ahead::Right,
+            (false, false) => Ahead::Left,
+            (true, true) => Ahead::Front,
+            (true, false) => Ahead::Back,
+        }
+    }
+}
+
+impl Role {
+    fn faces(self) -> [(Face, &'static str, &'static str); 2] {
+        match self {
+            Role::Alone | Role::X(Pose::Flat, _) => [(Face::Front, "前面", "靠近觀看者的那一面 (−Y)"), (Face::Back, "後面", "離觀看者較遠的那一面 (+Y)")],
+            Role::Y(Pose::Flat) => [(Face::Front, "右面", "+X 那一面"), (Face::Back, "左面", "−X 那一面")],
+            Role::Z(to) => match to {
+                Ahead::Right => [(Face::Front, "後面", "+Y 那一面"), (Face::Back, "前面", "−Y 那一面")],
+                Ahead::Left => [(Face::Front, "前面", "−Y 那一面"), (Face::Back, "後面", "+Y 那一面")],
+                Ahead::Front => [(Face::Front, "右面", "+X 那一面"), (Face::Back, "左面", "−X 那一面")],
+                Ahead::Back => [(Face::Front, "左面", "−X 那一面"), (Face::Back, "右面", "+X 那一面")],
+            },
+            Role::X(Pose::OnSide, _) | Role::Y(Pose::OnSide) => [(Face::Front, "下面", "朝下的那一面"), (Face::Back, "上面", "朝上的那一面")],
+        }
+    }
+    fn ends(self) -> [(Side, &'static str, &'static str); 2] {
+        match self {
+            Role::Y(_) => [(Side::Left, "前端", "馬達在 Y 軸的前端 (−Y)"), (Side::Right, "後端", "馬達在 Y 軸的後端 (+Y)")],
+            Role::Z(_) => [(Side::Left, "下端", "馬達在 Z 軸的下端，離工件較近"), (Side::Right, "上端", "馬達在 Z 軸的上端")],
+            _ => [(Side::Left, "左側", "馬達在軸的左端 (−X)"), (Side::Right, "右側", "馬達在軸的右端 (+X)")],
+        }
+    }
+    fn link(self) -> Link {
+        if let Role::X(_, link) = self { link } else { Link::Motors }
+    }
+    fn on_side(self) -> bool {
+        matches!(self, Role::X(Pose::OnSide, _) | Role::Y(Pose::OnSide))
+    }
+}
+
+/// Name of the load of an axis, and what belongs to it.
+type Carried = (&'static str, &'static str);
+
+const LOAD: Carried = ("負載重量", "裝在滑台上的東西，不含滑台本身");
+const BESIDES_Y: Carried = ("另加負載", "X 滑台上除了 Y 軸以外還帶著的東西；Y 軸和它的負載會自動算入");
+const BESIDES_Z: Carried = ("另加負載", "這個滑台上除了 Z 軸以外還帶著的東西；Z 軸和它的負載會自動算入");
+const WORKPIECE: Carried = ("工件重量", "工件、夾具與工作台面，不含滑台本身");
+
+/// All parameters of one axis. `d`: its dimensions as they are shown.
+fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load: Carried) {
+    let faces = role.faces();
+    section(ui, "①", "行程");
+    grid(ui, "travel", |ui| {
+        number_row(ui, "有效行程", &mut s.travel, " mm", limits::TRAVEL, 1.0, "滑台可以使用的移動距離");
+        number_row(ui, "兩端餘量", &mut s.margin, " mm", limits::MARGIN, 0.2, "行程兩端到機械碰撞之間的距離，極限開關在這段裡觸發");
+    });
+    section(ui, "②", "底座");
+    cards(
+        ui,
+        &mut s.base.kind,
+        &[
+            (BaseKind::Plate, "板材", Icon::Plate, "一塊板當底座，螺絲直接攻牙在板上"),
+            (BaseKind::Extrusion, "鋁擠型", Icon::Extrusion, "歐規或日規鋁擠型當底座，用滑塊螺帽鎖附"),
+        ],
+    );
+    grid(ui, "base", |ui| {
+        let b = &mut s.base;
+        if b.kind == BaseKind::Plate {
+            stock_row(ui, "base_stock", "底板材質", &mut b.material);
+            number_row(ui, "板厚", &mut b.thickness, " mm", limits::THICKNESS, 0.1, "底板厚度");
+            auto_row(ui, "板寬", &mut b.width, " mm", limits::WIDTH, d.as_ref().map(|d| d.base_width), "依導軌間距自動決定");
+            ui.label("安裝孔");
+            ui.checkbox(&mut b.mounting_holes, "M6 沉頭孔").on_hover_text("從上方鎖到機台的孔");
+            ui.end_row();
+        } else {
+            series_rows(ui, "series", &mut b.series);
+            if let Some(d) = d.as_ref() {
+                ui.label("型錄");
+                match catalog::catalog_section(b.series, d.cells, b.high) {
+                    Some(k) => ui.weak(format!("{}　{} kg/m", k.name, k.mass)).on_hover_text(format!("慣性矩：橫著 {}、立著 {} cm⁴", plain(1e-4 * k.inertia[0], 2), plain(1e-4 * k.inertia[1], 2))),
+                    None => ui.weak("查過的型錄沒有這個尺寸").on_hover_text("重量與慣性矩改用圖形計算；下單前請先確認買得到"),
+                };
+                ui.end_row();
+            }
+            auto_count(ui, "寬度格數", &mut b.wide, " 格", limits::CELLS, None, "例如 2080 平放是 4 格。自動時選剛好放得下滑軌的寬度");
+            switch_row(ui, "高度格數", &mut b.high, &[(1, "1 格", "單層"), (2, "2 格", "雙層，剛性較高")]);
+            switch_row(ui, "支數", &mut b.count, &[(0, "自動", "放不下時改用兩支"), (1, "單支", "一支寬的"), (2, "兩支", "左右各一支，各放一條導軌")]);
+        }
+    });
+    section(ui, "③", "導軌");
+    cards(
+        ui,
+        &mut s.guide.kind,
+        &[
+            (GuideKind::Shaft, "光軸", Icon::Shaft, "圓軸配直線軸承，成本低"),
+            (GuideKind::Rail, "線性滑軌", Icon::Rail, "方形滑軌配滾珠滑塊，剛性與精度較高"),
+        ],
+    );
+    grid(ui, "guide", |ui| {
+        let g = &mut s.guide;
+        if g.kind == GuideKind::Rail {
+            list(ui, "rail", "型號", &mut g.rail, RailModel::ALL, |x| x.label_zh().into());
+        } else {
+            switch_row(
+                ui,
+                "固定方式",
+                &mut g.shaft_mount,
+                &[(ShaftMount::Ends, "兩端固定", "光軸架在兩塊端板之間"), (ShaftMount::Supported, "全長支撐", "SBR 鋁支撐座，只能裝在板材上")],
+            );
+            let sizes = shaft_sizes(g.shaft_mount);
+            if g.shaft_mount == ShaftMount::Supported && g.shaft_diameter < 16.0 {
+                g.shaft_diameter = 16.0;
+            }
+            list(ui, "shaft", "直徑", &mut g.shaft_diameter, sizes, |x| format!("Ø{x} mm"));
+        }
+        let l = ui.label("每軌滑塊");
+        ui.horizontal(|ui| {
+            let (least, most) = (*limits::BLOCKS.start(), *limits::BLOCKS.end());
+            if named(ui.add_enabled(g.blocks > least, egui::Button::new("−")), "減少滑塊").clicked() {
+                g.blocks -= 1;
+            }
+            ui.add(DragValue::new(&mut g.blocks).range(limits::BLOCKS).speed(0.05).suffix(" 個")).labelled_by(l.id).on_hover_text("1 到 8 個，等距排列。越多壽命越長、抗翻轉越好，但滑台和底座也越長");
+            if named(ui.add_enabled(g.blocks < most, egui::Button::new("+")), "增加滑塊").clicked() {
+                g.blocks += 1;
+            }
+            ui.weak(format!("兩軌共 {} 個", 2 * g.blocks));
+        });
+        ui.end_row();
+        auto_row(ui, "導軌間距", &mut g.spacing, " mm", limits::SPACING, d.as_ref().map(|d| d.spacing), "兩支導軌的中心距");
+    });
+    section(ui, "④", "傳動");
+    cards(
+        ui,
+        &mut s.drive.kind,
+        &[
+            (DriveKind::Screw, "螺桿", Icon::Screw, "精度高、推力大"),
+            (DriveKind::Belt, "皮帶", Icon::Belt, "速度快、行程可以很長"),
+        ],
+    );
+    // a link decides where the belt and the motor are
+    let link = role.link();
+    let fixed = link != Link::Motors && s.drive.kind == DriveKind::Belt;
+    if fixed {
+        ui.weak(format!("{}：皮帶方向由連動方式決定，帶輪有自己的軸，馬達經聯軸器帶動。", link.label_zh()));
+    } else if s.drive.kind == DriveKind::Belt {
+        ui.label("皮帶方向");
+        cards(
+            ui,
+            &mut s.drive.belt_plane,
+            &[
+                (BeltPlane::Vertical, "皮帶垂直", Icon::BeltPlane(BeltPlane::Vertical), "皮帶立著：上下兩股，帶輪軸和馬達軸是水平的"),
+                (BeltPlane::Horizontal, "皮帶水平", Icon::BeltPlane(BeltPlane::Horizontal), "皮帶平躺：左右兩股等高，帶輪軸和馬達軸是直立的"),
+            ],
+        );
+    }
+    grid(ui, "drive", |ui| {
+        let r = &mut s.drive;
+        if r.kind == DriveKind::Screw {
+            list(ui, "screw", "螺桿", &mut r.screw, ScrewModel::ALL, |x| {
+                let k = catalog::screw(x);
+                if k.ball { format!("{}　Ø{}×{} 滾珠 Ca {} kN", k.name, k.d, k.lead, plain(1e-3 * k.rating, 1)) } else { format!("{}　Ø{}×{} 梯形{}", k.name, k.d, k.lead, if k.holds { " 自鎖" } else { "" }) }
+            });
+        } else {
+            list(ui, "belt", "皮帶", &mut r.belt, BeltModel::ALL, |x| format!("{}　容許 {} N", x.label_zh(), catalog::belt(x).pull));
+            auto_count(ui, "帶輪齒數", &mut r.pulley_teeth, " 齒", limits::TEETH, d.as_ref().map(|d| d.pulley_teeth), "帶動滑台的帶輪");
+        }
+    });
+    if s.drive.kind == DriveKind::Screw {
+        if catalog::units(s.drive.screw).is_some() {
+            ui.label("螺桿兩端的軸承");
+            cards(
+                ui,
+                &mut s.drive.ends,
+                &[
+                    (ScrewEnds::Plates, "端板內裝軸承", Icon::Ends(ScrewEnds::Plates), "軸承直接裝進端板，馬達端用一對角接觸軸承；最省空間"),
+                    (ScrewEnds::Units, "FK／FF 支撐座", Icon::Ends(ScrewEnds::Units), "買現成的支撐座鎖在端板外側，軸端照型錄加工"),
+                ],
+            );
+        } else {
+            s.drive.ends = ScrewEnds::Plates;
+            ui.weak("這支螺桿太細，沒有合用的 FK／FF 支撐座；軸承裝在端板裡。");
+        }
+    }
+    section(ui, "⑤", "馬達");
+    let screw = s.drive.kind == DriveKind::Screw;
+    let flat = !screw && s.drive.belt_plane == BeltPlane::Horizontal;
+    let m = &mut s.motor;
+    cards(
+        ui,
+        &mut m.coupling,
+        &[
+            (Coupling::Direct, "直結", Icon::Direct, "馬達軸直接帶動螺桿或帶輪"),
+            (Coupling::Belt, "皮帶偏置", Icon::BeltOffset, "馬達放在旁邊或下方，用皮帶帶動，可以改變減速比"),
+            (Coupling::Gear, "齒輪偏置", Icon::GearOffset, "馬達放在旁邊或下方，用一對齒輪帶動，可以改變減速比"),
+        ],
+    );
+    let stepper = catalog::motor(m.model).stepper();
+    let mut kind = stepper;
+    cards(ui, &mut kind, &[(true, "步進", Icon::Motor(true), "便宜、低速扭矩大；可選開迴路或附編碼器的閉迴路"), (false, "伺服", Icon::Motor(false), "轉速高、有瞬間峰值扭矩，可以附煞車")]);
+    if kind != stepper {
+        m.model = like(m.model, |k| k.stepper() == kind);
+    }
+    grid(ui, "motor", |ui| {
+        let series = catalog::motor(m.model).series;
+        let mut chosen = series;
+        let all: Vec<MotorSeries> = MotorSeries::ALL.iter().copied().filter(|x| models(*x).any(|k| catalog::motor(k).stepper() == kind)).collect();
+        list(ui, "motor_series", "廠牌系列", &mut chosen, &all, |x| x.label_zh().into());
+        if chosen != series {
+            m.model = like(m.model, |k| k.series == chosen);
+        }
+        list(ui, "model", "型號", &mut m.model, &models(chosen).collect::<Vec<_>>(), motor_label);
+        let k = catalog::motor(m.model);
+        ui.label("尺寸");
+        let holes = if k.stepper() { format!("孔距 {}", plain(k.holes, 2)) } else { format!("孔 PCD {}", plain(k.holes * std::f64::consts::SQRT_2, 1)) };
+        ui.weak(format!("□{} 軸 Ø{}×{} 止口 Ø{} {holes}", k.size, k.shaft[0], k.shaft[1], k.pilot[0]));
+        ui.end_row();
+        if k.brake[0] > 0.0 {
+            switch_row(ui, "煞車", &mut m.brake, &[(false, "無", "一般型"), (true, "附煞車", "斷電時夾住馬達軸；垂直安裝要選這個。馬達會變長")]);
+        }
+        switch_row(ui, match role { Role::Y(_) => "前後端", Role::Z(_) => "上下端", _ => "左右位置" }, &mut m.side, &role.ends());
+        let offset = m.coupling != Coupling::Direct;
+        if offset && (!flat || fixed && !role.on_side()) {
+            let hint = if screw { "馬達折回，放在底座旁邊" } else { "馬達在端部外側" };
+            switch_row(ui, "偏置方向", &mut m.offset, &if role.on_side() { [(Offset::Beside, "上下", "馬達在底座的上面或下面"), (Offset::Below, "背面", "馬達在底座背後")] } else { [(Offset::Beside, "水平（旁邊）", hint), (Offset::Below, "垂直（下方）", "馬達在底座下面，底座要墊高")] });
+        }
+        if !screw && !offset && !fixed {
+            let own = "帶輪有自己的軸和兩顆軸承，馬達只承受扭矩，不承受皮帶拉力";
+            switch_row(ui, "帶輪", &mut m.pulley, &[(PulleyDrive::MotorShaft, "裝在馬達軸", "最簡單，皮帶拉力由馬達軸承受"), (PulleyDrive::Coupler, "經聯軸器", own)]);
+        }
+        if flat && !fixed || fixed && link == Link::Belt && !role.on_side() {
+            let hang = "馬達朝下吊在端部，底座要墊高或讓那一端懸空";
+            switch_row(ui, "上下位置", &mut m.level, &[(Level::Above, "上方", "馬達直立在端部上方"), (Level::Below, "下方", hang)]);
+        }
+        if !screw && !flat && !fixed || fixed && link == Link::Belt && role.on_side() || screw && offset && m.offset == Offset::Beside {
+            switch_row(ui, "放在哪一面", &mut m.face, &faces);
+        }
+        if offset {
+            ui.label("減速比");
+            ui.horizontal(|ui| {
+                ui.add(DragValue::new(&mut m.ratio).range(limits::RATIO).clamp_existing_to_range(false).speed(0.01).max_decimals(3).suffix(" : 1"))
+                    .on_hover_text("馬達轉幾圈，螺桿或帶輪轉一圈。大於 1 是減速");
+                for r in [1.0, 1.5, 2.0, 3.0] {
+                    if ui.small_button(format!("{r}")).clicked() {
+                        m.ratio = r;
+                    }
+                }
+            });
+            ui.end_row();
+            let z = d.as_ref().map(|d| d.offset_teeth).filter(|z| z[0] > 0);
+            auto_count(ui, "馬達端齒數", &mut m.motor_teeth, " 齒", limits::TEETH, z.map(|z| z[0]), "自動時依減速比和軸距決定");
+            auto_count(ui, "從動端齒數", &mut m.driven_teeth, " 齒", limits::TEETH, z.map(|z| z[1]), "兩端都指定時，減速比由齒數決定");
+            if m.coupling == Coupling::Gear {
+                auto_row(ui, "模數", &mut m.module, "", limits::MODULE, d.as_ref().map(|d| d.module).filter(|v| *v > 0.0), "齒輪模數");
+            }
+        }
+        auto_row(ui, "馬達長度", &mut m.length, " mm", limits::MOTOR_LENGTH, Some(if m.brake && catalog::motor(m.model).brake[0] > 0.0 { catalog::motor(m.model).brake[0] } else { catalog::motor(m.model).length }), "馬達本體長度，依型錄填寫");
+    });
+    if m.coupled(s.drive.kind) || fixed {
+        ui.add_space(4.0);
+        ui.label(RichText::new("聯軸器").size(14.5).strong());
+        ui.add_space(2.0);
+        let c = &mut m.coupler;
+        let hints = [
+            "一體式，沒有撓性。兩軸必須非常準地對齊",
+            "一體式鋁件切出細槽，無背隙，適合小扭矩的步進馬達",
+            "兩個輪轂夾著彈性梅花墊，能吸收衝擊，容許些微偏心",
+            "兩個輪轂夾著薄鋼片，剛性高、無背隙，適合伺服馬達",
+        ];
+        let all: Vec<_> = CouplerKind::ALL.iter().zip(hints).map(|(k, hint)| (*k, k.label_zh(), Icon::Coupler(*k), hint)).collect();
+        cards(ui, &mut c.kind, &all);
+        grid(ui, "coupler", |ui| {
+            let size = d.as_ref().map(|d| d.coupler).filter(|c| c[0] > 0.0);
+            auto_row(ui, "外徑", &mut c.diameter, " mm", limits::COUPLER_DIAMETER, size.map(|c| c[0]), "自動時選裝得下兩支軸、扭矩也足夠的最小尺寸");
+            auto_row(ui, "長度", &mut c.length, " mm", limits::COUPLER_LENGTH, size.map(|c| c[1]), "聯軸器全長");
+        });
+    }
+    section(ui, "⑥", "極限開關");
+    grid(ui, "limits", |ui| {
+        let l = &mut s.limits;
+        let ends = match role {
+            Role::Y(_) => ["前極限", "後極限"],
+            Role::Z(_) => ["下極限", "上極限"],
+            _ => ["左極限", "右極限"],
+        };
+        switch_row(
+            ui,
+            "種類",
+            &mut l.kind,
+            &[(SwitchKind::Microswitch, "滾輪微動", "SS-5GL2 滾輪臂微動開關"), (SwitchKind::Inductive, "M8 近接", "M8 電感式近接開關，不接觸")],
+        );
+        for (one, label) in [(&mut l.left, ends[0]), (&mut l.right, ends[1])] {
+            ui.horizontal(|ui| {
+                named(ui.checkbox(&mut one.enabled, label), label);
+            });
+            ui.add_enabled_ui(one.enabled, |ui| switch(ui, &mut one.face, &faces));
+            ui.end_row();
+        }
+        number_row(ui, "觸發位置", &mut l.overtravel, " mm", limits::OVERTRAVEL, 0.1, "超出有效行程多少時觸發");
+    });
+    section(ui, "⑦", "行程兩端擋塊");
+    grid(ui, "stops", |ui| {
+        let t = &mut s.stops;
+        switch_row(
+            ui,
+            "材質",
+            &mut t.kind,
+            &[(StopKind::None, "不裝", "只靠極限開關"), (StopKind::Urethane, "優力膠", "PU 90A，會壓縮、吸收撞擊"), (StopKind::Nylon, "尼龍", "PA6，硬、定位明確，但幾乎不吸震")],
+        );
+        if t.kind != StopKind::None {
+            switch_row(ui, "形狀", &mut t.shape, &[(StopShape::Round, "圓形", "圓柱，沿軸向受壓"), (StopShape::Square, "方形", "方塊")]);
+            let now = d.as_ref().map(|d| d.stop).filter(|v| v[0] > 0.0);
+            auto_row(ui, if t.shape == StopShape::Round { "直徑" } else { "邊長" }, &mut t.size, " mm", limits::STOP_SIZE, now.map(|v| v[0]), "每端兩顆，左右對稱");
+            auto_row(ui, "擋塊長度", &mut t.length, " mm", limits::STOP_LENGTH, now.map(|v| v[1]), "沿軸向；不能大於直徑或邊長。底座會自動加長，讓極限開關先觸發");
+        }
+    });
+    section(ui, "⑧", "負載");
+    grid(ui, "load", |ui| {
+        let l = &mut s.load;
+        number_row(ui, load.0, &mut l.mass, " kg", 0.0..=1000.0, 0.1, load.1);
+        number_row(ui, "速度", &mut l.speed, " mm/s", 1.0..=5000.0, 1.0, "要跑多快");
+        number_row(ui, "加速度", &mut l.acceleration, " mm/s²", 1.0..=50000.0, 10.0, "加減速的快慢");
+        number_row(ui, "切削力", &mut l.force, " N", 0.0..=50000.0, 1.0, "與移動方向相反的外力，例如切削力");
+        if role == Role::Alone {
+            ui.label("安裝方向");
+            switch(ui, &mut l.mounting, &[(Mounting::Horizontal, "水平", "平放"), (Mounting::Vertical, "垂直", "直立；馬達要撐住全部重量")]);
+            ui.end_row();
+        }
+    });
+    section(ui, "⑨", "滑台");
+    grid(ui, "carriage", |ui| {
+        let size = d.as_ref().map(|d| d.carriage);
+        let c = &mut s.carriage;
+        auto_row(ui, "長度", &mut c.length, " mm", limits::CARRIAGE, size.map(|s| s[0]), "沿著行程方向");
+        auto_row(ui, "寬度", &mut c.width, " mm", limits::CARRIAGE, size.map(|s| s[1]), "垂直於行程方向");
+        auto_row(ui, "厚度", &mut c.thickness, " mm", limits::CARRIAGE_THICKNESS, size.map(|s| s[2]), "依滑塊螺絲大小決定");
+        stock_row(ui, "carriage_stock", "滑台材質", &mut c.material);
+        stock_row(ui, "plates_stock", "其他板件材質", &mut s.plates);
+    });
+}
+
+impl App {
+    pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // keep the content clear of the floating scroll bar
+            ui.set_max_width(ui.available_width() - 8.0);
+            let shown = self.shown().cloned();
+            let dims = |k: usize| shown.as_ref().and_then(|m| m.nth(k)).map(|m| m.layout.dims.clone());
+            match self.page {
+                Page::Axis => axis_editor(ui, &mut self.axis, dims(0), Role::Alone, LOAD),
+                Page::Table => {
+                    table_editor(ui, &mut self.table, shown.as_ref().and_then(|m| m.table()).map(|t| &t.dims));
+                    axes_editor(ui, &mut self.chosen, &mut self.table, None, &dims);
+                }
+                Page::Xyz => {
+                    let xyz = shown.as_ref().and_then(|m| m.xyz());
+                    let s = &mut self.xyz;
+                    xyz_editor(ui, s, xyz.map(|t| &t.dims));
+                    if !s.split() {
+                        table_editor(ui, &mut s.table, xyz.and_then(|t| t.table.as_ref()).map(|t| &t.dims));
+                    }
+                    let (mount, to) = (s.mount, Ahead::of(s));
+                    axes_editor(ui, &mut self.chosen, &mut s.table, Some((&mut s.z, mount, to)), &dims);
+                }
+            }
+            ui.add_space(10.0);
+        });
+    }
+}
+
+/// The parameters of one of the axes. `z`: the third one, how they carry each other, and where it looks.
+fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&mut AxisSpec, ZMount, Ahead)>, dims: &dyn Fn(usize) -> Option<Dims>) {
+    ui.add_space(8.0);
+    let mount = z.as_ref().map(|z| z.1);
+    let two = t.kind == TableKind::H && !t.linked();
+    if *chosen == 2 && !two || *chosen == 3 && z.is_none() {
+        *chosen = 0;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("單軸設定").size(16.0).strong());
+        let mut all = match mount {
+            Some(ZMount::YzApart) => vec![(0, "X 軸", "下面單獨移動工件的軸")],
+            Some(ZMount::XzApart) => vec![(0, "X 軸", "架在龍門上、裝著 Z 的軸")],
+            _ if two => vec![(0, "X1（前）", "下面前面的軸"), (2, "X2（後）", "下面後面的軸；馬達的位置可以和 X1 不同，其他零件相同")],
+            _ => vec![(0, "X 軸（下）", if t.linked() { "下面的兩支軸，兩支相同" } else { "下面的軸" })],
+        };
+        all.push(match mount {
+            None => (1, "Y 軸（上）", "上面的軸，負載裝在它的滑台上"),
+            Some(ZMount::OnY) => (1, "Y 軸（上）", "上面的軸，Z 軸裝在它的滑台上"),
+            Some(ZMount::Apart) => (1, "Y 軸（上）", "上面的軸，工件在它的滑台上"),
+            Some(ZMount::YzApart) => (1, "Y 軸", "在 X 後面、裝著 Z 的軸"),
+            Some(ZMount::XzApart) => (1, "Y 軸", "下面單獨移動工件的軸"),
+        });
+        if z.is_some() {
+            all.push((3, "Z 軸", "上下移動的軸"));
+        }
+        switch(ui, chosen, &all);
+    });
+    if *chosen != 3 {
+        let copy = ui.button(if *chosen != 1 { "把 X 軸的機構套用到 Y 軸" } else { "把 Y 軸的機構套用到 X 軸" }).on_hover_text("底座、導軌、傳動、馬達、極限開關與滑台；行程與負載不變").clicked();
+        if copy {
+            let (from, to) = if *chosen != 1 { (&t.x, &mut t.y) } else { (&t.y, &mut t.x) };
+            *to = AxisSpec { travel: to.travel, load: to.load.clone(), ..from.clone() };
+        }
+    }
+    let [x_load, y_load] = match mount {
+        None => [BESIDES_Y, LOAD],
+        Some(ZMount::OnY) => [BESIDES_Y, BESIDES_Z],
+        Some(ZMount::Apart) => [BESIDES_Y, WORKPIECE],
+        Some(ZMount::YzApart) => [WORKPIECE, BESIDES_Z],
+        Some(ZMount::XzApart) => [BESIDES_Z, WORKPIECE],
+    };
+    let link = if t.linked() { t.link } else { Link::Motors };
+    let d = dims(*chosen).or_else(|| dims(0));
+    ui.push_id(*chosen, |ui| match (*chosen, z) {
+        (3, Some((z, _, to))) => axis_editor(ui, z, d, Role::Z(to), ("負載重量", "裝在 Z 滑台上的東西：主軸、夾爪、點膠頭等，不含滑台本身")),
+        (1, _) => axis_editor(ui, &mut t.y, d, Role::Y(t.y_pose), y_load),
+        (2, _) => {
+            // where the motor is belongs to X2, everything else to both
+            let (mut s, pose) = t.second();
+            ui.weak("馬達的左右、放在哪一面、偏置方向與皮帶方向只屬於 X2，其他和 X1 共用。");
+            axis_editor(ui, &mut s, d, Role::X(pose, link), x_load);
+            let q = Second::of(&s, pose);
+            let own = Second::of(&t.x, t.x_pose);
+            if q != t.x2.unwrap_or(own) {
+                t.x2 = Some(q);
+            }
+            (s.motor.side, s.motor.face, s.motor.offset, s.motor.level, s.drive.belt_plane) = (own.side, own.face, own.offset, own.level, own.belt_plane);
+            t.x = s;
+        }
+        _ => keep_second(t, |t| axis_editor(ui, &mut t.x, d, Role::X(t.x_pose, link), x_load)),
+    });
+}
+
+/// How the three axes are put together, without what belongs to a table of X and Y.
+fn xyz_editor(ui: &mut Ui, s: &mut XyzSpec, d: Option<&XyzDims>) {
+    section(ui, "", "三軸的組合方式");
+    let mut mount = s.mount;
+    let all = [
+        (ZMount::OnY, "Z 搭在 Y 上", Icon::Mount(ZMount::OnY), "X 帶著 Y、Y 帶著 Z，工件不動"),
+        (ZMount::Apart, "Z 獨立於 XY", Icon::Mount(ZMount::Apart), "XY 平台移動工件，Z 軸裝在自己的機架上"),
+        (ZMount::YzApart, "X 獨立、YZ 一起", Icon::Mount(ZMount::YzApart), "X 軸單獨移動工件；Y 軸在 X 後面，用三角架帶著 Z，不跨過 X"),
+        (ZMount::XzApart, "Y 獨立、XZ 一起", Icon::Mount(ZMount::XzApart), "龍門型：Y 軸單獨移動工件；X 軸固定在加高的立柱上，帶著 Z"),
+    ];
+    for row in all.chunks(2) {
+        cards(ui, &mut mount, row);
+    }
+    if mount != s.mount {
+        if matches!(mount, ZMount::XzApart | ZMount::YzApart) {
+            s.stand.kind = StandKind::Portal;
+        }
+        s.arrange(mount);
+        s.stiffen();
+    }
+    let split = s.split();
+    let xz = s.mount == ZMount::XzApart;
+    let behind = s.mount == ZMount::YzApart;
+    if split {
+        let mut place = |ui: &mut Ui, x: bool, low: bool, only: Option<Pose>| {
+            let t = &mut s.table;
+            let (name, a, pose) = if x { ("X", &mut t.x, &mut t.x_pose) } else { ("Y", &mut t.y, &mut t.y_pose) };
+            let title = if low { format!("{name} 軸（下，單獨移動工件）") } else if behind { format!("{name} 軸（在 X 後面，裝著 Z）") } else { format!("{name} 軸（架在上面，裝著 Z）") };
+            let mut q = Second::of(a, *pose);
+            placing(ui, name, &title, a, &mut q, Link::Motors, only);
+            *pose = q.pose;
+            put(a, q);
+        };
+        place(ui, !xz, true, Some(Pose::Flat));
+        place(ui, xz, false, behind.then_some(Pose::Flat));
+    }
+    ui.label(RichText::new("Z 軸").strong());
+    ui.horizontal(|ui| {
+        ui.label("馬達");
+        switch_of(ui, "Z 馬達", &mut s.z.motor.side, &[(Side::Right, "在上端", "馬達在 Z 軸的上端"), (Side::Left, "在下端", "馬達在 Z 軸的下端，離工件較近")]);
+    });
+    let (free, carrier) = (s.mount == ZMount::Apart || !behind && s.beam().1 == Pose::Flat, if xz { "X" } else { "Y" });
+    grid(ui, "xyz", |ui| {
+        if free {
+            let both = if xz { [(Side::Right, "朝前", "Z 滑台面朝 −Y"), (Side::Left, "朝後", "Z 滑台面朝 +Y")] } else { [(Side::Left, "朝左", "Z 滑台面朝 −X"), (Side::Right, "朝右", "Z 滑台面朝 +X")] };
+            switch_row(ui, "Z 滑台面", &mut s.look, &both);
+        } else {
+            ui.label("Z 滑台面");
+            let why = if behind { "Z 在 Y 軸的前端，固定朝前".to_string() } else { format!("{carrier} 軸立著時，Z 軸裝在它的滑台面上，方向相同") };
+            ui.weak(if xz || behind { "朝前 (−Y)" } else { "朝右 (+X)" }).on_hover_text(why);
+            ui.end_row();
+        }
+        let hint = match s.mount {
+            ZMount::OnY => "Z 滑台在最低點時，它的下緣離機台面多高。自動時盡量往下掛",
+            ZMount::YzApart => "Z 滑台在最低點時，它的下緣離 X 滑台面多高。自動時 Z 軸固定部分下面留 50 mm",
+            _ => "Z 滑台在最低點時，它的下緣離 Y 滑台面多高。自動時 Z 軸固定部分下面留 50 mm",
+        };
+        auto_row(ui, "Z 下方淨空", &mut s.room, " mm", limits::ROOM, d.map(|d| d.room[0]), hint);
+        number_row(ui, "Z 負載重心", &mut s.load_height, " mm", limits::LOAD_HEIGHT, 1.0, "Z 負載的重心離 Z 滑台面多遠，用來計算滑塊的偏心負荷；主軸或夾爪的中心就在這裡");
+        if split {
+            number_row(ui, "工件重心", &mut s.table.load_height, " mm", limits::LOAD_HEIGHT, 1.0, "工件的重心離下面那支軸的滑台面多高");
+        }
+        auto_row(ui, "Z 連接板厚度", &mut s.plate, " mm", limits::PLATE, d.map(|d| d.plate), "安裝板、連接板、直立板與肋板共用的板厚");
+        stock_row(ui, "xyz_stock", "Z 連接件材質", &mut s.material);
+    });
+    if s.mount == ZMount::OnY {
+        return;
+    }
+    section(ui, "", match s.mount {
+        ZMount::Apart => "Z 軸的機架",
+        ZMount::XzApart => "X 軸的機架",
+        _ => "Y 軸的墊高（在 X 後面）",
+    });
+    let k = &mut s.stand;
+    if behind {
+        let mut chosen = (!k.on_floor).then_some(k.kind);
+        let kinds = [
+            (None, "不墊高", Icon::Behind(None), "Y 底座直接鎖在機台面，最穩；三角架的直樑比較長"),
+            (Some(StandKind::Portal), "前後兩柱", Icon::Behind(Some(StandKind::Portal)), "兩支立柱一前一後撐住 Y 底座，都在 X 後面"),
+            (Some(StandKind::Column), "單柱", Icon::Behind(Some(StandKind::Column)), "只有一支立柱撐在 Y 底座中間，比較軟"),
+        ];
+        cards(ui, &mut chosen, &kinds);
+        k.on_floor = chosen.is_none();
+        k.kind = chosen.unwrap_or(k.kind);
+    } else {
+        let kinds = [
+            (StandKind::Portal, "龍門", Icon::Stand(StandKind::Portal), "兩支立柱跨過下面的軸，剛性好"),
+            (StandKind::Column, "單柱懸臂", Icon::Stand(StandKind::Column), "只有一支立柱，三面開放，但比較軟"),
+        ];
+        cards(ui, &mut k.kind, &kinds);
+    }
+    let floor = behind && k.on_floor;
+    let raised = if floor { "Z 再加高" } else { "立柱加高" };
+    grid(ui, "stand", |ui| {
+        if k.kind == StandKind::Column && !behind {
+            switch_row(ui, "立柱位置", &mut k.place, &if xz { [(Face::Front, "左側", "−X 那一側"), (Face::Back, "右側", "+X 那一側")] } else { [(Face::Front, "前側", "−Y 那一側"), (Face::Back, "後側", "+Y 那一側")] });
+        }
+        if behind {
+            ui.label("Z 斜撐");
+            ui.checkbox(&mut k.brace, "加斜撐").on_hover_text("三角架兩側各一支斜撐，從 Z 背後直樑的頂端拉到 Y 滑台上橫樑的尾端");
+            ui.end_row();
+        }
+        series_rows(ui, "stand_series", &mut k.series);
+        let (along, across) = if xz { ("寬度格數 (Y)", "寬度格數 (X)") } else { ("寬度格數 (X)", "寬度格數 (Y)") };
+        switch_row(ui, along, &mut k.wide, &[(1, "1 格", "單格"), (2, "2 格", "雙格，較穩")]);
+        switch_row(ui, across, &mut k.high, &[(2, "2 格", if behind { "立柱前後兩格，三角架橫樑高兩格" } else { "立柱沿橫樑方向兩格" }), (3, "3 格", "比較硬"), (4, "4 格", "最硬")]);
+        if s.room == 0.0 {
+            number_row(ui, raised, &mut k.raise, " mm", limits::RAISE, 1.0, if floor { "Z 在直樑上再往上移多少，讓下面放得下更高的工件；橫樑不會變高" } else { "立柱比需要的最小高度再高多少，讓下面放得下更高的工件" });
+        } else {
+            ui.label(raised);
+            ui.weak("由上面的「Z 下方淨空」決定").on_hover_text("把 Z 下方淨空改回自動，就可以直接填要加高多少");
+            ui.end_row();
+        }
+        if let Some(d) = d.and_then(|d| d.stand.as_ref()) {
+            ui.label(if floor { "三角架" } else { "立柱長度" });
+            let frame = d.frame.as_ref().map(|f| {
+                let post = if floor { String::new() } else { format!("{} mm；三角架", plain(d.post, 1)) };
+                format!("{post}直樑 {}、橫樑 {} mm", plain(f.upright[0], 0), plain(f.beam[0], 0))
+            });
+            ui.weak(frame.unwrap_or_else(|| format!("{} mm，{} {} mm", plain(d.post, 1), if k.kind == StandKind::Portal { "柱間淨寬" } else { "中心到立柱" }, plain(d.throat, 1))));
+            ui.end_row();
+        }
+    });
+}
+
+/// Changes the first lower axis. The second one stays as it is, also if it was like the first one until now.
+fn keep_second(t: &mut TableSpec, change: impl FnOnce(&mut TableSpec)) {
+    let before = Second::of(&t.x, t.x_pose);
+    change(t);
+    if t.kind == TableKind::H && !t.linked() && t.x2.is_none() && Second::of(&t.x, t.x_pose) != before {
+        t.x2 = Some(before);
+    }
+}
+
+/// How one axis lies, and where its motor is. `only`: there is no choice how it lies.
+fn placing(ui: &mut Ui, label: &str, title: &str, x: &AxisSpec, q: &mut Second, link: Link, only: Option<Pose>) {
+    ui.label(RichText::new(title).strong());
+    let names = [format!("{label} 橫著"), format!("{label} 立著")];
+    let up = upright(x, q.pose);
+    let before = q.pose;
+    if let Some(pose) = only {
+        q.pose = pose;
+    } else {
+        cards(
+            ui,
+            &mut q.pose,
+            &[
+                (Pose::Flat, &names[0], Icon::Pose(Pose::Flat), "平放，滑台朝上"),
+                (Pose::OnSide, &names[1], Icon::Pose(Pose::OnSide), "繞行程方向轉 90°，滑台朝側面；底座抗下垂較強"),
+            ],
+        );
+    }
+    let belt = x.drive.kind == DriveKind::Belt;
+    if belt && link == Link::Motors && q.pose != before {
+        // the motor stays as it was seen
+        set_upright(&mut q.belt_plane, q.pose, up);
+    }
+    let of = format!("{label} ");
+    ui.horizontal(|ui| {
+        ui.label("馬達");
+        let ends = if label == "Y" { [(Side::Left, "在前端", "馬達在 Y 軸的前端 (−Y)"), (Side::Right, "在後端", "馬達在 Y 軸的後端 (+Y)")] } else { [(Side::Left, "在左", "馬達在軸的左端 (−X)"), (Side::Right, "在右", "馬達在軸的右端 (+X)")] };
+        switch_of(ui, &format!("{of}馬達"), &mut q.side, &ends);
+        ui.add_space(8.0);
+        if !belt {
+            ui.weak("橫躺").on_hover_text("螺桿傳動的馬達沿著螺桿方向，只能橫躺；改用皮帶傳動才可以直立");
+        } else if link != Link::Motors {
+            ui.weak(if up { "直立" } else { "橫躺" }).on_hover_text("連動時由連動方式決定");
+        } else {
+            let mut stands = upright(&AxisSpec { drive: Drive { belt_plane: q.belt_plane, ..x.drive.clone() }, ..x.clone() }, q.pose);
+            let was = stands;
+            switch_of(ui, &format!("{of}馬達"), &mut stands, &[(false, "橫躺", "馬達軸是水平的"), (true, "直立", "馬達軸是垂直的")]);
+            if stands != was {
+                set_upright(&mut q.belt_plane, q.pose, stands);
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
+/// Puts the place of the motor back into the spec of an axis.
+fn put(s: &mut AxisSpec, q: Second) {
+    (s.motor.side, s.drive.belt_plane) = (q.side, q.belt_plane);
+}
+
+/// How the axes of a table are put together.
+fn table_editor(ui: &mut Ui, t: &mut TableSpec, d: Option<&TableDims>) {
+    section(ui, "", "平台型式");
+    cards(
+        ui,
+        &mut t.kind,
+        &[
+            (TableKind::Cross, "十字型", Icon::Table(TableKind::Cross), "Y 軸橫跨在 X 軸的滑台上"),
+            (TableKind::H, "H 型", Icon::Table(TableKind::H), "左右兩支 X 軸撐住 Y 軸的兩端"),
+        ],
+    );
+    if t.kind == TableKind::H {
+        ui.label("兩支 X 軸的連動");
+        let before = t.link;
+        cards(
+            ui,
+            &mut t.link,
+            &[
+                (Link::Motors, "兩顆馬達", Icon::Link(Link::Motors), "兩支 X 軸各有一顆馬達，由控制器同步"),
+                (Link::Belt, "長皮帶", Icon::Link(Link::Belt), "一顆馬達，用一條長的環形皮帶把轉動傳到另一支 X 軸。螺桿和皮帶傳動都可以用"),
+                (Link::Shaft, "長軸", Icon::Link(Link::Shaft), "一顆馬達，用一支長軸接起兩支 X 軸的帶輪。X 軸要用皮帶傳動，選了會自動改成皮帶"),
+            ],
+        );
+        if t.link == Link::Shaft && before != Link::Shaft {
+            t.x.drive.kind = DriveKind::Belt;
+        }
+        let k = d.and_then(|d| d.link.as_ref()).filter(|k| k.kind == t.link);
+        if t.link == Link::Belt {
+            grid(ui, "link", |ui| {
+                list(ui, "link_belt", "皮帶型號", &mut t.link_belt, BeltModel::ALL, |x| format!("{}　容許 {} N", x.label_zh(), catalog::belt(x).pull));
+                auto_count(ui, "連動帶輪", &mut t.link_teeth, " 齒", limits::TEETH, k.map(|k| k.teeth), "兩支 X 軸上的連動帶輪，齒數相同");
+                if let Some(k) = k {
+                    ui.label("皮帶長度");
+                    ui.weak(format!("{} 齒 {} mm，{}", k.belt_teeth, plain(k.length, 1), if k.stock { "現成長度" } else { "訂製接合" }));
+                    ui.end_row();
+                }
+            });
+        } else if t.link == Link::Shaft {
+            grid(ui, "link", |ui| {
+                auto_row(ui, "長軸直徑", &mut t.link_shaft, " mm", limits::LINK_SHAFT, k.map(|k| k.shaft), "自動時選不會甩動、扭轉也夠小的最小直徑");
+                if let Some(k) = k {
+                    ui.label("長軸長度");
+                    ui.weak(format!("{} mm，兩端各一個 Ø{} 聯軸器", plain(k.length, 1), plain(k.coupler[0], 1)));
+                    ui.end_row();
+                }
+            });
+        }
+    }
+    let two = t.kind == TableKind::H && !t.linked();
+    let link = if t.linked() { t.link } else { Link::Motors };
+    let (second, second_pose) = t.second();
+    keep_second(t, |t| {
+        let x = t.lower();
+        let mut q = Second::of(&t.x, t.x_pose);
+        placing(ui, if two { "X1" } else { "X" }, if two { "X1 軸（下，前面）" } else { "X 軸（下）" }, &x, &mut q, link, None);
+        t.x_pose = q.pose;
+        put(&mut t.x, q);
+    });
+    if two {
+        let own = Second::of(&second, second_pose);
+        let mut q = own;
+        placing(ui, "X2", "X2 軸（下，後面）", &second, &mut q, link, None);
+        if q != own {
+            t.x2 = Some(q);
+        }
+        if t.mixed() {
+            grid(ui, "raise", |ui| {
+                switch_row(
+                    ui,
+                    "橫著那支的墊高",
+                    &mut t.raise,
+                    &[(Raise::Base, "底板墊高", "整支軸用墊高座墊起來；滑台輕，加速快"), (Raise::Carriage, "滑座墊高", "軸貼著機台，墊高裝在滑台上；底座穩，但滑台比較重、比較高")],
+                );
+            });
+        }
+    }
+    let mut q = Second::of(&t.y, t.y_pose);
+    placing(ui, "Y", "Y 軸（上）", &t.y, &mut q, Link::Motors, None);
+    t.y_pose = q.pose;
+    put(&mut t.y, q);
+    grid(ui, "table", |ui| {
+        if t.kind == TableKind::H {
+            auto_row(ui, "兩腳間距", &mut t.leg_distance, " mm", limits::LEGS, d.map(|d| d.legs).filter(|v| *v > 0.0), "兩個連接板中心的距離。自動時盡量靠近 Y 軸兩端");
+        }
+        auto_row(ui, "連接板厚度", &mut t.plate, " mm", limits::PLATE, d.map(|d| d.plate), "連接板、直立板、肋板與腳座共用的板厚");
+        stock_row(ui, "table_stock", "連接件材質", &mut t.material);
+        number_row(ui, "負載重心", &mut t.load_height, " mm", limits::LOAD_HEIGHT, 1.0, "負載的重心離 Y 滑台面多遠，用來計算滑塊的偏心負荷");
+    });
+}
