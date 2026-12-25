@@ -1,5 +1,7 @@
 # CNC 產生器
 
+[繁體中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+
 選好底座、導軌、傳動、馬達位置，程式就產生整組機構：3D 模型、BOM 零件表、加工圖與設計計算書。上方可切換三個頁面：**單軸致動器**、**雙軸平台**與**三軸平台**。
 
 ![單軸](docs/window.png)
