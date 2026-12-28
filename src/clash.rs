@@ -35,8 +35,7 @@ impl Shape {
 }
 
 fn shape(part: &Part, item: &Item, pos: Spot) -> Shape {
-    let place = item.placed(pos);
-    let to = place.mover();
+    let to = item.mover(pos);
     let tris: Vec<[V3; 3]> = part.slim.as_ref().unwrap_or(&part.mesh).triangles().map(|t| t.map(&to)).collect();
     let (mut lo, mut hi) = (v3(f64::MAX, f64::MAX, f64::MAX), v3(f64::MIN, f64::MIN, f64::MIN));
     for p in tris.iter().flatten() {
@@ -148,19 +147,48 @@ pub fn clashes(parts: &[Part], items: &[Item], ends: Spot) -> Vec<Clash> {
     let middle: Vec<Shape> = items.iter().map(|i| shape(&parts[i.part], i, [0.0; 3])).collect();
     let steps = |k: usize| if ends[k] > 0.0 { vec![0.0, ends[k], -ends[k]] } else { vec![0.0] };
     let places: Vec<Spot> = steps(0).into_iter().flat_map(|a| steps(1).into_iter().map(move |b| [a, b])).flat_map(|[a, b]| steps(2).into_iter().map(move |c| [a, b, c])).collect();
+    // Cache each non-linear pose once at each end of its own axis. Other
+    // carriages can only translate that geometry, including its exact bounds.
+    let poses: Vec<_> = items.iter().map(|i| {
+        let k = i.of.index();
+        if ends[k] <= 0.0 || !matches!(i.motion, Motion::Spin(_) | Motion::Bellows(_) | Motion::Scissor { .. }) {
+            return None;
+        }
+        Some([ends[k], -ends[k]].map(|end| {
+            let mut pos = [0.0; 3];
+            pos[k] = end;
+            shape(&parts[i.part], i, pos)
+        }))
+    }).collect();
+    let pose = |i: usize, mut pos: Spot| {
+        let k = items[i].of.index();
+        let body = if let Some(pair) = &poses[i] && pos[k] != 0.0 {
+            let index = usize::from(pos[k] < 0.0);
+            pos[k] = 0.0;
+            &pair[index]
+        } else {
+            &middle[i]
+        };
+        (body, items[i].shift(pos))
+    };
     // how a part moves with each of the carriages
     let ways: Vec<[V3; 3]> = items.iter().map(|i| [i.shift([1.0, 0.0, 0.0]), i.shift([0.0, 1.0, 0.0]), i.shift([0.0, 0.0, 1.0])]).collect();
     let mut jobs: Vec<(usize, usize, Spot)> = Vec::new();
     for pos in places {
-        let moved: Vec<V3> = items.iter().map(|i| i.shift(pos)).collect();
+        let moved: Vec<_> = (0..items.len()).map(|i| {
+            let (body, offset) = pose(i, pos);
+            (body.lo + offset, body.hi + offset)
+        }).collect();
+        let changes = |i: usize, k| poses[i].is_some() && items[i].of.index() == k;
         for i in 0..items.len() {
             for j in i + 1..items.len() {
-                // two parts are where they were if only a carriage has moved that moves both of them
-                if (0..3).any(|k| pos[k] != 0.0 && ways[i][k] == ways[j][k]) {
+                // Equal translation permits reuse only when neither part also
+                // rotates, folds or moves sideways on this carriage.
+                if (0..3).any(|k| pos[k] != 0.0 && ways[i][k] == ways[j][k] && !changes(i, k) && !changes(j, k)) {
                     continue;
                 }
-                let (a, b, d) = (&middle[i], &middle[j], moved[j] - moved[i]);
-                let apart = (0..3).any(|c| get(a.lo, c).max(get(b.lo, c) + get(d, c)) > get(a.hi, c).min(get(b.hi, c) + get(d, c)) - 2.0 * DEPTH);
+                let (a, b) = (moved[i], moved[j]);
+                let apart = (0..3).any(|c| get(a.0, c).max(get(b.0, c)) > get(a.1, c).min(get(b.1, c)) - 2.0 * DEPTH);
                 if !apart {
                     jobs.push((i, j, pos));
                 }
@@ -168,16 +196,8 @@ pub fn clashes(parts: &[Part], items: &[Item], ends: Spot) -> Vec<Clash> {
         }
     }
     let at = |i: usize, pos: Spot| {
-        let (item, d) = (&items[i], items[i].shift(pos));
-        if pos == [0.0; 3] {
-            Cow::Borrowed(&middle[i])
-        } else if matches!(item.motion, Motion::Spin(_)) {
-            Cow::Owned(shape(&parts[item.part], item, pos))
-        } else if d == V3::ZERO {
-            Cow::Borrowed(&middle[i])
-        } else {
-            Cow::Owned(middle[i].moved(d))
-        }
+        let (body, offset) = pose(i, pos);
+        if offset == V3::ZERO { Cow::Borrowed(body) } else { Cow::Owned(body.moved(offset)) }
     };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12);
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -303,6 +323,172 @@ mod tests {
     fn plate_supported() {
         structure(BaseKind::Plate, GuideKind::Shaft, ShaftMount::Supported);
     }
+
+    #[test]
+    fn low_load_has_one_guide_beside_one_screw() {
+        use crate::catalog::{rail, shaft_block};
+
+        for (example, base, side, blocks) in [
+            (Example::PlateRailScrew, BaseKind::Plate, Side::Right, 2),
+            (Example::PlateRailScrew, BaseKind::Extrusion, Side::Left, 1),
+            (Example::PlateSbrScrew, BaseKind::Plate, Side::Left, 3),
+            (Example::PlateShaftScrew, BaseKind::Plate, Side::Right, 2),
+        ] {
+            let mut s = example.spec();
+            (s.travel, s.base.kind, s.motor.side, s.guide.blocks, s.guide.low_load) = (120.0, base, side, blocks, true);
+            if example == Example::PlateSbrScrew {
+                s.motor.mount = MotorMount::OnePiece;
+                s.motor.bracket.flange = true;
+                s.guide.spacing = 45.0;
+            }
+            let l = layout(&s, 0.1).unwrap_or_else(|e| panic!("{example:?} {base:?}: {e}"));
+            let d = l.dims.spacing;
+            assert!(d > 0.0 && (s.guide.spacing == 0.0 || d == s.guide.spacing));
+            let y = if side == Side::Left { d } else { -d };
+            let positions = |name: &str| l.items.iter().filter(|i| l.parts[i.part].name == name).map(|i| i.place.y).collect::<Vec<_>>();
+            assert_eq!(positions("梯形螺桿"), [0.0]);
+            let (guide, block, pitch) = match s.guide.kind {
+                GuideKind::Rail => ("線性滑軌", "滑塊", rail(s.guide.rail).b),
+                GuideKind::Shaft => ("光軸", "直線軸承座", shaft_block(s.guide.shaft_diameter, s.guide.shaft_mount).unwrap().b),
+            };
+            assert_eq!(positions(guide), [y]);
+            assert_eq!(positions(block), vec![y; blocks as usize]);
+            if example == Example::PlateSbrScrew {
+                assert_eq!(positions("光軸支撐座"), [y]);
+                assert_eq!(positions("一體式馬達座").len(), 1);
+                assert_eq!(l.dims.mount_bolt, 16.0);
+            }
+            // Machining coordinates precede the rotation for a left-hand motor.
+            let plate = l.parts.iter().find(|p| p.name == "滑台板").unwrap().body.as_ref().unwrap();
+            let holes = |at: f64| plate.cuts.iter().filter(|c| c.through && c.dir == -V3::Z && ((c.at.y - at).abs() - 0.5 * pitch).abs() < 1e-6).count();
+            assert_eq!(holes(-d), 4 * blocks as usize);
+            assert_eq!(holes(d), 0);
+            let hits = clashes(&l.parts, &l.items, [0.5 * s.travel + s.overrun() - 0.2, 0.0, 0.0]);
+            assert!(hits.is_empty(), "{example:?} {base:?}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn low_load_round_trips_and_only_applies_to_screws() {
+        let mut s: AxisSpec = serde_json::from_str(r#"{"guide":{"kind":"rail"},"travel":120}"#).unwrap();
+        assert!(!s.guide.low_load && !s.low_load());
+        s.guide.low_load = true;
+        let saved = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<AxisSpec>(&saved).unwrap(), s);
+        assert!(s.low_load());
+        s.drive.kind = DriveKind::Belt;
+        assert!(!s.low_load());
+        let l = layout(&s, 0.1).unwrap();
+        assert_eq!(l.items.iter().filter(|i| l.parts[i.part].name == "線性滑軌").count(), 2);
+        assert_eq!(l.items.iter().filter(|i| l.parts[i.part].name == "滑塊").count(), 2 * s.guide.blocks as usize);
+    }
+
+    #[test]
+    fn split_guide_keeps_the_drive_and_carriage_aligned() {
+        use crate::catalog::{profile, rail, shaft_block};
+
+        for (example, base, side) in [
+            (Example::PlateSingleScrew, BaseKind::Plate, Side::Right),
+            (Example::PlateSbrScrew, BaseKind::Plate, Side::Left),
+            (Example::PlateSingleScrew, BaseKind::Extrusion, Side::Left),
+        ] {
+            let mut s = example.spec();
+            (s.travel, s.base.kind, s.motor.side) = (120.0, base, side);
+            (s.guide.low_load, s.guide.split) = (true, false);
+            if example == Example::PlateSbrScrew {
+                s.motor.mount = MotorMount::OnePiece;
+                s.motor.bracket.flange = true;
+            }
+            let old = layout(&s, 0.1).unwrap();
+            assert_eq!(old.dims.screw_y, 0.0);
+            s.guide.split = true;
+            let l = layout(&s, 0.1).unwrap_or_else(|e| panic!("{example:?} {base:?}: {e}"));
+            let d = &l.dims;
+            let sign = if side == Side::Left { -1.0 } else { 1.0 };
+            let guide_y = d.screw_y - sign * d.spacing;
+            assert!(d.screw_y * sign > 0.0 && guide_y * sign < 0.0);
+            assert!((d.base_length - d.carriage[0] - 2.0 * s.room() - s.travel).abs() < 1e-6);
+            if base == BaseKind::Plate {
+                assert!(d.base_width < old.dims.base_width && d.carriage[1] < old.dims.carriage[1]);
+            } else {
+                // The slot grid may require a different center distance from that of a plate.
+                let grid = profile(s.base.series).grid;
+                assert!(l.items.iter().filter(|i| l.parts[i.part].name == "鋁擠型底座").any(|i| {
+                    (0..d.cells).any(|k| (i.place.y + (k as f64 + 0.5 - 0.5 * d.cells as f64) * grid - guide_y).abs() < 1e-6)
+                }));
+            }
+            let check = |name: &str, count: usize, y: f64| {
+                let items: Vec<_> = l.items.iter().filter(|i| l.parts[i.part].name == name).collect();
+                assert_eq!(items.len(), count, "{name}");
+                assert!(items.iter().all(|i| (i.place.y - y).abs() < 1e-6), "{name} expected at {y}");
+            };
+            for name in ["梯形螺桿", "螺帽座", "步進馬達", "聯軸器（切槽撓性）"] {
+                check(name, 1, d.screw_y);
+            }
+            let pitch = if example == Example::PlateSbrScrew {
+                check("光軸", 1, guide_y);
+                check("光軸支撐座", 1, guide_y);
+                check("直線軸承座", s.guide.blocks as usize, guide_y);
+                check("一體式馬達座", 1, d.screw_y);
+                assert_eq!(d.mount_bolt, 16.0);
+                shaft_block(s.guide.shaft_diameter, s.guide.shaft_mount).unwrap().b
+            } else {
+                check("線性滑軌", 1, guide_y);
+                check("滑塊", s.guide.blocks as usize, guide_y);
+                rail(s.guide.rail).b
+            };
+            // Align both rows of counterbores with the guide after any left-hand rotation.
+            let plate = l.parts.iter().find(|p| p.name == "滑台板").unwrap().body.as_ref().unwrap();
+            for row in [guide_y - 0.5 * pitch, guide_y + 0.5 * pitch] {
+                let holes = plate.cuts.iter().filter(|c| c.through && c.dir == -V3::Z && (sign * c.at.y - row).abs() < 1e-6);
+                assert_eq!(holes.count(), 2 * s.guide.blocks as usize);
+            }
+            let hits = clashes(&l.parts, &l.items, [0.5 * s.travel + s.overrun() - 0.2, 0.0, 0.0]);
+            assert!(hits.is_empty(), "{example:?} {base:?}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn split_guide_allows_stops_and_manual_widths() {
+        let mut s = Example::PlateSplitScrew.spec();
+        s.stops.kind = StopKind::Urethane;
+        let with_stops = layout(&s, 0.1).unwrap();
+        assert!(with_stops.dims.stop[0] > 0.0 && with_stops.dims.screw_y > 0.0);
+        let hits = clashes(&with_stops.parts, &with_stops.items, [0.5 * s.travel + s.overrun() - 0.2, 0.0, 0.0]);
+        assert!(hits.is_empty(), "{hits:?}");
+        s.stops.kind = StopKind::None;
+        (s.base.width, s.carriage.width, s.guide.spacing) = (75.0, 95.0, 35.0);
+        let d = layout(&s, 0.1).unwrap().dims;
+        assert_eq!([d.base_width, d.carriage[1], d.spacing], [75.0, 95.0, 35.0]);
+        (s.base.width, s.carriage.width) = (0.0, 0.0);
+        (s.limits.left.enabled, s.limits.right.enabled) = (false, false);
+        for split in [true, false] {
+            s.guide.split = split;
+            let l = layout(&s, 0.1).unwrap();
+            assert!(l.dims.carriage[1] >= 2.0 * (l.dims.spacing - l.dims.screw_y) + 30.0);
+        }
+    }
+
+    #[test]
+    fn split_guide_is_opt_in_and_only_for_one_guide_and_a_screw() {
+        assert!(!Example::PlateSingleScrew.spec().split_guide() && Example::PlateSplitScrew.spec().split_guide());
+        let mut s: AxisSpec = serde_json::from_str(r#"{"guide":{"low_load":true},"travel":120}"#).unwrap();
+        assert!(!s.guide.split && !s.split_guide());
+        (s.guide.split, s.guide.spacing) = (true, 40.0);
+        assert!(s.split_guide());
+        let saved = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<AxisSpec>(&saved).unwrap(), s);
+        assert_eq!(layout(&s, 0.1).unwrap().dims.spacing, 40.0);
+        s.guide.spacing = 0.0;
+        for (single, drive) in [(false, DriveKind::Screw), (true, DriveKind::Belt)] {
+            (s.guide.low_load, s.drive.kind) = (single, drive);
+            assert!(!s.split_guide());
+            let l = layout(&s, 0.1).unwrap();
+            assert_eq!(l.dims.screw_y, 0.0);
+            assert_eq!(l.items.iter().filter(|i| l.parts[i.part].name == "線性滑軌").count(), 2);
+        }
+    }
+
     #[test]
     fn extrusion_rail() {
         structure(BaseKind::Extrusion, GuideKind::Rail, ShaftMount::Ends);
@@ -314,9 +500,9 @@ mod tests {
     #[test]
     fn extrusion_supported() {
         // a profile cannot carry the supports
-        let mut s = AxisSpec::default();
-        (s.base.kind, s.guide.kind, s.guide.shaft_mount) = (BaseKind::Extrusion, GuideKind::Shaft, ShaftMount::Supported);
-        assert!(layout(&s, 0.1).is_err());
+        let mut s = Example::PlateSbrScrew.spec();
+        s.base.kind = BaseKind::Extrusion;
+        assert!(layout(&s, 0.1).is_err_and(|e| e.contains("SBR") && e.contains("板材")));
     }
 
     /// Every shape of a motor with one kind of drive.
@@ -414,6 +600,168 @@ mod tests {
             motors(|s, i| (s.drive.kind, s.motor.pulley, s.motor.coupler.kind) = (DriveKind::Belt, PulleyDrive::Coupler, CouplerKind::ALL[(i + 2 * turn) % 4]));
         }
     }
+
+    /// The same motor, pilot and four fastening holes, now in one machined part.
+    #[test]
+    fn one_piece_motor_mounts() {
+        use crate::catalog::M5;
+
+        for (i, model) in crate::motors::shapes().into_iter().enumerate() {
+            let mut s = AxisSpec { travel: 120.0, ..AxisSpec::default() };
+            s.motor.model = model;
+            s.motor.side = if i % 4 < 2 { Side::Right } else { Side::Left };
+            match i % 6 {
+                0 => {}
+                1 => (s.drive.screw, s.drive.ends) = (ScrewModel::Sfu1605, ScrewEnds::Units),
+                n => {
+                    (s.drive.kind, s.motor.pulley) = (DriveKind::Belt, PulleyDrive::Coupler);
+                    s.drive.belt_plane = if n < 4 { BeltPlane::Vertical } else { BeltPlane::Horizontal };
+                    (s.motor.face, s.motor.level) = (Face::ALL[n % 2], Level::ALL[n % 2]);
+                }
+            }
+            assert_eq!(s.motor.mount, MotorMount::Spacers);
+            let old = layout(&s, 0.1).unwrap_or_else(|e| panic!("{model:?}: {e}"));
+            let plate = old.parts.iter().find(|p| p.name == "馬達板").unwrap().body.as_ref().unwrap();
+            s.motor.mount = MotorMount::OnePiece;
+            let l = layout(&s, 0.1).unwrap_or_else(|e| panic!("{model:?}: {e}"));
+            assert!(!l.parts.iter().any(|p| matches!(p.name.as_str(), "馬達板" | "鋁間隔柱")), "{model:?}");
+            let mut mounts = l.items.iter().filter(|i| l.parts[i.part].name == "一體式馬達座");
+            let mount = mounts.next().expect("missing motor mount");
+            assert!(mounts.next().is_none() && mount.motion == Motion::Fixed);
+            assert_eq!(mount.place.x > 0.0, s.motor.side == Side::Right);
+            let part = &l.parts[mount.part];
+            assert_eq!(part.source, Source::Made);
+            part.solid.check().unwrap();
+            let body = part.body.as_ref().unwrap();
+            assert_eq!(body.cuts.len(), plate.cuts.len() + 2);
+            assert_eq!(body.cuts.iter().filter(|c| c.through && c.steps[0].0.wide != V3::ZERO).count(), 2);
+            let mut bolts = 0;
+            for hole in &plate.cuts {
+                let cut = body.cuts.iter().find(|c| c.at.dist(hole.at) < 1e-6 && c.dir == hole.dir).expect("hole moved");
+                assert!(cut.through && cut.steps.iter().map(|s| s.0).eq(hole.steps.iter().map(|s| s.0)));
+                if cut.steps.len() == 1 && cut.steps[0].0.r == 0.5 * M5.clear {
+                    // Each long clearance hole ends at a tapped hole in the supporting plate.
+                    let depth = cut.steps[0].1[1];
+                    let end = cut.at + cut.dir * depth;
+                    assert!(depth > hole.steps[0].1[1]);
+                    assert!(l.parts.iter().filter_map(|p| p.body.as_ref()).flat_map(|b| &b.cuts).any(|c| {
+                        c.at.dist(end) < 1e-6 && c.dir == cut.dir && c.steps[0].0.r == 0.5 * M5.tap
+                    }), "{model:?}: missing thread at {end:?}");
+                    bolts += 1;
+                }
+            }
+            assert_eq!(bolts, 4, "{model:?}");
+            assert!(l.parts.iter().all(|p| p.mesh.open_edges() == 0 && p.mesh.volume() > 0.0), "{model:?}");
+            let hits = clashes(&l.parts, &l.items, [0.5 * s.travel + s.overrun() - 0.2, 0.0, 0.0]);
+            assert!(hits.is_empty(), "{model:?}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn one_piece_mount_rejects_an_oversized_coupler() {
+        let mut s = AxisSpec::default();
+        (s.motor.mount, s.motor.coupler.diameter) = (MotorMount::OnePiece, 90.0);
+        assert!(layout(&s, 0.1).is_err_and(|e| e.contains("一體式馬達座")));
+    }
+
+    #[test]
+    fn one_piece_mount_windows_and_flanges() {
+        use crate::catalog::M5;
+
+        let mut s = AxisSpec { travel: 120.0, ..AxisSpec::default() };
+        s.motor.mount = MotorMount::OnePiece;
+        s.motor.bracket = MotorBracket { wall: 12.0, web: 10.0, window_width: 12.0, window_height: 10.0, flange: false };
+        let mut cases = vec![s.clone()];
+        s.motor.bracket = MotorBracket { wall: 6.0, web: 10.0, window_width: 12.0, window_height: 18.0, flange: true };
+        cases.push(s.clone());
+        (s.drive.screw, s.drive.ends, s.motor.side) = (ScrewModel::Sfu1605, ScrewEnds::Units, Side::Left);
+        cases.push(s.clone());
+        (s.drive.kind, s.drive.ends, s.motor.pulley, s.motor.model) = (DriveKind::Belt, ScrewEnds::Plates, PulleyDrive::Coupler, MotorModel::Ecma0604);
+        for face in Face::ALL {
+            s.motor.face = *face;
+            cases.push(s.clone());
+        }
+        (s.drive.belt_plane, s.motor.side) = (BeltPlane::Horizontal, Side::Right);
+        for level in Level::ALL {
+            s.motor.level = *level;
+            cases.push(s.clone());
+        }
+        for s in cases {
+            let b = &s.motor.bracket;
+            let l = layout(&s, 0.1).unwrap();
+            assert_eq!(l.dims.bracket.as_ref(), Some(b));
+            let part = l.parts.iter().find(|p| p.name == "一體式馬達座").unwrap();
+            assert!(part.mesh.open_edges() == 0 && part.mesh.volume() > 0.0);
+            let cuts = &part.body.as_ref().unwrap().cuts;
+            let windows: Vec<_> = cuts.iter().filter(|c| c.steps[0].0.wide != V3::ZERO).collect();
+            assert_eq!(windows.len(), 2);
+            assert_eq!(windows[0].dir, -windows[1].dir);
+            for window in windows {
+                let (shape, z) = window.steps[0];
+                assert!(window.through && (z[1] - b.wall).abs() < 1e-6);
+                assert!((2.0 * (shape.half.norm() + shape.r) - b.window_width).abs() < 1e-6);
+                assert!((2.0 * (shape.wide.norm() + shape.r) - b.window_height).abs() < 1e-6);
+            }
+            let pilot = cuts.iter().find(|c| c.steps[0].0.r >= 0.5 * l.motor.pilot[0]).unwrap();
+            assert!((pilot.steps[0].1[1] - b.web).abs() < 1e-6);
+            let holes: Vec<_> = cuts.iter().filter(|c| c.steps.len() == 1 && c.steps[0].0.r == 0.5 * M5.clear).collect();
+            assert_eq!(holes.len(), 4);
+            assert!(if b.flange { l.dims.mount_bolt == 16.0 } else { l.dims.mount_bolt > 16.0 });
+            let spec = format!("M5×{}", l.dims.mount_bolt);
+            for c in holes {
+                let depth = c.steps[0].1[1];
+                assert!(c.through && if b.flange { (depth - 8.0).abs() < 1e-6 } else { depth > b.web });
+                let at = if s.motor.side == Side::Left { v3(-c.at.x, -c.at.y, c.at.z) } else { c.at };
+                assert!(l.items.iter().any(|i| l.parts[i.part].spec == spec && i.place.apply(V3::ZERO).dist(at) < 1e-6));
+            }
+            let hits = clashes(&l.parts, &l.items, [0.5 * s.travel + s.overrun() - 0.2, 0.0, 0.0]);
+            assert!(hits.is_empty(), "{hits:?}");
+        }
+    }
+
+    #[test]
+    fn one_piece_flange_clears_shaft_ends() {
+        for diameter in [16.0, 20.0] {
+            let mut s = AxisSpec { travel: 120.0, ..AxisSpec::default() };
+            (s.guide.kind, s.guide.shaft_mount, s.guide.shaft_diameter) = (GuideKind::Shaft, ShaftMount::Ends, diameter);
+            s.motor.mount = MotorMount::OnePiece;
+            let old = layout(&s, 0.1).unwrap();
+            s.motor.bracket.flange = true;
+            let l = layout(&s, 0.1).unwrap();
+            assert!(l.dims.spacing > old.dims.spacing);
+            assert_eq!(l.dims.mount_bolt, 16.0);
+            assert!(clashes(&l.parts, &l.items, [0.0; 3]).is_empty());
+            s.guide.spacing = old.dims.spacing;
+            assert!(layout(&s, 0.1).is_err_and(|e| e.contains("光軸端孔")));
+        }
+    }
+
+    #[test]
+    fn one_piece_mount_uses_short_screws_even_with_a_long_coupler() {
+        let mut s = Example::PlateSbrScrew.spec();
+        s.motor.mount = MotorMount::OnePiece;
+        s.motor.coupler.length = 150.0;
+        s.motor.bracket.flange = true;
+        s.motor.bracket.wall = 4.0;
+        let l = layout(&s, 0.1).unwrap();
+        assert_eq!(l.dims.mount_bolt, 16.0);
+        assert!(clashes(&l.parts, &l.items, [0.0; 3]).is_empty());
+        s.motor.bracket.flange = false;
+        assert!(s.check().is_err_and(|e| e.contains("側壁厚度")));
+        s.motor.mount = MotorMount::Spacers;
+        assert!(s.check().is_ok());
+    }
+
+    #[test]
+    fn one_piece_mount_rejects_oversized_windows() {
+        let mut s = AxisSpec::default();
+        s.motor.mount = MotorMount::OnePiece;
+        for (w, h) in [(80.0, 10.0), (12.0, 60.0)] {
+            (s.motor.bracket.window_width, s.motor.bracket.window_height) = (w, h);
+            assert!(layout(&s, 0.1).is_err(), "{w} × {h}");
+        }
+    }
+
     #[test]
     fn motors_in_the_pulley() {
         for plane in BeltPlane::ALL {

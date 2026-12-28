@@ -1,6 +1,5 @@
 //! Loads on the axes of a machine with three of them, bending of its stand, checks, and the calculation as a document.
 
-use crate::asm::Motion;
 use crate::book::{Check, Rows, blocks, checks, formulas, km, pairs, row, summary};
 use crate::calc::*;
 use crate::catalog::E_PROFILE;
@@ -84,7 +83,7 @@ pub struct ZLoads {
 
 /// Mass of what moves with the carriage of an axis [kg].
 fn sliding(l: &Layout) -> f64 {
-    l.items.iter().filter(|i| i.motion == Motion::Slide).map(|i| l.parts[i.part].mass()).sum()
+    l.items.iter().map(|i| l.parts[i.part].mass() * i.motion.follow()).sum()
 }
 
 fn face(d: &Dims) -> f64 {
@@ -249,7 +248,7 @@ fn sag_in_front(s: &XyzSpec, y: &Layout, at: &Frame, top: &Top, stand: &StandDim
     let mut tilt = Tilt { force, moment, lever, section, young: e, span: stand.span, angle: 0.0 };
     l.lean = f64::NEG_INFINITY;
     for i in 0..=40 {
-        let x = (i as f64 / 40.0 - 0.5) * beam.travel - pads[0];
+        let x = (i as f64 / 40.0 - 0.5) * y.dims.usable_travel - pads[0];
         let (sink, turn) = give(stand.span, x, force, moment, e * section, column);
         if sink + turn * lever > l.lean {
             (l.lean, tilt.angle) = (sink + turn * lever, turn);
@@ -276,8 +275,8 @@ pub(crate) fn split_loads(s: &XyzSpec, x: &Layout, y: &Layout, at: &Frame, top: 
     }
     // the base of the upper axis is the beam
     let [flat, side] = section(beam, &y.dims);
-    let still: f64 = y.items.iter().filter(|i| i.motion != Motion::Slide).map(|i| y.parts[i.part].mass()).sum();
-    let half = 0.5 * beam.travel;
+    let still: f64 = y.items.iter().map(|i| y.parts[i.part].mass() * (1.0 - i.motion.follow())).sum();
+    let half = 0.5 * y.dims.usable_travel;
     let (span, far) = if s.stand.kind == StandKind::Portal { (stand.span, 0.0) } else { (half + pads[0].abs() - 0.5 * stand.section[1], half + pads[0].abs()) };
     let l = Sag { mass: high.mass, line: still / y.dims.base_length, section: if pose == Pose::OnSide { side } else { flat }, column: profile_section(&s.stand), span, young: young(beam), ..Sag::default() };
     (Split { bearings: [low, high] }, sag(&s.stand, stand, l, far))
@@ -306,18 +305,17 @@ fn frame_row(k: &Sag) -> Vec<(String, crate::office::Tone)> {
 
 /// Checks of everything that concerns more than one axis, then those of the axes.
 pub fn xyz_checks(m: &Xyz) -> Vec<Check> {
-    let life = |name: &str, b: &Bearing| Check { name: format!("{name} 軸滑塊壽命（含偏心）"), value: km(b.life), limit: format!("≥ {LIFE:.0} km"), margin: b.life.min(1e9) / LIFE, ok: b.life >= LIFE };
-    let mut all = vec![life("Z", &m.loads.bearing)];
+    let mut all = vec![m.loads.bearing.life_check("Z", &m.spec.z)];
     if let Some(l) = &m.loads.sag {
         let v = l.total();
         all.push(Check { name: sag_name(m), value: format!("{} mm", plain(v, 3)), limit: format!("≤ {BENDING} mm"), margin: BENDING / v.max(1e-6), ok: v <= BENDING });
     }
-    let own = |name: &str, a| checks(a).into_iter().filter(|c| c.name != "滑塊壽命").map(|c| Check { name: format!("{name} 軸{}", c.name), ..c }).collect::<Vec<_>>();
+    let own = |name: &str, a| checks(a).into_iter().filter(|c| !c.name.starts_with("滑塊壽命")).map(|c| Check { name: format!("{name} 軸{}", c.name), ..c }).collect::<Vec<_>>();
     match &m.table {
         Some(t) => all.extend(table_checks(t)),
         None => {
             let [x, y, _] = m.bearings();
-            all.extend([life("X", x), life("Y", y)]);
+            all.extend([x.life_check("X", &m.spec.table.x), y.life_check("Y", &m.spec.table.y)]);
             for (name, a) in m.named().into_iter().filter(|n| n.0 != "Z") {
                 all.extend(own(name, a));
             }
@@ -332,12 +330,12 @@ pub fn xyz_checks(m: &Xyz) -> Vec<Check> {
 
 pub fn xyz_warnings(m: &Xyz) -> Vec<String> {
     let mut out = Vec::new();
-    let bearings = m.bearings();
-    for (k, name) in ["X", "Y", "Z"].into_iter().enumerate().filter(|(k, _)| *k == 2 || m.table.is_none()) {
-        if bearings[k].life < LIFE {
-            out.push(format!("{name} 軸滑塊含偏心力矩的壽命只有約 {:.0} km；請加大導軌間距、增加每軌滑塊數或換大一號的導軌", bearings[k].life));
-        }
+    let [x, y, z] = m.bearings();
+    if m.table.is_none() {
+        out.extend(x.life_warning("X", &m.spec.table.x));
+        out.extend(y.life_warning("Y", &m.spec.table.y));
     }
+    out.extend(z.life_warning("Z", &m.spec.z));
     if let Some(l) = m.loads.sag.as_ref().filter(|l| l.total() > BENDING) {
         let mut how = Vec::new();
         let behind = m.spec.mount == ZMount::YzApart;
@@ -412,9 +410,10 @@ fn steps(m: &Xyz) -> Vec<String> {
 }
 
 fn bearing_rows(name: &str, b: &Bearing, a: &AxisSpec) -> Rows {
+    let formula = if a.low_load() { "P = fw · (F / 滑塊數 + 俯仰及偏擺分量)，未計滾轉" } else { "P = fw · (F / 滑塊數 + 力矩分量)" };
     vec![
         row(&format!("{name} 軸力矩 M"), "M = r × F，F = 重力 + 加速慣性力", format!("r = ({}) mm，{} kg（含滑台）", b.lever.map(|v| plain(v, 1)).join(", "), plain(b.mass, 2)), format!("{} N·m", b.moment.map(|v| plain(v.abs(), 2)).join(" / "))),
-        row(&format!("{name} 軸單一滑塊負荷 P"), "P = fw · (F / 滑塊數 + 力矩分量)", format!("{SHOCK} × ({:.1} + {:.1})", b.direct, b.tilting), format!("{:.1} N", b.load)),
+        row(&format!("{name} 軸單一滑塊負荷 P"), formula, format!("{SHOCK} × ({:.1} + {:.1})", b.direct, b.tilting), format!("{:.1} N", b.load)),
         row(&format!("{name} 軸滑塊壽命"), "Lh = 50 · (C / P)³", format!("50 × ({:.0} / {:.1})³", 1e3 * rating(a), b.load), km(b.life)),
     ]
 }
@@ -440,7 +439,7 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
     };
     let mut list = vec![
         ("組合方式", s.mount.label_zh().to_string()),
-        ("行程 X × Y × Z", format!("{} × {} × {} mm", p(s.table.x.travel, 1), p(s.table.y.travel, 1), p(s.z.travel, 1))),
+        ("可用行程 X × Y × Z", format!("{} × {} × {} mm", p(s.table.x.usable_travel(), 1), p(s.table.y.usable_travel(), 1), p(s.z.usable_travel(), 1))),
         ("外形 X × Y × Z", d.size.map(|v| p(v, 0)).join(" × ") + " mm"),
         ("Z 滑台下緣", format!("{from} {} ~ {} mm", p(d.room[0], 1), p(d.room[1], 1))),
         ("Z 軸固定部分最低點", format!("{from} {} mm", p(d.base, 1))),
@@ -571,6 +570,21 @@ mod tests {
 
     fn build(e: XyzExample) -> Xyz {
         Xyz::build(&e.spec(), 0.1).unwrap()
+    }
+
+    #[test]
+    fn split_guide_lever_follows_the_rail_on_z() {
+        let mut s = Example::PlateSplitScrew.spec();
+        s.load.mounting = Mounting::Vertical;
+        let at = Frame::new(v3(80.0, 15.0, 120.0), V3::X, V3::Z);
+        for side in [Side::Right, Side::Left] {
+            s.motor.side = side;
+            let l = crate::layout::layout(&s, 0.1).unwrap();
+            let rail = l.items.iter().find(|i| l.parts[i.part].name == "線性滑軌").unwrap();
+            let b = blocks_of(&s, &l, &at, &[(s.load.mass, at.point(V3::Z * face(&l.dims)))]);
+            assert!(rail.place.y * l.dims.screw_y < 0.0);
+            assert!((b.lever[1] + rail.place.y).abs() < 1e-9);
+        }
     }
 
     /// The masses on the blocks are those that the motors move.

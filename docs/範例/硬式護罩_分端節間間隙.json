@@ -1,0 +1,11 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind_tail": "u_shape",
+    "kind_motor": "roof",
+    "section_clearance_tail": 0.4,
+    "section_clearance_motor": 1.2
+  }
+}

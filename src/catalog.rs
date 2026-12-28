@@ -125,7 +125,7 @@ pub fn shaft_block(d: f64, mount: ShaftMount) -> Result<ShaftBlock, String> {
         (false, 30) if d == 30.0 => k([33.0, 70.0, 70.0, 56.0, 50.0, 50.0], M8, 18.0, 45.0, 1.570),
         _ => {
             let all = shaft_sizes(mount).iter().map(|d| d.to_string()).collect::<Vec<_>>().join("、");
-            let zh = if ends { "沒有這種直徑的軸承座" } else { "全長支撐的光軸沒有這種直徑" };
+            let zh = if ends { "沒有這種直徑的軸承座" } else { "SBR 導軌沒有這種直徑" };
             return Err(format!("{zh}：{d} mm；可以用 {all} (guide.shaft_diameter must be one of {all})"));
         }
     })

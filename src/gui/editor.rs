@@ -1,7 +1,7 @@
 //! Left panel: the choices and dimensions of the axis.
 
 use super::icons::{self, Icon};
-use super::{ACCENT, App, Page};
+use super::{ACCENT, App, Page, WARN};
 use crate::catalog;
 use crate::geom::plain;
 use crate::layout::Dims;
@@ -13,12 +13,17 @@ use eframe::egui::{self, Align2, Color32, DragValue, FontId, Grid, Response, Ric
 use std::ops::RangeInclusive;
 
 fn section(ui: &mut Ui, num: &str, title: &str) {
+    section_with(ui, num, title, |_| {});
+}
+
+fn section_with(ui: &mut Ui, num: &str, title: &str, controls: impl FnOnce(&mut Ui)) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if !num.is_empty() {
             ui.label(RichText::new(num).size(16.0).strong().color(ACCENT));
         }
         ui.label(RichText::new(title).size(16.0).strong());
+        controls(ui);
     });
     ui.add(egui::Separator::default().spacing(3.0));
 }
@@ -36,33 +41,54 @@ fn named(r: Response, name: &str) -> Response {
 /// A number. A value from a file that is out of range stays as it is and is reported, instead of being changed silently.
 fn number_row(ui: &mut Ui, label: &str, v: &mut f64, unit: &str, range: RangeInclusive<f64>, speed: f64, hint: &str) {
     let l = ui.label(label);
-    ui.add(DragValue::new(v).range(range).clamp_existing_to_range(false).speed(speed).max_decimals(3).suffix(unit)).labelled_by(l.id).on_hover_text(hint);
+    let input = ui.add(DragValue::new(v).range(range).clamp_existing_to_range(false).speed(speed).max_decimals(3).suffix(unit));
+    named(input.labelled_by(l.id), label).on_hover_text(hint);
     ui.end_row();
 }
 
 /// A number that is chosen automatically while it is 0. `present`: what it is then.
 fn auto_row(ui: &mut Ui, label: &str, v: &mut f64, unit: &str, range: RangeInclusive<f64>, present: Option<f64>, hint: &str) {
+    let start = (present.unwrap_or(*range.start()) * 100.0).round() / 100.0;
+    let start = start.clamp(*range.start(), *range.end());
+    auto_size(ui, label, v, unit, range, (present, Some(start)), hint);
+}
+
+/// A manual input may need the exact computed value even when the display rounds it.
+/// A missing start means the model has not resolved this dimension yet.
+fn auto_size(ui: &mut Ui, label: &str, v: &mut f64, unit: &str, range: RangeInclusive<f64>, (present, start): (Option<f64>, Option<f64>), hint: &str) {
+    let mut manual = (*v != 0.0).then_some(*v);
+    optional_size(ui, label, &mut manual, unit, range, (present, start), hint);
+    *v = manual.unwrap_or(0.0);
+}
+
+/// Some dimensions can be set to zero explicitly, e.g. an end without a bracket.
+fn optional_size<N: egui::emath::Numeric>(ui: &mut Ui, label: &str, manual: &mut Option<N>, unit: &str, range: RangeInclusive<N>, (present, start): (Option<N>, Option<N>), hint: &str) {
     let l = ui.label(label);
     ui.horizontal(|ui| {
-        let mut auto = *v == 0.0;
-        if named(ui.checkbox(&mut auto, "自動").on_hover_text(hint), &format!("{label} 自動")).changed() {
-            let start = (present.unwrap_or(*range.start()) * 100.0).round() / 100.0;
-            *v = if auto { 0.0 } else { start.clamp(*range.start(), *range.end()) };
+        let mut auto = manual.is_none();
+        let check = ui.add_enabled(!auto || start.is_some(), egui::Checkbox::new(&mut auto, "自動"))
+            .on_disabled_hover_text("模型完成計算後，即可沿用實際尺寸改為手動");
+        if named(check.on_hover_text(hint), &format!("{label} 自動")).changed() {
+            *manual = if auto { None } else { start };
         }
-        if auto {
-            ui.weak(present.map_or(String::new(), |v| format!("{}{unit}", plain(v, 2))));
+        if let Some(v) = manual {
+            let decimals = if N::INTEGRAL { 0 } else { 2 };
+            let input = ui.add(DragValue::new(v).range(range).clamp_existing_to_range(false).speed(0.5).max_decimals(decimals).suffix(unit));
+            named(input.labelled_by(l.id), label);
+        } else if start.is_none() {
+            ui.weak("待計算");
         } else {
-            ui.add(DragValue::new(v).range(range).clamp_existing_to_range(false).speed(0.5).max_decimals(2).suffix(unit)).labelled_by(l.id);
+            ui.weak(present.map_or(String::new(), |v| format!("{}{unit}", plain(v.to_f64(), 2))));
         }
     });
     ui.end_row();
 }
 
 fn auto_count(ui: &mut Ui, label: &str, v: &mut u32, unit: &str, range: RangeInclusive<u32>, present: Option<u32>, hint: &str) {
-    let mut f = *v as f64;
-    let range = *range.start() as f64..=*range.end() as f64;
-    auto_row(ui, label, &mut f, unit, range, present.map(|p| p as f64), hint);
-    *v = f.round() as u32;
+    let mut manual = (*v != 0).then_some(*v);
+    let start = present.unwrap_or(*range.start()).clamp(*range.start(), *range.end());
+    optional_size(ui, label, &mut manual, unit, range, (present, Some(start)), hint);
+    *v = manual.unwrap_or(0);
 }
 
 /// Drop-down list.
@@ -248,14 +274,295 @@ const BESIDES_Y: Carried = ("另加負載", "X 滑台上除了 Y 軸以外還帶
 const BESIDES_Z: Carried = ("另加負載", "這個滑台上除了 Z 軸以外還帶著的東西；Z 軸和它的負載會自動算入");
 const WORKPIECE: Carried = ("工件重量", "工件、夾具與工作台面，不含滑台本身");
 
-/// All parameters of one axis. `d`: its dimensions as they are shown.
-fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load: Carried) {
-    let faces = role.faces();
-    section(ui, "①", "行程");
-    grid(ui, "travel", |ui| {
-        number_row(ui, "有效行程", &mut s.travel, " mm", limits::TRAVEL, 1.0, "滑台可以使用的移動距離");
-        number_row(ui, "兩端餘量", &mut s.margin, " mm", limits::MARGIN, 0.2, "行程兩端到機械碰撞之間的距離，極限開關在這段裡觸發");
+/// Keep the rail offset when spacing switches between rail-to-rail and rail-to-screw.
+fn keep_guide_offset(s: &mut AxisSpec, change: impl FnOnce(&mut AxisSpec)) {
+    let single = s.low_load();
+    change(s);
+    if single != s.low_load() && s.guide.spacing != 0.0 {
+        s.guide.spacing *= if single { 2.0 } else { 0.5 };
+    }
+}
+
+const EXTENSION_HINT: &str = "從端板內面量到護罩固定面。自動時會扣除擋塊可共用的空間。手動填 0 mm 時該端不裝延伸支架。";
+
+fn cover_kinds(ui: &mut Ui, c: &mut Cover) {
+    let mut separate = c.kind_tail.is_some() || c.kind_motor.is_some();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("伸縮護罩").size(14.5).strong());
+        let change = ui.checkbox(&mut separate, "分端選型").on_hover_text("尾端與馬達端可各選一種護罩，例如尾端山形、馬達端風琴罩");
+        if change.changed() {
+            if separate {
+                let kind = if c.kind == CoverKind::None { CoverKind::UShape } else { c.kind };
+                (c.kind_tail, c.kind_motor) = (Some(kind), Some(kind));
+            } else {
+                // A loaded file may omit a cover using a per-end 'none' override.
+                // Keep that end bare when returning to a common style.
+                if let Some(sides) = c.active_sides() {
+                    c.kind = c.installed_kind(usize::from(sides == CoverSides::Motor));
+                    c.sides = sides;
+                } else {
+                    c.kind = CoverKind::None;
+                }
+                (c.kind_tail, c.kind_motor) = (None, None);
+            }
+        }
     });
+    ui.add_space(2.0);
+    let options = [
+        (CoverKind::None, "導軌和傳動零件外露"),
+        (CoverKind::UShape, "平頂、兩側下折的硬式護罩，各節沿行程方向套疊"),
+        (CoverKind::Roof, "中間隆起、兩側傾斜的硬式護罩，可調整屋脊高度"),
+        (CoverKind::Bellows, "柔性護罩隨滑台移動逐褶收放，可依最大褶距自動計算褶數或手動指定"),
+    ];
+    if !separate {
+        cards(ui, &mut c.kind, &options.map(|(k, hint)| (k, k.label_zh(), Icon::Cover(k), hint)));
+        if c.kind == CoverKind::None { return; }
+    }
+    grid(ui, "cover_sides", |ui| {
+        switch_row(ui, "安裝位置", &mut c.sides, &[
+            (CoverSides::Both, "兩端", "尾端與馬達端各裝一組護罩，收合長度可分別設定"),
+            (CoverSides::Tail, "僅尾端", "只裝在遠離馬達的一端，保留馬達端設定"),
+            (CoverSides::Motor, "僅馬達端", "只裝在馬達所在的一端，保留尾端設定"),
+        ]);
+        if separate {
+            let choices = options.map(|(k, hint)| (k, k.label_zh(), hint));
+            for (i, label) in ["尾端型式", "馬達端型式"].into_iter().enumerate() {
+                if matches!((c.sides, i), (CoverSides::Tail, 1) | (CoverSides::Motor, 0)) { continue; }
+                let mut kind = c.kind_at(i);
+                ui.label(label);
+                switch_of(ui, &format!("{label} "), &mut kind, &choices[1..]);
+                ui.end_row();
+                if kind != c.kind_at(i) {
+                    let slot = if i == 0 { &mut c.kind_tail } else { &mut c.kind_motor };
+                    *slot = Some(kind);
+                }
+                if kind == CoverKind::None {
+                    ui.label("");
+                    ui.colored_label(WARN, "此端無護罩，選擇型式即可安裝。");
+                    ui.end_row();
+                }
+            }
+        }
+    });
+    if separate {
+        if let Some(sides) = c.active_sides() {
+            let i = usize::from(sides == CoverSides::Motor);
+            let name = ["尾端", "馬達端"][i];
+            ui.weak(format!("取消分端選型會統一使用{name}的{}。", c.installed_kind(i).label_zh()));
+        } else {
+            ui.weak("取消分端選型會回到無護罩。");
+        }
+    }
+}
+
+/// Only write an override after an edit. In particular, an explicit zero selects
+/// automatic sizing even if the legacy common setting is manual.
+fn cover_value<T: Copy + PartialEq>(i: usize, current: T, tail: &mut Option<T>, motor: &mut Option<T>, edit: impl FnOnce(&mut T)) {
+    let mut value = current;
+    edit(&mut value);
+    if value != current {
+        let slot = if i == 0 { tail } else { motor };
+        *slot = Some(value);
+    }
+}
+
+fn cover_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<&Dims>) {
+    let before = s.cover;
+    cover_kinds(ui, &mut s.cover);
+    if s.cover.active_sides().is_none() { return; }
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.cover.economy, "節省模式").on_hover_text("由固定延伸支架將收合空間移到端板外側，延伸不足的部分會在端板內補回。");
+        ui.weak("用延伸支架減少底座預留長度");
+    });
+    // Avoid starting a manual length from the previous cover during a rebuild.
+    let size = d.filter(|_| before == s.cover).and_then(|d| d.cover).or_else(|| {
+        s.check().ok()?;
+        crate::cover::CoverDims::plan(s, s.usable_travel())
+    });
+    // A shorter supplier stack can still fit when automatic sizing exceeds a fixed stroke.
+    // Split the remaining space at minimum usable travel among the automatic ends.
+    let fallback = if s.travel_mode == TravelMode::Mechanical && !s.cover.economy {
+        let mut space = s.travel - limits::TRAVEL.start() - 2.0 * s.room();
+        let shared = s.room() - s.crash();
+        let mut auto = 0_u32;
+        for i in 0..2 {
+            if s.cover.enabled(i) {
+                let value = s.cover.closed_at(i);
+                if value == 0.0 { auto += 1; } else { space -= (value - shared).max(0.0); }
+            }
+        }
+        (space / auto.max(1) as f64 + shared).clamp(*limits::COVER_CLOSED.start(), *limits::COVER_CLOSED.end())
+    } else { *limits::COVER_CLOSED.start() };
+    let c = &mut s.cover;
+    grid(ui, "cover", |ui| {
+        for (i, end) in ["尾端", "馬達端"].into_iter().enumerate() {
+            if !c.enabled(i) { continue; }
+            let closed = size.map(|d| d.closed_lengths[i]);
+            cover_value(i, c.closed_at(i), &mut c.closed_tail, &mut c.closed_motor, |value| {
+                auto_size(ui, &format!("{end}收合長度"), value, " mm", limits::COVER_CLOSED, (closed, closed.or(Some(fallback))), "取消自動後，填入廠商標示的該端護罩完全收合時的長度");
+            });
+            if c.economy {
+                let present = size.map(|d| d.extension[i]);
+                let manual = if i == 0 { &mut c.extension_tail } else { &mut c.extension_motor };
+                optional_size(ui, &format!("{end}延伸量"), manual, " mm", limits::COVER_EXTENSION, (present, present.or(Some(0.0))), EXTENSION_HINT);
+            }
+            // Only the installed model includes the drive, bracket and cover clearances.
+            // The quick stroke estimate returns zero for both envelope dimensions.
+            let width = size.map(|d| d.widths[i]).filter(|v| *v > 0.0);
+            let height = size.map(|d| d.heights[i]).filter(|v| *v > 0.0);
+            cover_value(i, c.width_at(i), &mut c.width_tail, &mut c.width_motor, |value| {
+                auto_size(ui, &format!("{end}外寬"), value, " mm", limits::COVER_WIDTH, (width, width), "此端護罩最外側的總寬度，手動指定時須容納內部零件與護罩間隙");
+            });
+            cover_value(i, c.height_at(i), &mut c.height_tail, &mut c.height_motor, |value| {
+                auto_size(ui, &format!("{end}外高"), value, " mm", limits::COVER_HEIGHT, (height, height), "從此端護罩底緣到最高點的總高度，包含屋脊或褶峰");
+            });
+            cover_value(i, c.side_clearance_at(i), &mut c.side_clearance_tail, &mut c.side_clearance_motor, |value| {
+                number_row(ui, &format!("{end}側邊間隙"), value, " mm", limits::COVER_CLEARANCE, 0.1, "護罩內側與零件之間，左右各留此距離。自動外寬會納入兩側間隙，手動外寬也須滿足此最小間隙");
+            });
+            cover_value(i, c.top_clearance_at(i), &mut c.top_clearance_tail, &mut c.top_clearance_motor, |value| {
+                number_row(ui, &format!("{end}上方間隙"), value, " mm", limits::COVER_CLEARANCE, 0.1, "零件頂面到護罩內側的最小距離。自動外高會納入此間隙，手動外高也須滿足此最小間隙");
+            });
+            cover_value(i, c.bottom_clearance_at(i), &mut c.bottom_clearance_tail, &mut c.bottom_clearance_motor, |value| {
+                number_row(ui, &format!("{end}底部間隙"), value, " mm", limits::COVER_CLEARANCE, 0.1, "底座頂面到護罩裙邊底緣的垂直距離。調大時，自動外高會縮短裙邊並保持上緣位置，手動外高會讓護罩整體抬高");
+            });
+            if c.steel(i) {
+                cover_value(i, c.sections_at(i), &mut c.sections_tail, &mut c.sections_motor, |value| {
+                    auto_count(ui, &format!("{end}節數"), value, " 節", limits::COVER_SECTIONS, size.map(|d| d.counts[i]), "依此端的展開與收合長度自動選擇節數，取消自動後可指定 2 到 12 節");
+                });
+                cover_value(i, c.thickness_at(i), &mut c.thickness_tail, &mut c.thickness_motor, |value| {
+                    number_row(ui, &format!("{end}板厚"), value, " mm", limits::COVER_THICKNESS, 0.05, "此端每節護罩的板材厚度");
+                });
+                cover_value(i, c.section_clearance_at(i), &mut c.section_clearance_tail, &mut c.section_clearance_motor, |value| {
+                    number_row(ui, &format!("{end}節間間隙"), value, " mm", limits::COVER_SECTION_CLEARANCE, 0.05, "相鄰兩節在側邊水平方向及頂部垂直方向各留此距離，會影響外寬與外高。沿行程方向的搭接長度另行設定");
+                });
+                cover_value(i, c.scissors_at(i), &mut c.scissors_tail, &mut c.scissors_motor, |value| {
+                    ui.checkbox(value, format!("{end}剪刀機構")).on_hover_text("在此端護罩內加裝剪刀機構，讓各節連動。自動尺寸會預留機構所需空間與收合長度");
+                    ui.weak("預留內部空間與收合長度");
+                    ui.end_row();
+                });
+                cover_value(i, c.overlap_at(i), &mut c.overlap_tail, &mut c.overlap_motor, |value| {
+                    number_row(ui, &format!("{end}搭接長度"), value, " mm", limits::COVER_OVERLAP, 0.1, "此端完全展開時，相鄰兩節仍重疊的長度");
+                });
+                if c.installed_kind(i) == CoverKind::Roof {
+                    cover_value(i, c.rise_at(i), &mut c.rise_tail, &mut c.rise_motor, |value| {
+                        number_row(ui, &format!("{end}屋脊高度"), value, " mm", limits::COVER_RISE, 0.1, "此端屋脊比兩側簷口高出的距離");
+                    });
+                }
+            } else {
+                cover_value(i, c.pitch_at(i), &mut c.pitch_tail, &mut c.pitch_motor, |value| {
+                    number_row(ui, &format!("{end}最大褶距"), value, " mm", limits::COVER_PITCH, 0.1, "此端風琴罩完全展開時，每一褶沿行程方向的最大長度");
+                });
+                if c.uses_packed_pitch(i) {
+                    cover_value(i, c.packed_pitch_at(i), &mut c.packed_pitch_tail, &mut c.packed_pitch_motor, |value| {
+                        number_row(ui, &format!("{end}每褶收合厚度"), value, " mm", limits::COVER_PACKED_PITCH, 0.05, "完全收合時每一褶沿行程方向的厚度，須小於此端最大褶距。自動估算的收合長度最多為 3400 mm");
+                    });
+                }
+                cover_value(i, c.folds_at(i), &mut c.folds_tail, &mut c.folds_motor, |value| {
+                    auto_count(ui, &format!("{end}褶數"), value, " 褶", limits::COVER_FOLDS, size.map(|d| d.counts[i]), "自動時依此端最大褶距計算。手動可指定 2 到 1000 褶，褶數乘以最大褶距須達到所需展開長度");
+                });
+                cover_value(i, c.skin_at(i), &mut c.skin_tail, &mut c.skin_motor, |value| {
+                    number_row(ui, &format!("{end}膜厚"), value, " mm", limits::COVER_SKIN, 0.05, "此端風琴罩單層膜材的厚度。每褶收合厚度另行設定");
+                });
+                let depth = c.resolved_depth(i);
+                cover_value(i, c.depth_at(i), &mut c.depth_tail, &mut c.depth_motor, |value| {
+                    auto_size(ui, &format!("{end}褶深"), value, " mm", limits::COVER_DEPTH, (Some(depth), Some(depth)), "從褶谷到褶峰的深度。自動取此端最大褶距的 40%，限制在 4 至 12 mm。手動可指定 1 至 50 mm");
+                });
+            }
+            ui.label(format!("{end}所需展開"));
+            let unit = if c.installed_kind(i) == CoverKind::Bellows { "褶" } else { "節" };
+            let opening = size.map_or_else(|| "—".into(), |d| format!("{} mm（{} {unit}）", plain(d.openings[i], 3), d.counts[i]));
+            ui.strong(opening).on_hover_text("請確認該端護罩的最大展開長度至少達到此值");
+            ui.end_row();
+        }
+    });
+    ui.weak("左右各留側邊間隙，手動外寬、外高也須符合間隙設定。");
+    ui.weak("底部間隙從底座頂面量到護罩裙邊底緣。");
+    if c.steel(0) || c.steel(1) {
+        ui.weak("節間間隙是相鄰兩節在側邊和頂部的預留量。");
+    }
+    if (0..2).any(|i| c.uses_packed_pitch(i) && c.folds_at(i) > 0) {
+        ui.weak("手動褶數 × 每褶收合厚度 = 預估收合長度。");
+    }
+    if c.has(CoverKind::Bellows) {
+        ui.weak("手動收合優先採用廠商長度，保留每褶厚度設定。");
+    } else {
+        ui.weak("收合長度請依各端護罩的廠商規格填寫。");
+    }
+    if c.economy {
+        ui.weak("延伸量從端板內面量到護罩固定面，填 0 不裝支架。");
+        if size.is_none_or(|d| d.extension.iter().any(|v| *v > 0.0)) {
+            ui.colored_label(WARN, "請在延伸端外側預留支架與護罩的避讓空間。");
+        }
+    }
+}
+
+/// Changing the input convention keeps the geometry of the current design.
+fn travel_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<&Dims>) {
+    // The user may switch modes again before the background build finishes.
+    let resolved = d.map(|d| (d.usable_travel, d.mechanical_travel, d.cover_extra)).or_else(|| {
+        s.check().ok()?;
+        let usable = s.usable_travel();
+        let mechanical = s.mechanical_for(usable);
+        Some((usable, mechanical, (mechanical - usable - 2.0 * s.room()).max(0.0)))
+    });
+    let before = s.travel_mode;
+    let installed = s.cover.active_sides();
+    let economy = installed.is_some() && s.cover.economy;
+    let usable = "固定滑台可使用的移動距離，兩端餘量與端板內的護罩預留空間另計";
+    let mechanical = "固定兩端板內距減去滑台長度。只有端板內的預留空間會扣減可用行程";
+    section_with(ui, "①", "行程", |ui| {
+        let choices = [(TravelMode::Usable, usable), (TravelMode::Mechanical, mechanical)];
+        switch(ui, &mut s.travel_mode, &choices.map(|(m, hint)| (m, m.label_zh(), hint)));
+    });
+    let value = |mode| resolved.map(|(u, m, _)| if mode == TravelMode::Usable { u } else { m });
+    if before != s.travel_mode && let Some(length) = value(s.travel_mode) {
+        s.travel = length;
+    }
+    let (range, hint, other) = match s.travel_mode {
+        TravelMode::Usable => (limits::TRAVEL, usable, TravelMode::Mechanical),
+        TravelMode::Mechanical => (limits::MECHANICAL_TRAVEL, mechanical, TravelMode::Usable),
+    };
+    grid(ui, "travel", |ui| {
+        number_row(ui, "行程輸入", &mut s.travel, " mm", range, 1.0, hint);
+        number_row(ui, "每端餘量", &mut s.margin, " mm", limits::MARGIN, 0.2, "可用行程兩端各自預留的距離，若擋塊需要更多空間會自動增加");
+        ui.label("換算結果");
+        let mm = |v: Option<f64>| v.map_or_else(|| "—".into(), |v| format!("{} mm", plain(v, 3)));
+        let formula = if economy { "機械行程 = 可用行程 ＋ 兩端實際餘量 ＋ 護罩補回合計" } else { "機械行程 = 可用行程 ＋ 兩端實際預留量 ＋ 護罩額外預留" };
+        ui.strong(format!("{}　{}", other.label_zh(), mm(value(other)))).on_hover_text(formula);
+        ui.end_row();
+        if economy {
+            let cover = d.and_then(|d| d.cover).or_else(|| resolved.and_then(|(u, _, _)| crate::cover::CoverDims::plan(s, u)));
+            for (i, label) in ["尾端護罩", "馬達端護罩"].into_iter().enumerate() {
+                if !s.cover.enabled(i) { continue; }
+                ui.label(label);
+                let text = cover.map_or_else(|| "—".into(), |c| format!("外移 {} mm，補回 {} mm", plain(c.extension[i], 3), plain(c.extra[i], 3)));
+                ui.weak(text).on_hover_text(EXTENSION_HINT);
+                ui.end_row();
+            }
+            ui.label("護罩補回合計");
+            let effect = match s.travel_mode {
+                TravelMode::Usable => "加到機械行程",
+                TravelMode::Mechanical => "從可用行程扣除",
+            };
+            ui.strong(format!("{}（{effect}）", mm(resolved.map(|(_, _, extra)| extra)))).on_hover_text("延伸支架不足以收納護罩時，仍須留在端板內的總長度");
+            ui.end_row();
+        } else if let Some(sides) = installed {
+            ui.label(match sides {
+                CoverSides::Both => "護罩兩端合計",
+                CoverSides::Tail => "尾端護罩預留",
+                CoverSides::Motor => "馬達端護罩預留",
+            });
+            ui.weak(mm(resolved.map(|(_, _, extra)| extra))).on_hover_text("為收合護罩額外預留的總長度");
+            ui.end_row();
+        }
+    });
+}
+
+/// All parameters of one axis. A previous model can still supply hints, but not a new travel input.
+fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, role: Role, load: Carried) {
+    let faces = role.faces();
+    travel_editor(ui, s, d.as_ref().filter(|_| current));
     section(ui, "②", "底座");
     cards(
         ui,
@@ -270,7 +577,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load:
         if b.kind == BaseKind::Plate {
             stock_row(ui, "base_stock", "底板材質", &mut b.material);
             number_row(ui, "板厚", &mut b.thickness, " mm", limits::THICKNESS, 0.1, "底板厚度");
-            auto_row(ui, "板寬", &mut b.width, " mm", limits::WIDTH, d.as_ref().map(|d| d.base_width), "依導軌間距自動決定");
+            auto_row(ui, "板寬", &mut b.width, " mm", limits::WIDTH, d.as_ref().map(|d| d.base_width), "依導軌與傳動零件的位置自動決定");
             ui.label("安裝孔");
             ui.checkbox(&mut b.mounting_holes, "M6 沉頭孔").on_hover_text("從上方鎖到機台的孔");
             ui.end_row();
@@ -286,36 +593,57 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load:
             }
             auto_count(ui, "寬度格數", &mut b.wide, " 格", limits::CELLS, None, "例如 2080 平放是 4 格。自動時選剛好放得下滑軌的寬度");
             switch_row(ui, "高度格數", &mut b.high, &[(1, "1 格", "單層"), (2, "2 格", "雙層，剛性較高")]);
-            switch_row(ui, "支數", &mut b.count, &[(0, "自動", "放不下時改用兩支"), (1, "單支", "一支寬的"), (2, "兩支", "左右各一支，各放一條導軌")]);
+            switch_row(ui, "支數", &mut b.count, &[(0, "自動", "放不下時改用兩支"), (1, "單支", "一支寬的"), (2, "兩支", "左右各一支鋁擠型")]);
         }
     });
-    section(ui, "③", "導軌");
+    section_with(ui, "③", "導軌", |ui| {
+        if s.drive.kind == DriveKind::Screw {
+            keep_guide_offset(s, |s| {
+                switch(ui, &mut s.guide.low_load, &[(false, "雙軌", "兩支導軌分列螺桿兩側"), (true, "單軌（低負載）", "一支導軌搭配一支螺桿，適合輕載且偏心小的場合")]);
+            });
+        } else {
+            ui.weak("皮帶傳動使用雙軌");
+        }
+    });
+    let single = s.low_load();
+    let rails = s.guide_count();
+    let g = &mut s.guide;
+    let mut mount = g.active_mount();
     cards(
         ui,
-        &mut s.guide.kind,
+        &mut mount,
         &[
-            (GuideKind::Shaft, "光軸", Icon::Shaft, "圓軸配直線軸承，成本低"),
-            (GuideKind::Rail, "線性滑軌", Icon::Rail, "方形滑軌配滾珠滑塊，剛性與精度較高"),
+            (Some(ShaftMount::Ends), "光軸", Icon::Shaft, "光軸兩端固定在端板上，搭配 SCS 直線軸承座"),
+            (Some(ShaftMount::Supported), "SBR 導軌", Icon::Sbr, "鋁座全長支撐光軸，搭配開口式滑塊，限用板材底座"),
+            (None, "線性滑軌", Icon::Rail, "方形滑軌配滾珠滑塊，剛性與精度較高"),
         ],
     );
-    grid(ui, "guide", |ui| {
-        let g = &mut s.guide;
-        if g.kind == GuideKind::Rail {
-            list(ui, "rail", "型號", &mut g.rail, RailModel::ALL, |x| x.label_zh().into());
-        } else {
-            switch_row(
-                ui,
-                "固定方式",
-                &mut g.shaft_mount,
-                &[(ShaftMount::Ends, "兩端固定", "光軸架在兩塊端板之間"), (ShaftMount::Supported, "全長支撐", "SBR 鋁支撐座，只能裝在板材上")],
-            );
-            let sizes = shaft_sizes(g.shaft_mount);
-            if g.shaft_mount == ShaftMount::Supported && g.shaft_diameter < 16.0 {
-                g.shaft_diameter = 16.0;
+    if mount != g.active_mount() {
+        if let Some(m) = mount {
+            (g.kind, g.shaft_mount) = (GuideKind::Shaft, m);
+            let sizes = shaft_sizes(m);
+            if !sizes.contains(&g.shaft_diameter) {
+                g.shaft_diameter = sizes[0];
             }
-            list(ui, "shaft", "直徑", &mut g.shaft_diameter, sizes, |x| format!("Ø{x} mm"));
+        } else {
+            g.kind = GuideKind::Rail;
         }
-        let l = ui.label("每軌滑塊");
+    }
+    if mount == Some(ShaftMount::Supported) && s.base.kind == BaseKind::Extrusion {
+        ui.horizontal(|ui| {
+            ui.label("SBR 導軌需要板材底座");
+            if ui.button("改用板材").clicked() {
+                s.base.kind = BaseKind::Plate;
+            }
+        });
+    }
+    grid(ui, "guide", |ui| {
+        match mount {
+            None => list(ui, "rail", "型號", &mut g.rail, RailModel::ALL, |x| x.label_zh().into()),
+            Some(ShaftMount::Ends) => list(ui, "shaft", "直徑", &mut g.shaft_diameter, shaft_sizes(ShaftMount::Ends), |x| format!("Ø{x} mm")),
+            Some(ShaftMount::Supported) => list(ui, "sbr", "SBR 型號", &mut g.shaft_diameter, shaft_sizes(ShaftMount::Supported), |x| format!("SBR{x}　Ø{x} mm")),
+        }
+        let l = ui.label(if single { "滑塊數量" } else { "每軌滑塊" });
         ui.horizontal(|ui| {
             let (least, most) = (*limits::BLOCKS.start(), *limits::BLOCKS.end());
             if named(ui.add_enabled(g.blocks > least, egui::Button::new("−")), "減少滑塊").clicked() {
@@ -325,20 +653,36 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load:
             if named(ui.add_enabled(g.blocks < most, egui::Button::new("+")), "增加滑塊").clicked() {
                 g.blocks += 1;
             }
-            ui.weak(format!("兩軌共 {} 個", 2 * g.blocks));
+            ui.weak(format!("{}共 {} 個", if single { "單軌" } else { "兩軌" }, rails * g.blocks));
         });
         ui.end_row();
-        auto_row(ui, "導軌間距", &mut g.spacing, " mm", limits::SPACING, d.as_ref().map(|d| d.spacing), "兩支導軌的中心距");
+        let (label, range, hint) = if single {
+            switch_row(
+                ui,
+                "螺桿配置",
+                &mut g.split,
+                &[
+                    (false, "螺桿置中", "螺桿沿底座中心線安裝，導軌在一側"),
+                    (true, "分置兩側", "導軌和螺桿分列底座中心線兩側。自動設定時可縮小底座和滑台寬度，手動指定的寬度會保留"),
+                ],
+            );
+            ("軌心至螺桿", limits::SINGLE_SPACING, "導軌中心線到螺桿中心線的橫向距離")
+        } else {
+            ("導軌間距", limits::SPACING, "兩支導軌的中心距")
+        };
+        auto_row(ui, label, &mut g.spacing, " mm", range, d.as_ref().map(|d| d.spacing), hint);
     });
     section(ui, "④", "傳動");
-    cards(
-        ui,
-        &mut s.drive.kind,
-        &[
-            (DriveKind::Screw, "螺桿", Icon::Screw, "精度高、推力大"),
-            (DriveKind::Belt, "皮帶", Icon::Belt, "速度快、行程可以很長"),
-        ],
-    );
+    keep_guide_offset(s, |s| {
+        cards(
+            ui,
+            &mut s.drive.kind,
+            &[
+                (DriveKind::Screw, "螺桿", Icon::Screw, "精度高、推力大"),
+                (DriveKind::Belt, "皮帶", Icon::Belt, "速度快、行程可以很長"),
+            ],
+        );
+    });
     // a link decides where the belt and the motor are
     let link = role.link();
     let fixed = link != Link::Motors && s.drive.kind == DriveKind::Belt;
@@ -383,6 +727,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load:
             ui.weak("這支螺桿太細，沒有合用的 FK／FF 支撐座；軸承裝在端板裡。");
         }
     }
+    cover_editor(ui, s, d.as_ref().filter(|_| current));
     section(ui, "⑤", "馬達");
     let screw = s.drive.kind == DriveKind::Screw;
     let flat = !screw && s.drive.belt_plane == BeltPlane::Horizontal;
@@ -458,6 +803,31 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load:
         auto_row(ui, "馬達長度", &mut m.length, " mm", limits::MOTOR_LENGTH, Some(if m.brake && catalog::motor(m.model).brake[0] > 0.0 { catalog::motor(m.model).brake[0] } else { catalog::motor(m.model).length }), "馬達本體長度，依型錄填寫");
     });
     if m.coupled(s.drive.kind) || fixed {
+        if m.coupling == Coupling::Direct {
+            ui.add_space(4.0);
+            ui.label(RichText::new("馬達座").size(14.5).strong());
+            ui.add_space(2.0);
+            cards(
+                ui,
+                &mut m.mount,
+                &[
+                    (MotorMount::Spacers, "支柱＋馬達板", Icon::MotorMount(MotorMount::Spacers), "用四根鋁間隔柱支撐獨立的馬達板，柱長依聯軸器尺寸調整"),
+                    (MotorMount::OnePiece, "一體式馬達座", Icon::MotorMount(MotorMount::OnePiece), "整塊材料加工成 U 形馬達座，兩側開窗，方便安裝與調整聯軸器"),
+                ],
+            );
+            if m.mount == MotorMount::OnePiece {
+                let b = &mut m.bracket;
+                let size = d.as_ref().and_then(|d| d.bracket);
+                grid(ui, "motor_bracket", |ui| {
+                    switch_row(ui, "鎖固法蘭", &mut b.flange, &[(false, "無法蘭", "用 M5 長螺絲貫穿側壁鎖固"), (true, "有法蘭", "法蘭向兩側外伸，可用 M5 短螺絲鎖固")]);
+                    auto_row(ui, "側壁厚度", &mut b.wall, " mm", limits::BRACKET_WALL, size.map(|b| b.wall), "馬達座兩側的壁厚，兩側同步調整");
+                    auto_row(ui, "馬達端厚度", &mut b.web, " mm", limits::BRACKET_WEB, size.map(|b| b.web), "固定馬達的端面厚度");
+                    auto_row(ui, "開窗寬度", &mut b.window_width, " mm", limits::BRACKET_WINDOW, size.map(|b| b.window_width), "沿馬達軸方向的開口尺寸");
+                    auto_row(ui, "開窗高度", &mut b.window_height, " mm", limits::BRACKET_WINDOW, size.map(|b| b.window_height), "垂直馬達軸方向的開口尺寸");
+                });
+                ui.weak("兩側開窗同步調整，窗寬沿馬達軸，窗高垂直於馬達軸。");
+            }
+        }
         ui.add_space(4.0);
         ui.label(RichText::new("聯軸器").size(14.5).strong());
         ui.add_space(2.0);
@@ -497,7 +867,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, role: Role, load:
             ui.add_enabled_ui(one.enabled, |ui| switch(ui, &mut one.face, &faces));
             ui.end_row();
         }
-        number_row(ui, "觸發位置", &mut l.overtravel, " mm", limits::OVERTRAVEL, 0.1, "超出有效行程多少時觸發");
+        number_row(ui, "觸發位置", &mut l.overtravel, " mm", limits::OVERTRAVEL, 0.1, "超出可用行程多少時觸發");
     });
     section(ui, "⑦", "行程兩端擋塊");
     grid(ui, "stops", |ui| {
@@ -546,12 +916,13 @@ impl App {
             // keep the content clear of the floating scroll bar
             ui.set_max_width(ui.available_width() - 8.0);
             let shown = self.shown().cloned();
+            let current = self.machine().is_some();
             let dims = |k: usize| shown.as_ref().and_then(|m| m.nth(k)).map(|m| m.layout.dims.clone());
             match self.page {
-                Page::Axis => axis_editor(ui, &mut self.axis, dims(0), Role::Alone, LOAD),
+                Page::Axis => axis_editor(ui, &mut self.axis, dims(0), current, Role::Alone, LOAD),
                 Page::Table => {
                     table_editor(ui, &mut self.table, shown.as_ref().and_then(|m| m.table()).map(|t| &t.dims));
-                    axes_editor(ui, &mut self.chosen, &mut self.table, None, &dims);
+                    axes_editor(ui, &mut self.chosen, &mut self.table, None, &dims, current);
                 }
                 Page::Xyz => {
                     let xyz = shown.as_ref().and_then(|m| m.xyz());
@@ -561,7 +932,7 @@ impl App {
                         table_editor(ui, &mut s.table, xyz.and_then(|t| t.table.as_ref()).map(|t| &t.dims));
                     }
                     let (mount, to) = (s.mount, Ahead::of(s));
-                    axes_editor(ui, &mut self.chosen, &mut s.table, Some((&mut s.z, mount, to)), &dims);
+                    axes_editor(ui, &mut self.chosen, &mut s.table, Some((&mut s.z, mount, to)), &dims, current);
                 }
             }
             ui.add_space(10.0);
@@ -570,7 +941,7 @@ impl App {
 }
 
 /// The parameters of one of the axes. `z`: the third one, how they carry each other, and where it looks.
-fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&mut AxisSpec, ZMount, Ahead)>, dims: &dyn Fn(usize) -> Option<Dims>) {
+fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&mut AxisSpec, ZMount, Ahead)>, dims: &dyn Fn(usize) -> Option<Dims>, current: bool) {
     ui.add_space(8.0);
     let mount = z.as_ref().map(|z| z.1);
     let two = t.kind == TableKind::H && !t.linked();
@@ -598,10 +969,10 @@ fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&m
         switch(ui, chosen, &all);
     });
     if *chosen != 3 {
-        let copy = ui.button(if *chosen != 1 { "把 X 軸的機構套用到 Y 軸" } else { "把 Y 軸的機構套用到 X 軸" }).on_hover_text("底座、導軌、傳動、馬達、極限開關與滑台；行程與負載不變").clicked();
+        let copy = ui.button(if *chosen != 1 { "把 X 軸的機構套用到 Y 軸" } else { "把 Y 軸的機構套用到 X 軸" }).on_hover_text("套用底座、導軌、傳動、伸縮護罩、馬達、極限開關、擋塊與滑台。保留目標軸的行程輸入模式、行程值與負載").clicked();
         if copy {
             let (from, to) = if *chosen != 1 { (&t.x, &mut t.y) } else { (&t.y, &mut t.x) };
-            *to = AxisSpec { travel: to.travel, load: to.load.clone(), ..from.clone() };
+            *to = AxisSpec { travel_mode: to.travel_mode, travel: to.travel, load: to.load.clone(), ..from.clone() };
         }
     }
     let [x_load, y_load] = match mount {
@@ -614,13 +985,13 @@ fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&m
     let link = if t.linked() { t.link } else { Link::Motors };
     let d = dims(*chosen).or_else(|| dims(0));
     ui.push_id(*chosen, |ui| match (*chosen, z) {
-        (3, Some((z, _, to))) => axis_editor(ui, z, d, Role::Z(to), ("負載重量", "裝在 Z 滑台上的東西：主軸、夾爪、點膠頭等，不含滑台本身")),
-        (1, _) => axis_editor(ui, &mut t.y, d, Role::Y(t.y_pose), y_load),
+        (3, Some((z, _, to))) => axis_editor(ui, z, d, current, Role::Z(to), ("負載重量", "裝在 Z 滑台上的東西：主軸、夾爪、點膠頭等，不含滑台本身")),
+        (1, _) => axis_editor(ui, &mut t.y, d, current, Role::Y(t.y_pose), y_load),
         (2, _) => {
             // where the motor is belongs to X2, everything else to both
             let (mut s, pose) = t.second();
             ui.weak("馬達的左右、放在哪一面、偏置方向與皮帶方向只屬於 X2，其他和 X1 共用。");
-            axis_editor(ui, &mut s, d, Role::X(pose, link), x_load);
+            axis_editor(ui, &mut s, d, current, Role::X(pose, link), x_load);
             let q = Second::of(&s, pose);
             let own = Second::of(&t.x, t.x_pose);
             if q != t.x2.unwrap_or(own) {
@@ -629,7 +1000,7 @@ fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&m
             (s.motor.side, s.motor.face, s.motor.offset, s.motor.level, s.drive.belt_plane) = (own.side, own.face, own.offset, own.level, own.belt_plane);
             t.x = s;
         }
-        _ => keep_second(t, |t| axis_editor(ui, &mut t.x, d, Role::X(t.x_pose, link), x_load)),
+        _ => keep_second(t, |t| axis_editor(ui, &mut t.x, d, current, Role::X(t.x_pose, link), x_load)),
     });
 }
 
@@ -841,7 +1212,7 @@ fn table_editor(ui: &mut Ui, t: &mut TableSpec, d: Option<&TableDims>) {
             ],
         );
         if t.link == Link::Shaft && before != Link::Shaft {
-            t.x.drive.kind = DriveKind::Belt;
+            keep_guide_offset(&mut t.x, |x| x.drive.kind = DriveKind::Belt);
         }
         let k = d.and_then(|d| d.link.as_ref()).filter(|k| k.kind == t.link);
         if t.link == Link::Belt {

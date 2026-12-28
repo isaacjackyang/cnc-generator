@@ -4,7 +4,7 @@ use crate::bspline::BSpline;
 use crate::brep::Solid;
 use crate::catalog::*;
 use crate::geom::*;
-use crate::params::Series;
+use crate::params::{MotorBracket, Series};
 use crate::solids::*;
 use std::f64::consts::{PI, TAU};
 
@@ -72,6 +72,49 @@ pub fn turned(steps: &[(f64, f64)], threads: [Option<(Metric, f64)>; 2], tol: f6
 pub fn motor_corners(m: &MotorSize) -> Vec<(f64, f64)> {
     let h = 0.5 * m.holes;
     if m.two_holes { vec![(h, h), (-h, -h)] } else { vec![(h, h), (-h, h), (-h, -h), (h, -h)] }
+}
+
+/// U section seen from above. The integral flanges and the walls share one continuous outline.
+pub fn motor_mount_path(face: f64, inner: f64, r: f64, b: MotorBracket) -> Path {
+    let x = face - b.web;
+    let [thick, extension] = b.foot();
+    let outer = inner + b.wall;
+    let edge = outer + extension;
+    let root = if b.flange { thick + 2.0 } else { 0.0 };
+    // A flat seat under the long M5 heads even on the thinnest unflanged walls.
+    let k = if b.flange { 2.0 } else { (b.wall - 9.0).min(2.0) };
+    let mut path = Vec::new();
+    if b.flange {
+        path.extend([
+            Seg::Line { a: v2(0.0, -edge), b: v2(thick, -edge) },
+            Seg::Line { a: v2(thick, -edge), b: v2(thick, -outer - 2.0) },
+            Seg::Arc { c: v2(root, -outer - 2.0), r: 2.0, from: PI, to: 0.5 * PI },
+        ]);
+    }
+    path.extend([
+        Seg::Line { a: v2(root, -outer), b: v2(face - k, -outer) },
+        Seg::Arc { c: v2(face - k, k - outer), r: k, from: -0.5 * PI, to: 0.0 },
+        Seg::Line { a: v2(face, k - outer), b: v2(face, outer - k) },
+        Seg::Arc { c: v2(face - k, outer - k), r: k, from: 0.0, to: 0.5 * PI },
+        Seg::Line { a: v2(face - k, outer), b: v2(root, outer) },
+    ]);
+    if b.flange {
+        path.extend([
+            Seg::Arc { c: v2(root, outer + 2.0), r: 2.0, from: -0.5 * PI, to: -PI },
+            Seg::Line { a: v2(thick, outer + 2.0), b: v2(thick, edge) },
+            Seg::Line { a: v2(thick, edge), b: v2(0.0, edge) },
+        ]);
+    }
+    path.extend([
+        Seg::Line { a: v2(0.0, edge), b: v2(0.0, inner) },
+        Seg::Line { a: v2(0.0, inner), b: v2(x - r, inner) },
+        Seg::Arc { c: v2(x - r, inner - r), r, from: 0.5 * PI, to: 0.0 },
+        Seg::Line { a: v2(x, inner - r), b: v2(x, r - inner) },
+        Seg::Arc { c: v2(x - r, r - inner), r, from: 0.0, to: -0.5 * PI },
+        Seg::Line { a: v2(x - r, -inner), b: v2(0.0, -inner) },
+        Seg::Line { a: v2(0.0, -inner), b: v2(0.0, -edge) },
+    ]);
+    Path(path)
 }
 
 /// Motor: mounting face at z = 0, shaft along +Z.

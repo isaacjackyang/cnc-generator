@@ -9,6 +9,7 @@ pub mod bspline;
 pub mod calc;
 pub mod catalog;
 pub mod clash;
+mod cover;
 pub mod cli;
 pub mod dxf;
 pub mod export;

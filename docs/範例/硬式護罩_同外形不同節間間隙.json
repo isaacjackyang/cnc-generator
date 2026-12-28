@@ -1,0 +1,12 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 520,
+  "margin": 10,
+  "cover": {
+    "kind": "roof",
+    "width": 186,
+    "height": 68,
+    "section_clearance_tail": 0.5,
+    "section_clearance_motor": 1.5
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind": "bellows",
+    "pitch_tail": 16,
+    "pitch_motor": 24,
+    "folds_tail": 0,
+    "folds_motor": 20
+  }
+}

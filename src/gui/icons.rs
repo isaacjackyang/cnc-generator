@@ -1,7 +1,7 @@
 //! Small pictures on the buttons for the choices.
 
 use crate::geom::{V3, v2};
-use crate::params::{ScrewEnds, Link, BeltPlane, CouplerKind, Pose, Series, StandKind, TableKind, ZMount};
+use crate::params::{BeltPlane, CouplerKind, CoverKind, Link, MotorMount, Pose, ScrewEnds, Series, StandKind, TableKind, ZMount};
 use crate::parts;
 use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind};
 
@@ -10,13 +10,16 @@ pub enum Icon {
     Plate,
     Extrusion,
     Shaft,
+    Sbr,
     Rail,
     Screw,
     Belt,
+    Cover(CoverKind),
     Direct,
     BeltOffset,
     GearOffset,
     Coupler(CouplerKind),
+    MotorMount(MotorMount),
     /// Stepper or servo.
     Motor(bool),
     /// Direction of the belt, with a motor.
@@ -84,6 +87,32 @@ impl Pen<'_> {
     }
 }
 
+/// Bellows from the side, or a view along the guides with the nested covers above them.
+fn cover(q: &Pen, kind: CoverKind) {
+    if kind == CoverKind::Bellows {
+        for i in 0..10 {
+            let x = -40.0 + i as f32 * 8.0;
+            let (a, b, fill) = if i % 2 == 0 { (12.0, 22.0, q.fill()) } else { (22.0, 12.0, Color32::TRANSPARENT) };
+            let face = vec![q.at(x, a), q.at(x + 8.0, b), q.at(x + 8.0, -b), q.at(x, -a)];
+            q.p.add(eframe::egui::Shape::convex_polygon(face, fill, q.stroke(1.2)));
+        }
+        return;
+    }
+    q.rect((-40.0, -23.0), (40.0, -16.0), 0);
+    q.circle((0.0, -5.0), 7.0, true);
+    for x in [-19.0, 19.0] {
+        q.solid((x - 4.0, -16.0), (x + 4.0, -6.0));
+    }
+    if kind != CoverKind::None {
+        let rise = if kind == CoverKind::Roof { 12.0 } else { 0.0 };
+        for offset in [0.0, 6.0, 12.0] {
+            let (x, top) = (29.0 + offset, 9.0 + offset - rise * 0.5);
+            let layer = vec![q.at(-x, -12.0), q.at(-x, top), q.at(0.0, top + rise), q.at(x, top), q.at(x, -12.0)];
+            q.p.add(eframe::egui::Shape::line(layer, q.stroke(1.6)));
+        }
+    }
+}
+
 /// X from its end, with Y behind it on columns or on the ground, and Z on a triangular frame.
 fn rear(q: &Pen, kind: Option<StandKind>) {
     q.rect((14.0, -25.0), (34.0, -19.0), 0);
@@ -110,6 +139,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, ink: Color32) {
     let s = (rect.width() / 100.0).min(rect.height() / 56.0);
     let q = Pen { p, c: rect.center(), s, ink };
     match icon {
+        Icon::Cover(kind) => cover(&q, kind),
         Icon::Plate => {
             q.rect((-44.0, -8.0), (44.0, 8.0), 0);
             for x in [-30.0, 30.0] {
@@ -130,6 +160,23 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, ink: Color32) {
             p.circle_filled(q.at(0.0, -1.0), 8.0 * s, ink.gamma_multiply(0.75));
             for x in [-17.0, 17.0] {
                 q.line((x, 18.0), (x, 8.0), 1.2);
+            }
+        }
+        Icon::Sbr => {
+            // Open bearing block around the shaft, with room for the support below.
+            let shell = [(-8.0, -9.0), (-23.0, -9.0), (-23.0, 24.0), (23.0, 24.0), (23.0, -9.0), (8.0, -9.0)];
+            let bore = (-50..=230).step_by(10).map(|deg| {
+                let a = (deg as f64).to_radians();
+                v2(12.5 * a.cos(), 6.0 + 12.5 * a.sin())
+            });
+            let block: Vec<V3> = shell.into_iter().map(|(x, y)| v2(x, y)).chain(bore).collect();
+            q.path(&block, 1.0, 0.0);
+            p.circle_filled(q.at(0.0, 6.0), 8.5 * s, ink.gamma_multiply(0.75));
+            q.rect((-28.0, -24.0), (28.0, -18.0), 0);
+            for side in [-1.0, 1.0] {
+                q.line((17.0 * side, 24.0), (17.0 * side, 15.0), 1.2);
+                q.line((4.0 * side, -1.5), (4.0 * side, -10.0), 1.3);
+                q.line((4.0 * side, -10.0), (11.0 * side, -18.0), 1.3);
             }
         }
         Icon::Rail => {
@@ -337,6 +384,28 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, ink: Color32) {
             q.solid((-12.0, -7.0), (4.0, 7.0));
             q.line((4.0, 0.0), (8.0, 0.0), 2.5);
             q.thread(-46.0, -12.0, 0.0, 3.5);
+        }
+        Icon::MotorMount(kind) => {
+            // Top view, with the coupler between the end plate and the motor.
+            q.rect((-43.0, -25.0), (-35.0, 25.0), 0);
+            q.rect((21.0, -15.0), (45.0, 15.0), 2);
+            q.line((-35.0, 0.0), (-24.0, 0.0), 3.0);
+            q.line((2.0, 0.0), (13.0, 0.0), 3.0);
+            q.solid((-24.0, -8.0), (-12.0, 8.0));
+            q.solid((-10.0, -8.0), (2.0, 8.0));
+            match kind {
+                MotorMount::Spacers => {
+                    q.rect((13.0, -23.0), (21.0, 23.0), 0);
+                    for y in [-18.0, 18.0] {
+                        q.rect((-35.0, y - 3.0), (13.0, y + 3.0), 2);
+                    }
+                }
+                MotorMount::OnePiece => {
+                    q.solid((13.0, -23.0), (21.0, 23.0));
+                    q.solid((-35.0, 14.0), (13.0, 23.0));
+                    q.solid((-35.0, -23.0), (13.0, -14.0));
+                }
+            }
         }
         Icon::Coupler(kind) => {
             // both shafts

@@ -115,6 +115,21 @@ pub struct Bearing {
     pub life: f64,
 }
 
+impl Bearing {
+    pub(crate) fn life_check(&self, name: &str, s: &AxisSpec) -> Check {
+        let scope = if s.low_load() { "未計滾轉" } else { "含偏心" };
+        Check { name: format!("{name} 軸滑塊壽命（{scope}）"), value: km(self.life), limit: format!("≥ {LIFE:.0} km"), margin: self.life.min(1e9) / LIFE, ok: self.life >= LIFE }
+    }
+
+    pub(crate) fn life_warning(&self, name: &str, s: &AxisSpec) -> Option<String> {
+        (self.life < LIFE).then(|| if s.low_load() {
+            format!("{name} 軸單軌滑塊壽命估計只有約 {:.0} km，尚未計入滾轉力矩。請減輕負載或改用雙軌。", self.life)
+        } else {
+            format!("{name} 軸滑塊含偏心力矩的壽命只有約 {:.0} km；請加大導軌間距、增加每軌滑塊數或換大一號的導軌", self.life)
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Loads {
     /// Mass of the Y axis, of its moving parts with their load, and of the connection [kg].
@@ -139,24 +154,28 @@ pub struct Loads {
     pub bending: f64,
 }
 
-/// Lever [mm] by which a moment about an axis across the rails is divided for the load on the outermost block: 2·Σx²/xmax over the
-/// evenly spaced blocks of a rail, on a stiff carriage. 4·xmax for two or three blocks. A single block bears the moment itself.
-fn arm(n: u32, d: &Dims) -> f64 {
+/// Pitch and yaw lever [mm] for the outermost block: Σx²/xmax per rail, summed over the rails.
+/// A single block on a rail bears its share of the moment itself.
+fn arm(n: u32, rails: u32, d: &Dims) -> f64 {
     let k = n as f64;
-    if n > 1 { 2.0 * d.block_shift * k * (k + 1.0) / (3.0 * (k - 1.0)) } else { 2.0 * SINGLE * d.block_length }
+    if n > 1 { rails as f64 * d.block_shift * k * (k + 1.0) / (3.0 * (k - 1.0)) } else { rails as f64 * SINGLE * d.block_length }
 }
 
 /// Bearing blocks under a weight at `c`, while the carriage accelerates. All in the world but the result.
 pub(crate) fn bearing(s: &AxisSpec, d: &Dims, at: &Frame, guide: V3, mass: f64, c: V3) -> Bearing {
     let force = -V3::Z * (mass * G) - at.x * (mass * 1e-3 * s.load.acceleration);
     let own = |v: V3| v3(v.dot(at.x), v.dot(at.y), v.dot(at.z));
-    let lever = c - guide;
+    // The assembly supplies the centre plane. The screw offset already includes the motor-side turn.
+    let mut lever = c - guide;
+    if s.low_load() {
+        let rail_to_screw = if s.motor.side == Side::Left { -d.spacing } else { d.spacing };
+        lever += at.y * (rail_to_screw - d.screw_y);
+    }
     let (f, m, l) = (own(force), own(lever.cross(force)), own(lever));
-    let blocks = s.guide.blocks as f64;
-    let direct = (f.z.abs() + f.y.abs()) / (2.0 * blocks);
-    // two rails against tilting sideways; the blocks of a rail, or a single block itself, against the rest
-    let roll = m.x.abs() / (blocks * d.spacing);
-    let along = arm(s.guide.blocks, d);
+    let direct = (f.z.abs() + f.y.abs()) / s.block_count() as f64;
+    // The screw is not a second lateral support. Report single-rail roll moment without inferring a force rating.
+    let roll = if s.low_load() { 0.0 } else { m.x.abs() / (s.guide.blocks as f64 * d.spacing) };
+    let along = arm(s.guide.blocks, s.guide_count(), d);
     let tilting = roll + (m.y.abs() + m.z.abs()) / along;
     let load = SHOCK * (direct + tilting);
     let life = if load > 0.0 { 50.0 * (1e3 * rating(s) / load).powi(3) } else { f64::INFINITY };
@@ -189,30 +208,30 @@ pub(crate) fn loads(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: 
 fn loads_of(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: usize, d: &TableDims, lower: &[&Dims], upper: &Layout, (load, at): (f64, V3)) -> Loads {
     let own = &upper.dims;
     let mut l = Loads { load, ..Loads::default() };
-    let half = 0.5 * s.y.travel;
+    let half = 0.5 * own.usable_travel;
     // everything that X carries, with the way of the Y carriage
-    let mut carried: Vec<(f64, V3, bool)> = Vec::new();
+    let mut carried: Vec<(f64, V3, f64)> = Vec::new();
     for (k, i) in items.iter().enumerate() {
         let p = &parts[i.part];
         let slides = i.motion == Motion::Slide;
         if i.of == Of::Y || k >= first_joint && slides {
             let m = p.mass();
-            let spins = matches!(i.motion, Motion::Spin(_));
-            carried.push((m, i.place.apply(p.mesh.center()), i.of == Of::Y && slides && !spins));
+            carried.push((m, i.place.apply(p.mesh.center()), if i.of == Of::Y { i.motion.follow() } else { 0.0 }));
             *(if i.of == Of::Y { &mut l.upper } else { &mut l.joint }) += m;
         }
     }
     let face = own.carriage_z + own.carriage[2];
-    carried.push((load, at, true));
-    l.upper_moving = carried.iter().filter(|c| c.2).map(|c| c.0).sum();
+    carried.push((load, at, 1.0));
+    l.upper_moving = carried.iter().map(|c| c.0 * c.2).sum();
 
     // the lower carriages are on the blocks as well
-    let sliding: f64 = items[..first_joint].iter().filter(|i| i.of == Of::X && i.motion == Motion::Slide).map(|i| parts[i.part].mass()).sum::<f64>() / d.pads.len() as f64;
+    let sliding: f64 = items[..first_joint].iter().filter(|i| i.of == Of::X).map(|i| parts[i.part].mass() * i.motion.follow()).sum::<f64>() / d.pads.len() as f64;
     let guide = |k: usize| d.lower[k].point(v3(0.0, 0.0, 0.5 * lower[k].carriage_z));
     let total: f64 = carried.iter().map(|c| c.0).sum();
-    let center = |pos: f64| carried.iter().fold(V3::ZERO, |sum, (m, c, moves)| sum + (*c + if *moves { V3::Y * pos } else { V3::ZERO }) * (m / total));
+    let center = |pos: f64| carried.iter().fold(V3::ZERO, |sum, (m, c, moves)| sum + (*c + V3::Y * (pos * moves)) * (m / total));
     l.share = 1.0;
     let mut worst: Option<Bearing> = None;
+    let second = (!s.linked() && s.x2.is_some()).then(|| s.second().0);
     for pos in [-half, half] {
         let c = center(pos);
         for (k, pad) in d.pads.iter().enumerate() {
@@ -226,7 +245,8 @@ fn loads_of(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: usize, d
             // what lies on the X carriage itself is in the middle of its connection
             let all = mass + s.x.load.mass + sliding;
             let low = d.lower[k].point(V3::Z * (lower[k].carriage_z + 0.5 * lower[k].carriage[2]));
-            let b = bearing(&s.x, lower[k], &d.lower[k], guide(k), all, (c * mass + v3(0.0, *pad, c.z) * s.x.load.mass + low * sliding) * (1.0 / all));
+            let axis = if k == 1 { second.as_ref().unwrap_or(&s.x) } else { &s.x };
+            let b = bearing(axis, lower[k], &d.lower[k], guide(k), all, (c * mass + v3(0.0, *pad, c.z) * s.x.load.mass + low * sliding) * (1.0 / all));
             if mass > l.carried {
                 (l.carried, l.share) = (mass, mass / total);
             }
@@ -246,7 +266,7 @@ fn loads_of(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: usize, d
     // the base alone carries: rails and carriage make it stiffer
     let [flat, side] = section(&s.y, own);
     (l.section, l.section_other) = if s.y_pose == Pose::OnSide { (side, flat) } else { (flat, side) };
-    let still: f64 = upper.items.iter().filter(|i| i.motion != Motion::Slide).map(|i| &upper.parts[i.part]).filter(|p| p.source != Source::Screw).map(|p| p.mass()).sum();
+    let still: f64 = upper.items.iter().filter(|i| upper.parts[i.part].source != Source::Screw).map(|i| upper.parts[i.part].mass() * (1.0 - i.motion.follow())).sum();
     l.line = still / own.base_length;
     l.point = l.upper_moving;
     let (p, q, ei) = (l.point * G, l.line * G, young(&s.y) * l.section);
@@ -257,7 +277,9 @@ fn loads_of(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: usize, d
         // the end that sticks out, with the carriage at the end of its travel
         let far = d.pads[0].abs() - d.half;
         l.span = (half + far).max(0.0);
-        let free = (0.5 * own.base_length + far).max(0.0);
+        // The carriage moves about the working midpoint, while the base can
+        // overhang a different distance on each side of the support.
+        let free = (0.5 * own.base_length + (d.pads[0] + own.travel_center).abs() - d.half).max(0.0);
         l.bending = p * l.span.powi(3) / (3.0 * ei) + q * free.powi(4) / (8.0 * ei);
     }
     l
@@ -266,8 +288,8 @@ fn loads_of(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: usize, d
 /// Checks of the table, and those of both axes.
 pub fn table_checks(t: &Table) -> Vec<Check> {
     let mut all = Vec::new();
-    for (name, b) in ["X 軸滑塊壽命（含偏心）", "Y 軸滑塊壽命（含偏心）"].into_iter().zip(&t.loads.bearings) {
-        all.push(Check { name: name.into(), value: km(b.life), limit: format!("≥ {LIFE:.0} km"), margin: b.life.min(1e9) / LIFE, ok: b.life >= LIFE });
+    for ((name, s), b) in [("X", &t.spec.x), ("Y", &t.spec.y)].into_iter().zip(&t.loads.bearings) {
+        all.push(b.life_check(name, s));
     }
     let v = t.loads.bending;
     let what = if t.dims.legs > 0.0 { "橫樑下垂" } else { "Y 軸懸臂下垂" };
@@ -285,7 +307,7 @@ pub fn table_checks(t: &Table) -> Vec<Check> {
         }
     }
     for (name, m) in t.named() {
-        all.extend(checks(m).into_iter().filter(|c| c.name != "滑塊壽命").map(|c| Check { name: format!("{name} 軸{}", c.name), ..c }));
+        all.extend(checks(m).into_iter().filter(|c| !c.name.starts_with("滑塊壽命")).map(|c| Check { name: format!("{name} 軸{}", c.name), ..c }));
     }
     if let Some(found) = t.known_clashes() {
         all.push(Check { name: "零件干涉".into(), value: format!("{} 處", found.len()), limit: "0 處".into(), margin: 0.0, ok: found.is_empty() });
@@ -296,10 +318,8 @@ pub fn table_checks(t: &Table) -> Vec<Check> {
 /// What is wrong and what helps, for the table and for both axes.
 pub fn table_warnings(t: &Table) -> Vec<String> {
     let mut out = Vec::new();
-    for (name, b) in ["X", "Y"].into_iter().zip(&t.loads.bearings) {
-        if b.life < LIFE {
-            out.push(format!("{name} 軸滑塊含偏心力矩的壽命只有約 {:.0} km；請加大導軌間距、增加每軌滑塊數或換大一號的導軌", b.life));
-        }
+    for ((name, s), b) in [("X", &t.spec.x), ("Y", &t.spec.y)].into_iter().zip(&t.loads.bearings) {
+        out.extend(b.life_warning(name, s));
     }
     if t.loads.bending > BENDING {
         let how = if t.spec.y_pose == Pose::Flat && t.loads.section_other > 1.5 * t.loads.section { "把 Y 軸改成立著" } else { "加高底座" };
@@ -398,7 +418,7 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
     out.push(Block::Heading("2. 平台配置".into()));
     let mut list = vec![
         ("型式", format!("{}{}", s.kind.label_zh(), if !h { "" } else if s.linked() { "（一顆馬達帶動兩支 X 軸）" } else { "（兩支 X 軸各有一顆馬達，同步運轉）" })),
-        ("行程 X × Y", format!("{} × {} mm", p(s.x.travel, 1), p(s.y.travel, 1))),
+        ("可用行程 X × Y", format!("{} × {} mm", p(s.x.usable_travel(), 1), p(s.y.usable_travel(), 1))),
         ("X 軸（下）", if h { format!("前 {}；後 {}", placed(&s.x, s.x_pose), placed(&s.second().0, s.second().1)) } else { placed(&s.x, s.x_pose) }),
         ("Y 軸（上）", placed(&s.y, s.y_pose).replace("左端", "前端").replace("右端", "後端")),
         ("外形 X × Y × Z", d.size.map(|v| p(v, 0)).join(" × ") + " mm"),
@@ -465,11 +485,13 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
             format!("r = ({}) mm，{} kg（含滑台）", b.lever.map(|v| p(v, 1)).join(", "), p(b.mass, 2)),
             format!("{} N·m", b.moment.map(|v| p(v.abs(), 2)).join(" / ")),
         ));
-        let arm = if n > 1 { format!("(Mp + My) / {}（= 2·Σx²／xmax，xmax = {}）", p(arm(n, dims), 1), p(dims.block_shift, 1)) } else { format!("(Mp + My) / (2 · {SINGLE} · {})", p(dims.block_length, 1)) };
+        let rails = a.guide_count();
+        let arm = if n > 1 { format!("(Mp + My) / {}（= {rails}·Σx²／xmax，xmax = {}）", p(arm(n, rails, dims), 1), p(dims.block_shift, 1)) } else { format!("(Mp + My) / ({rails} · {SINGLE} · {})", p(dims.block_length, 1)) };
+        let tilting = if a.low_load() { format!("{arm}（未計滾轉 Mr）") } else { format!("Mr / ({n} · {}) + {arm}", p(dims.spacing, 1)) };
         rows.push(row(
             &format!("{name} 軸單一滑塊負荷 P"),
             "P = fw · (F / 滑塊數 + 力矩分量)",
-            format!("{SHOCK} × ({:.1} + {:.1})；力矩分量 = Mr / ({n} · {}) + {arm}", b.direct, b.tilting, p(dims.spacing, 1)),
+            format!("{SHOCK} × ({:.1} + {:.1})；力矩分量 = {tilting}", b.direct, b.tilting),
             format!("{:.1} N", b.load),
         ));
         rows.push(row(&format!("{name} 軸滑塊壽命"), "Lh = 50 · (C / P)³", format!("50 × ({:.0} / {:.1})³", 1e3 * rating(a), b.load), km(b.life)));
@@ -541,11 +563,33 @@ mod tests {
     #[test]
     fn moments_are_shared_by_the_blocks() {
         let d = Dims { block_shift: 90.0, block_length: 45.0, ..Dims::default() };
-        assert!((arm(2, &d) - 360.0).abs() < 1e-9 && (arm(3, &d) - 360.0).abs() < 1e-9);
-        for n in 2..=8 {
-            let x: Vec<f64> = (0..n).map(|i| -90.0 + 180.0 * i as f64 / (n - 1) as f64).collect();
-            let squares: f64 = 2.0 * x.iter().map(|x| x * x).sum::<f64>();
-            assert!((1.0 / arm(n, &d) - 90.0 / squares).abs() < 1e-12, "{n}");
+        assert!((arm(2, 2, &d) - 360.0).abs() < 1e-9 && (arm(3, 2, &d) - 360.0).abs() < 1e-9);
+        for rails in [1, 2] {
+            for n in 2..=8 {
+                let x: Vec<f64> = (0..n).map(|i| -90.0 + 180.0 * i as f64 / (n - 1) as f64).collect();
+                let squares: f64 = rails as f64 * x.iter().map(|x| x * x).sum::<f64>();
+                assert!((1.0 / arm(n, rails, &d) - 90.0 / squares).abs() < 1e-12, "{rails} × {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_screw_is_not_a_second_rail() {
+        let mut s = AxisSpec::default();
+        s.guide.low_load = true;
+        s.load.acceleration = 0.0;
+        let at = Frame::new(v3(25.0, 30.0, 100.0), V3::Z, V3::Y);
+        for (side, screw_y, offset) in [(Side::Right, 0.0, 30.0), (Side::Left, 0.0, -30.0), (Side::Right, 12.0, 18.0), (Side::Left, -12.0, -18.0)] {
+            s.guide.split = screw_y != 0.0;
+            s.motor.side = side;
+            let d = Dims { spacing: 30.0, screw_y, block_shift: 50.0, ..Dims::default() };
+            let b = bearing(&s, &d, &at, at.o, 2.0, at.o + at.x * 10.0);
+            assert_eq!(b.lever, [10.0, offset, 0.0]);
+            assert!((b.moment[0] + 0.001 * offset * 2.0 * G).abs() < 1e-9);
+            assert!((b.direct - G).abs() < 1e-9);
+            // A pitch moment of 20·g N·mm across 100 mm. Roll is reported separately.
+            assert!((b.tilting - 0.2 * G).abs() < 1e-9);
+            assert!((b.load - SHOCK * 1.2 * G).abs() < 1e-9);
         }
     }
 }

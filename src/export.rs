@@ -148,8 +148,25 @@ fn sheet(m: &Machine) -> Sheet {
         let name = if name.is_empty() { String::new() } else { format!("{name} 軸") };
         let (s, d) = (&a.spec, &a.layout.dims);
         let drive = if s.drive.kind == DriveKind::Screw { s.drive.screw.label_zh() } else { s.drive.belt.label_zh() };
-        about.push((format!("{name}機構"), format!("行程 {} mm，底座 {}，{}，{} {drive}", mm(s.travel), crate::book::base_text(s, d), s.guide.kind.label_zh(), s.drive.kind.label_zh())));
+        let mode = if s.split_guide() { "低負載單軌（分置兩側）" } else if s.low_load() { "低負載單軌（螺桿置中）" } else { "雙軌" };
+        about.push((format!("{name}機構"), format!("底座 {}，{mode} {}，{} {drive}", crate::book::base_text(s, d), s.guide.label_zh(), s.drive.kind.label_zh())));
+        about.push((
+            format!("{name}行程"),
+            format!(
+                "以{}為準，可用行程 {} mm，機械行程 {} mm，單端預留 {} mm，底座內護罩兩端合計 {} mm",
+                s.travel_mode.label_zh(), plain(d.usable_travel, 2), plain(d.mechanical_travel, 2), plain(s.room(), 2), plain(d.cover_extra, 2)
+            ),
+        ));
         about.push((format!("{name}外形"), format!("底座 {} × {} × {} mm，滑台 {} × {} × {} mm", mm(d.base_length), mm(d.base_width), mm(d.base_height), mm(d.carriage[0]), mm(d.carriage[1]), mm(d.carriage[2]))));
+        if let Some(cover) = crate::book::cover_summary(s, d) {
+            about.push((format!("{name}伸縮護罩"), cover.join("，")));
+            if let Some(detail) = crate::book::shared_cover_detail(&s.cover) {
+                about.push((format!("{name}護罩規格"), detail));
+            }
+            for (label, value) in crate::book::cover_mounts(s, d) {
+                about.push((format!("{name}{label}"), value));
+            }
+        }
     }
     let mut sheet = Sheet {
         name: "BOM".into(),
@@ -248,4 +265,805 @@ pub fn export(m: &Machine, folder: &Path, what: &[What]) -> Result<Vec<PathBuf>,
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::Spec;
+
+    #[test]
+    fn travel_modes_agree_across_reports() {
+        for (mode, label, input) in [("usable", "可用行程", 300.0), ("mechanical", "機械行程（絕對）", 520.0)] {
+            let spec = serde_json::json!({"travel_mode": mode, "travel": input, "cover": {"kind": "roof"}});
+            let m = Machine::build(&Spec::parse(&spec.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let size = &report["size_mm"];
+            assert_eq!(report["travel_mode"], mode);
+            assert_eq!(size["travel_input"], input);
+            assert_eq!(size["travel"], 300.0);
+            assert_eq!(size["usable_travel"], 300.0);
+            assert_eq!(size["mechanical_travel"], 520.0);
+            assert_eq!(size["end_allowance_per_side"], 10.0);
+            assert_eq!(size["cover_extra"], 200.0);
+            assert_eq!(size["base"][0], 625.0);
+            assert_eq!(report["calculation"]["time_for_travel_s"], 6.1);
+            let (_, summary) = sheet(&m).about.into_iter().find(|(k, _)| k == "行程").unwrap();
+            for field in [label, "可用行程 300 mm", "機械行程 520 mm", "護罩兩端合計 200 mm"] {
+                assert!(summary.contains(field), "{summary}");
+            }
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            assert!(doc.contains(&format!("{label} {input} mm")));
+            for field in ["625 − 105", "520 − 2 × 10 − 200", "300 / 50 − 50 / 500"] {
+                assert!(doc.contains(field), "{mode} {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn manual_cover_length_is_per_side_in_both_travel_modes() {
+        for (mode, input, usable, mechanical, open) in [("usable", 300.0, 300.0, 440.0, 380.0), ("mechanical", 520.0, 380.0, 520.0, 460.0)] {
+            let spec = serde_json::json!({"travel_mode": mode, "travel": input, "cover": {
+                "kind": "bellows", "closed": 60, "packed_pitch_tail": 0.1, "packed_pitch_motor": 20
+            }});
+            let m = Machine::build(&Spec::parse(&spec.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let (cover, size) = (&report["cover"], &report["size_mm"]);
+            assert_eq!(cover["economy"], false);
+            assert_eq!(cover["extension_mm"], 0.0);
+            assert_eq!(cover["closed_mode"], "manual");
+            for value in [cover, &cover["tail"], &cover["motor"]] {
+                assert!(value.get("packed_pitch_mm").unwrap().is_null());
+            }
+            assert_eq!(cover["closed_input_mm"], 60.0);
+            assert_eq!(cover["closed_mm"], 60.0);
+            assert_eq!(cover["open_mm"], open);
+            assert_eq!(size["cover_extra"], 120.0);
+            assert_eq!(size["usable_travel"], usable);
+            assert_eq!(size["mechanical_travel"], mechanical);
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let about = sheet(&m).about;
+            assert!(!doc.contains("每褶收合厚度") && !about.iter().any(|(_, value)| value.contains("每褶收合厚度")));
+            let (_, summary) = about.into_iter().find(|(k, _)| k == "伸縮護罩").unwrap();
+            let dimensions = format!("單側收合 60 mm（手動輸入），展開 {open} mm");
+            assert!(summary.contains(&dimensions) && doc.contains(&dimensions), "{mode} {dimensions}");
+        }
+    }
+
+    #[test]
+    fn reported_mechanical_travel_round_trips_at_a_section_boundary() {
+        // The bellows adds a repeating decimal to the stroke. Rounding the
+        // report to 4 decimals would turn 5 automatic roof sections into 6.
+        let mut spec = serde_json::json!({"travel": 300, "margin": 10, "cover": {
+            "kind_tail": "roof", "kind_motor": "bellows", "overlap_tail": 12,
+            "sections_tail": 0, "economy": true, "extension_tail": 30, "extension_motor": 20
+        }});
+        let report = |input: &serde_json::Value| {
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            crate::agent::report(&m)
+        };
+        let initial = report(&spec);
+        assert_eq!(initial["cover"]["tail"]["count"], 5);
+        spec["travel_mode"] = "mechanical".into();
+        spec["travel"] = initial["size_mm"]["mechanical_travel"].clone();
+        let fixed = report(&spec);
+        assert_eq!(initial["cover"], fixed["cover"]);
+        assert!((fixed["size_mm"]["usable_travel"].as_f64().unwrap() - 300.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn scissor_reports_use_the_resolved_link_length_only_at_enabled_steel_ends() {
+        for (input, active) in [
+            (r#"{"cover":{"kind":"u_shape","scissors":true,"scissors_tail":null,"scissors_motor":false}}"#, 0),
+            (r#"{"cover":{"kind_tail":"bellows","kind_motor":"roof","scissors_motor":true}}"#, 1),
+        ] {
+            let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+            let axis = m.axis().unwrap();
+            let lengths = axis.layout.dims.cover.as_ref().unwrap().scissors_length;
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            let about = sheet(&m).about;
+            let doc = format!("{:?}", crate::book::blocks(axis, None));
+            for (i, end, label) in [(0, "tail", "尾端剪刀機構"), (1, "motor", "馬達端剪刀機構")] {
+                if i == active {
+                    assert_eq!(c[end]["scissors"], true);
+                    assert!(lengths[i] > 0.0);
+                    assert!((c[end]["scissors_link_mm"].as_f64().unwrap() - lengths[i]).abs() < 1e-4);
+                    assert_eq!(c["scissors_link_mm"], c[end]["scissors_link_mm"]);
+                    let text = format!("單支連桿兩端孔中心距 {} mm", plain(lengths[i], 4));
+                    assert!(about.iter().any(|(k, v)| k == label && v == &text));
+                    assert!(doc.contains(label) && doc.contains(&text));
+                } else {
+                    assert_eq!(lengths[i], 0.0);
+                    assert!(c[end].get("scissors_link_mm").unwrap().is_null());
+                    assert!(!about.iter().any(|(k, _)| k == label) && !doc.contains(label));
+                }
+            }
+            if active == 0 {
+                assert_eq!(c["motor"]["scissors"], false);
+                assert!(c["scissors"].is_null());
+            } else {
+                assert!(c["tail"].get("scissors").unwrap().is_null());
+                assert_eq!(c["scissors"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn section_clearance_splits_identical_steel_covers_without_changing_axial_overlap() {
+        for kind in ["u_shape", "roof"] {
+            let input = serde_json::json!({"cover": {
+                "kind": kind, "sections": 5, "section_clearance": 1.125,
+                "section_clearance_tail": 0, "section_clearance_motor": null
+            }});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            assert!(c.get("section_clearance_mm").unwrap().is_null());
+            assert_eq!(c["tail"]["section_clearance_mm"], 0.0);
+            assert_eq!(c["motor"]["section_clearance_mm"], 1.125);
+            assert_eq!(c["count_per_side"], 5);
+            assert_eq!(c["overlap_mm"], 15.0);
+            for field in ["open_mm", "closed_mm"] {
+                assert_eq!(c["tail"][field], c["motor"][field]);
+            }
+            for field in ["width_mm", "height_mm"] {
+                assert!(c["motor"][field].as_f64().unwrap() > c["tail"][field].as_f64().unwrap(), "{kind} {field}");
+            }
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let about = sheet(&m).about;
+            for (key, gap) in [("尾端護罩規格", 0.0), ("馬達端護罩規格", 1.125)] {
+                let text = format!("節間間隙 {gap} mm（側邊水平、頂部垂直）");
+                assert!(about.iter().any(|(k, v)| k == key && v.contains(&text)), "{kind} {key}");
+                assert!(doc.contains(key) && doc.contains(&text), "{kind} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn steel_covers_with_identical_counts_and_lengths_still_report_distinct_settings() {
+        // Each setting can require separate rows even at the same count and length.
+        for (sections, thickness, overlap, rise) in [
+            (0, 1.2, 15.0, 8.0), (5, 1.5, 15.0, 8.0), (5, 1.2, 25.0, 8.0),
+            (5, 1.201, 15.001, 8.0), (5, 1.2, 15.0, 8.001),
+        ] {
+            let input = serde_json::json!({"cover": {
+                "kind": "roof", "closed": 120, "sections": 5, "thickness": 1.2, "overlap": 15,
+                "sections_tail": sections, "sections_motor": null,
+                "thickness_tail": thickness, "thickness_motor": null,
+                "overlap_tail": null, "overlap_motor": overlap,
+                "rise": 8, "rise_tail": rise, "rise_motor": null
+            }});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            assert_eq!(c["count_per_side"], 5);
+            assert_eq!(c["tail"]["sections_input"], sections);
+            assert_eq!(c["tail"]["sections_mode"], if sections == 0 { "auto" } else { "manual" });
+            assert_eq!(c["motor"]["sections_input"], 5);
+            assert_eq!(c["motor"]["sections_mode"], "manual");
+            assert_eq!(c["tail"]["thickness_mm"], thickness);
+            assert_eq!(c["motor"]["thickness_mm"], 1.2);
+            assert_eq!(c["tail"]["overlap_mm"], 15.0);
+            assert_eq!(c["motor"]["overlap_mm"], overlap);
+            assert_eq!(c["tail"]["rise_mm"], rise);
+            assert_eq!(c["motor"]["rise_mm"], 8.0);
+            for field in ["sections_mode", "sections_input", "thickness_mm", "overlap_mm", "rise_mm"] {
+                let tail = &c["tail"][field];
+                let expected = if tail == &c["motor"][field] { tail } else { &serde_json::Value::Null };
+                assert_eq!(c.get(field).unwrap(), expected, "{field}");
+            }
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let about = sheet(&m).about;
+            let tail_mode = if sections == 0 { "自動計算" } else { "手動輸入" };
+            for (key, value) in [
+                ("尾端護罩", format!("山形，5 節（{tail_mode}）")),
+                ("馬達端護罩", "山形，5 節（手動輸入）".into()),
+                ("尾端護罩規格", format!("板厚 {thickness} mm，搭接 15 mm，屋脊高 {rise} mm")),
+                ("馬達端護罩規格", format!("板厚 1.2 mm，搭接 {overlap} mm，屋脊高 8 mm")),
+            ] {
+                assert!(about.iter().any(|(k, v)| k == key && v.contains(&value)), "{key} {value}");
+                assert!(doc.contains(key) && doc.contains(&value), "{key} {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn equal_fold_counts_preserve_per_end_mode_and_pitch() {
+        for (folds, pitch) in [(0, 20.0), (19, 20.001)] {
+            let input = serde_json::json!({"cover": {
+                "kind": "bellows", "closed": 60, "folds": 19, "folds_tail": folds, "folds_motor": null,
+                "pitch": 20, "pitch_tail": null, "pitch_motor": pitch
+            }});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            assert_eq!(c["count_per_side"], 19);
+            assert_eq!(c["tail"]["folds_input"], folds);
+            assert_eq!(c["tail"]["folds_mode"], if folds == 0 { "auto" } else { "manual" });
+            assert_eq!(c["tail"]["pitch_mm"], 20.0);
+            assert_eq!(c["motor"]["folds_input"], 19);
+            assert_eq!(c["motor"]["folds_mode"], "manual");
+            assert_eq!(c["motor"]["pitch_mm"], pitch);
+            if folds == 0 {
+                assert!(c["folds_input"].is_null() && c["folds_mode"].is_null());
+                assert_eq!(c["pitch_mm"], 20.0);
+            } else {
+                assert_eq!(c["folds_input"], 19);
+                assert_eq!(c["folds_mode"], "manual");
+                assert!(c["pitch_mm"].is_null());
+            }
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let about = sheet(&m).about;
+            let mode = if folds == 0 { "自動計算" } else { "手動輸入" };
+            for (key, value) in [
+                ("尾端護罩", format!("風琴罩，19 褶（{mode}）")),
+                ("馬達端護罩", "風琴罩，19 褶（手動輸入）".into()),
+                ("尾端護罩規格", "每褶最大展開節距 20 mm".into()),
+                ("馬達端護罩規格", format!("每褶最大展開節距 {pitch} mm")),
+            ] {
+                assert!(about.iter().any(|(k, v)| k == key && v.contains(&value)), "{key} {value}");
+                assert!(doc.contains(key) && doc.contains(&value), "{key} {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn bellows_skin_and_depth_keep_travel_and_distinguish_equal_depths_with_different_modes() {
+        // Change only the mode, only the skin, then only the manual depth.
+        for (skin, depth) in [(0.6, 0.0), (0.601, 8.0), (0.6, 8.001)] {
+            let input = serde_json::json!({"cover": {
+                "kind": "bellows", "skin": 0.6, "skin_tail": skin, "skin_motor": null,
+                "depth": 8, "depth_tail": null, "depth_motor": depth
+            }});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            let actual = if depth == 0.0 { 8.0 } else { depth };
+            assert_eq!(c["tail"]["skin_mm"], skin);
+            assert_eq!(c["motor"]["skin_mm"], 0.6);
+            assert_eq!(c["tail"]["depth_input_mm"], 8.0);
+            assert_eq!(c["tail"]["depth_mode"], "manual");
+            assert_eq!(c["tail"]["depth_mm"], 8.0);
+            assert_eq!(c["motor"]["depth_input_mm"], depth);
+            assert_eq!(c["motor"]["depth_mode"], if depth == 0.0 { "auto" } else { "manual" });
+            assert_eq!(c["motor"]["depth_mm"], actual);
+            for field in ["skin_mm", "depth_input_mm", "depth_mode", "depth_mm"] {
+                let tail = &c["tail"][field];
+                let expected = if tail == &c["motor"][field] { tail } else { &serde_json::Value::Null };
+                assert_eq!(c.get(field).unwrap(), expected, "{field}");
+            }
+            assert_eq!(c["packed_pitch_mm"], 2.0);
+            assert_eq!(c["closed_mm"], 37.7778);
+            assert_eq!(report["size_mm"]["usable_travel"], 300.0);
+            assert!((report["size_mm"]["mechanical_travel"].as_f64().unwrap() - (320.0 + 2.0 * 340.0 / 9.0)).abs() < 1e-4);
+            let about = sheet(&m).about;
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let mode = if depth == 0.0 { "自動計算" } else { "手動輸入" };
+            for (key, dims) in [
+                ("尾端護罩規格", format!("膜厚 {skin} mm，褶深 8 mm（手動輸入）")),
+                ("馬達端護罩規格", format!("膜厚 0.6 mm，褶深 {actual} mm（{mode}）")),
+            ] {
+                let detail = format!("每褶最大展開節距 20 mm，每褶收合厚度 2 mm，{dims}");
+                assert!(about.iter().any(|(k, v)| k == key && v.contains(&detail)), "{key} {detail}");
+                assert!(doc.contains(key) && doc.contains(&detail), "{key} {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_bellows_depth_clamps_each_pitch_even_with_manual_closed_length() {
+        let input = r#"{"cover":{"kind":"bellows","closed":100,"pitch_tail":8,"pitch_motor":40}}"#;
+        let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+        let report = crate::agent::report(&m);
+        let c = &report["cover"];
+        assert_eq!(c["skin_mm"], 0.6);
+        assert_eq!(c["depth_input_mm"], 0.0);
+        assert_eq!(c["depth_mode"], "auto");
+        assert!(c["depth_mm"].is_null());
+        assert_eq!(c["tail"]["depth_mm"], 4.0);
+        assert_eq!(c["motor"]["depth_mm"], 12.0);
+        assert!(c["packed_pitch_mm"].is_null());
+        let about = sheet(&m).about;
+        let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+        for (key, pitch, depth) in [("尾端護罩規格", 8, 4), ("馬達端護罩規格", 40, 12)] {
+            let detail = format!("每褶最大展開節距 {pitch} mm，膜厚 0.6 mm，褶深 {depth} mm（自動計算）");
+            assert!(about.iter().any(|(k, v)| k == key && v.contains(&detail)));
+            assert!(doc.contains(&detail));
+        }
+    }
+
+    #[test]
+    fn per_end_packed_pitch_preserves_precision_for_manual_and_automatic_folds() {
+        for folds in [20, 0] {
+            let input = serde_json::json!({"cover": {
+                "kind": "bellows", "folds": folds, "pitch": 20,
+                "packed_pitch": 1.501, "packed_pitch_tail": null, "packed_pitch_motor": 1.5
+            }});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            assert!(c.get("packed_pitch_mm").unwrap().is_null());
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let about = sheet(&m).about;
+            for (end, key, packed) in [("tail", "尾端護罩規格", 1.501), ("motor", "馬達端護罩規格", 1.5)] {
+                assert_eq!(c[end]["packed_pitch_mm"], packed);
+                let closed = if folds == 0 { packed * 340.0 / (20.0 - packed) } else { packed * 20.0 };
+                assert!((c[end]["closed_mm"].as_f64().unwrap() - closed).abs() < 1e-4);
+                let detail = format!("每褶最大展開節距 20 mm，每褶收合厚度 {packed} mm");
+                assert!(about.iter().any(|(k, v)| k == key && v.contains(&detail)), "{key} {detail}");
+                assert!(doc.contains(key) && doc.contains(&detail), "{key} {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn manual_folds_determine_estimated_stack_and_allow_exact_opening() {
+        let input = r#"{"cover":{"kind":"bellows","folds_tail":20,"folds_motor":22,"pitch":18}}"#;
+        let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+        let report = crate::agent::report(&m);
+        let c = &report["cover"];
+        assert_eq!(c["folds_mode"], "manual");
+        assert!(c["folds_input"].is_null());
+        assert_eq!(c["closed_mode"], "auto");
+        assert_eq!(report["size_mm"]["cover_extra"], 84.0);
+        for (end, count, closed, opening) in [("tail", 20, 40.0, 360.0), ("motor", 22, 44.0, 364.0)] {
+            assert_eq!(c[end]["count"], count);
+            assert_eq!(c[end]["closed_mm"], closed);
+            assert_eq!(c[end]["open_mm"], opening);
+        }
+    }
+
+    #[test]
+    fn bottom_clearance_preserves_automatic_top_or_manual_cover_height() {
+        for height in [0.0, 200.0] {
+            let input = serde_json::json!({"cover": {
+                "kind": "u_shape", "height": height, "bottom_clearance": 3.125,
+                "bottom_clearance_tail": null, "bottom_clearance_motor": 0
+            }});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let axis = m.axis().unwrap();
+            let dims = axis.layout.dims.cover.as_ref().unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            assert!(c.get("bottom_clearance_mm").unwrap().is_null());
+            assert_eq!(dims.bottoms, [3.125, 0.0]);
+            let about = sheet(&m).about;
+            let doc = format!("{:?}", crate::book::blocks(axis, None));
+            for (i, end, label) in [(0, "tail", "尾端護罩間隙"), (1, "motor", "馬達端護罩間隙")] {
+                assert_eq!(c[end]["bottom_clearance_mm"], dims.bottoms[i]);
+                let text = format!("底部間隙 {} mm（裙邊下緣至底座頂面）", dims.bottoms[i]);
+                assert!(about.iter().any(|(k, v)| k == label && v.contains(&text)));
+                assert!(doc.contains(label) && doc.contains(&text));
+            }
+            let top = |i: usize| dims.bottoms[i] + dims.heights[i];
+            if height == 0.0 {
+                assert!((top(0) - top(1)).abs() < 1e-8);
+            } else {
+                assert_eq!(dims.heights, [height; 2]);
+                assert_eq!(top(0) - top(1), 3.125);
+            }
+        }
+    }
+
+    #[test]
+    fn cover_reports_keep_requested_clearances_with_oversized_manual_envelopes() {
+        // Vary one requirement at a time. Zero overrides the shared minimum.
+        for (motor_side, tail_top) in [(0.0, 3.125), (2.751, 0.0)] {
+            let input = serde_json::json!({"cover": {
+                "kind": "roof", "width": 400, "height": 200,
+                "side_clearance": 2.751, "side_clearance_tail": null, "side_clearance_motor": motor_side,
+                "top_clearance": 3.125, "top_clearance_tail": tail_top, "top_clearance_motor": null
+            }});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            let about = sheet(&m).about;
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            for (end, label, side, top) in [
+                ("tail", "尾端護罩間隙", 2.751, tail_top),
+                ("motor", "馬達端護罩間隙", motor_side, 3.125),
+            ] {
+                assert_eq!(c[end]["width_mm"], 400.0);
+                assert_eq!(c[end]["height_mm"], 200.0);
+                assert_eq!(c[end]["side_clearance_mm"], side);
+                assert_eq!(c[end]["top_clearance_mm"], top);
+                let text = format!("側邊間隙要求左右各至少 {side} mm，上方間隙要求至少 {top} mm，底部間隙 1 mm（裙邊下緣至底座頂面）");
+                assert!(about.iter().any(|(k, v)| k == label && v == &text));
+                assert!(doc.contains(label) && doc.contains(&text));
+            }
+            for field in ["side_clearance_mm", "top_clearance_mm"] {
+                let tail = &c["tail"][field];
+                let expected = if tail == &c["motor"][field] { tail } else { &serde_json::Value::Null };
+                assert_eq!(c.get(field).unwrap(), expected, "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn identical_envelopes_preserve_independent_width_and_height_modes() {
+        let baseline = Machine::build(&Spec::parse(r#"{"cover":{"kind":"bellows"}}"#).unwrap(), 0.1).unwrap();
+        let dims = baseline.axis().unwrap().layout.dims.cover.as_ref().unwrap();
+        let input = serde_json::json!({"cover": {
+            "kind": "bellows", "width": dims.width, "height": dims.height,
+            "width_tail": null, "width_motor": 0, "height_tail": 0, "height_motor": null
+        }});
+        let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+        let report = crate::agent::report(&m);
+        let c = &report["cover"];
+        for field in ["width_mode", "width_input_mm", "height_mode", "height_input_mm"] {
+            assert!(c.get(field).unwrap().is_null(), "{field}");
+        }
+        for (end, axis, input, other) in [("tail", "width", dims.width, "motor"), ("motor", "height", dims.height, "tail")] {
+            let mode = format!("{axis}_mode");
+            let requested = format!("{axis}_input_mm");
+            let actual = format!("{axis}_mm");
+            assert_eq!(c[end][&mode], "manual");
+            assert_eq!(c[other][&mode], "auto");
+            assert!((c[end][&requested].as_f64().unwrap() - input).abs() < 1e-8);
+            assert_eq!(c[other][&requested], 0.0);
+            assert_eq!(c[end][&actual], c[other][&actual]);
+            assert_eq!(c[&actual], c[end][&actual]);
+        }
+        let about = sheet(&m).about;
+        let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+        for (label, width_mode, height_mode) in [
+            ("尾端護罩外形", "手動輸入", "自動計算"),
+            ("馬達端護罩外形", "自動計算", "手動輸入"),
+        ] {
+            let row = format!("外寬 {} mm（{width_mode}），外高 {} mm（{height_mode}）", plain(dims.width, 6), plain(dims.height, 6));
+            assert!(about.iter().any(|(k, v)| k == label && v == &row), "{label} {row}");
+            assert!(doc.contains(label) && doc.contains(&row));
+        }
+    }
+
+    #[test]
+    fn mixed_covers_report_each_ends_type_units_and_envelope() {
+        // Equal packed lengths do not imply the same cover, even with no common kind.
+        let input = r#"{"cover":{"kind_tail":"roof","kind_motor":"bellows","closed":100,"sections":5,"rise":8,"pitch":20,
+            "width":400.125,"width_motor":380.25,"height":200.5,"height_tail":180.75}}"#;
+        let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+        let axis = m.axis().unwrap();
+        let dims = axis.layout.dims.cover.as_ref().unwrap();
+        let report = crate::agent::report(&m);
+        let c = &report["cover"];
+        assert_eq!(c["kind"], "mixed");
+        assert_eq!(c["sides"], "both");
+        assert_eq!(c["width_mode"], "manual");
+        assert_eq!(c["height_mode"], "manual");
+        assert!(c["width_input_mm"].is_null() && c["height_input_mm"].is_null());
+        assert_eq!(c["width_mm"], 400.125);
+        assert_eq!(c["height_mm"], 200.5);
+        assert_eq!(c["tail"]["height_mm"], 180.75);
+        assert_eq!(c["motor"]["width_mm"], 380.25);
+        assert!(c["count_per_side"].is_null());
+        assert_eq!(c["tail"]["kind"], "roof");
+        assert_eq!(c["tail"]["count_unit"], "section");
+        assert_eq!(c["tail"]["count"], 5);
+        assert_eq!(c["tail"]["sections_input"], 5);
+        assert_eq!(c["tail"]["sections_mode"], "manual");
+        assert_eq!(c["sections_mode"], "manual");
+        assert_eq!(c["sections_input"], 5);
+        assert_eq!(c["tail"]["thickness_mm"], 1.0);
+        assert_eq!(c["tail"]["overlap_mm"], 15.0);
+        assert_eq!(c["tail"]["section_clearance_mm"], 0.6);
+        assert_eq!(c["section_clearance_mm"], 0.6);
+        assert_eq!(c["tail"]["rise_mm"], 8.0);
+        assert_eq!(c["rise_mm"], 8.0);
+        for field in ["pitch_mm", "packed_pitch_mm", "folds_input", "folds_mode", "skin_mm", "depth_mode", "depth_input_mm", "depth_mm"] {
+            assert!(c["tail"].get(field).unwrap().is_null(), "{field}");
+        }
+        assert_eq!(c["motor"]["kind"], "bellows");
+        assert_eq!(c["motor"]["count_unit"], "fold");
+        assert_eq!(c["motor"]["count"], 21);
+        assert_eq!(c["motor"]["pitch_mm"], 20.0);
+        assert_eq!(c["skin_mm"], 0.6);
+        assert_eq!(c["depth_mode"], "auto");
+        assert_eq!(c["depth_input_mm"], 0.0);
+        assert_eq!(c["depth_mm"], 8.0);
+        assert_eq!(c["folds_mode"], "auto");
+        assert_eq!(c["folds_input"], 0);
+        assert_eq!(c["pitch_mm"], 20.0);
+        for field in ["thickness_mm", "overlap_mm", "section_clearance_mm", "rise_mm", "sections_mode", "sections_input"] {
+            assert!(c["motor"].get(field).unwrap().is_null(), "{field}");
+        }
+        let about = sheet(&m).about;
+        let doc = format!("{:?}", crate::book::blocks(axis, None));
+        for (i, end, label, description, detail) in [
+            (0, "tail", "尾端護罩", "山形，5 節", "板厚 1 mm，搭接 15 mm，屋脊高 8 mm，節間間隙 0.6 mm（側邊水平、頂部垂直）"),
+            (1, "motor", "馬達端護罩", "風琴罩，21 褶（自動計算）", "每褶最大展開節距 20 mm，膜厚 0.6 mm，褶深 8 mm（自動計算）"),
+        ] {
+            for (key, v) in [("width_mm", dims.widths[i]), ("height_mm", dims.heights[i])] {
+                assert!(v > 0.0 && (c[end][key].as_f64().unwrap() - v).abs() < 1e-4);
+            }
+            let envelope = format!("外寬 {} mm（手動輸入），外高 {} mm（手動輸入）", dims.widths[i], dims.heights[i]);
+            assert!(about.iter().any(|(k, v)| k == label && v.contains(description)));
+            assert!(about.iter().any(|(k, v)| k == &format!("{label}規格") && v == detail));
+            assert!(about.iter().any(|(k, v)| k == &format!("{label}外形") && v == &envelope));
+            assert!(doc.contains(description) && doc.contains(detail) && doc.contains(&envelope));
+        }
+    }
+
+    #[test]
+    fn installed_kind_and_sides_override_the_common_cover_in_reports() {
+        for input in [
+            r#"{"cover":{"kind":"roof","kind_tail":"none","kind_motor":"bellows"}}"#,
+            r#"{"cover":{"kind":"bellows","kind_tail":"roof","kind_motor":null,"sides":"motor","side_clearance_tail":9,"top_clearance_tail":7,"bottom_clearance_tail":5}}"#,
+        ] {
+            let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let c = &report["cover"];
+            assert_eq!(c["kind"], "bellows");
+            assert_eq!(c["sides"], "motor");
+            assert_eq!(c["tail"]["kind"], "none");
+            assert_eq!(c["tail"]["width_mm"], 0.0);
+            assert_eq!(c["tail"]["height_mm"], 0.0);
+            for field in ["width_mode", "width_input_mm", "height_mode", "height_input_mm", "side_clearance_mm", "top_clearance_mm", "bottom_clearance_mm"] {
+                assert!(c["tail"].get(field).unwrap().is_null(), "{field}");
+                assert_eq!(c[field], c["motor"][field]);
+            }
+            assert_eq!(c["side_clearance_mm"], 1.5);
+            assert_eq!(c["top_clearance_mm"], 1.5);
+            assert_eq!(c["bottom_clearance_mm"], 1.0);
+            assert!(c["tail"]["count_unit"].is_null());
+            for field in ["folds_input", "folds_mode", "pitch_mm", "packed_pitch_mm", "rise_mm", "skin_mm", "depth_mode", "depth_input_mm", "depth_mm", "section_clearance_mm", "scissors", "scissors_link_mm"] {
+                assert!(c["tail"].get(field).unwrap().is_null(), "{field}");
+            }
+            assert!(c["rise_mm"].is_null() && c["thickness_mm"].is_null());
+            assert_eq!(c["pitch_mm"], 20.0);
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let label = "風琴罩，僅安裝於馬達端";
+            assert!(doc.contains(label) && doc.contains("每褶最大展開節距") && !doc.contains("屋脊高"));
+            assert!(doc.contains("馬達端護罩間隙") && !doc.contains("尾端護罩間隙"));
+            assert!(sheet(&m).about.iter().any(|(k, v)| k == "伸縮護罩" && v.contains(label)));
+        }
+    }
+
+    #[test]
+    fn automatic_end_overrides_default_while_null_inherits_it() {
+        let input = r#"{"cover":{"kind":"bellows","closed":60,"closed_tail":0,"closed_motor":null,"packed_pitch_motor":40}}"#;
+        let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+        let report = crate::agent::report(&m);
+        let cover = &report["cover"];
+        assert_eq!(cover["sides"], "both");
+        assert_eq!(cover["closed_mm"], 60.0);
+        assert_eq!(cover["open_mm"], 380.0);
+        assert_eq!(cover["max_count"], 19);
+        for key in ["closed_mode", "closed_input_mm", "count_per_side"] {
+            assert!(cover.get(key).unwrap().is_null(), "{key}");
+        }
+        assert_eq!(cover["tail"]["closed_mode"], "auto");
+        assert_eq!(cover["packed_pitch_mm"], 2.0);
+        assert_eq!(cover["tail"]["packed_pitch_mm"], 2.0);
+        assert!(cover["motor"]["packed_pitch_mm"].is_null());
+        assert_eq!(cover["tail"]["closed_input_mm"], 0.0);
+        assert_eq!(cover["tail"]["closed_mm"], 37.7778);
+        assert_eq!(cover["tail"]["count"], 18);
+        assert_eq!(cover["motor"]["closed_mode"], "manual");
+        assert_eq!(cover["motor"]["closed_input_mm"], 60.0);
+        assert_eq!(cover["motor"]["count"], 19);
+        assert_eq!(report["size_mm"]["cover_extra"], 97.7778);
+        let about = sheet(&m).about;
+        let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+        for (key, value) in [
+            ("尾端護罩", "風琴罩，18 褶（自動計算），收合 37.78 mm（自動計算），底座內預留 37.78 mm，所需展開 357.78 mm"),
+            ("馬達端護罩", "風琴罩，19 褶（自動計算），收合 60 mm（手動輸入），底座內預留 60 mm，所需展開 380 mm"),
+        ] {
+            assert!(about.iter().any(|(k, v)| k == key && v == value), "{key}");
+            assert!(doc.contains(key) && doc.contains(value), "{key}");
+        }
+        assert!(about.iter().any(|(k, v)| k == "尾端護罩規格" && v.contains("每褶收合厚度 2 mm")));
+        assert!(about.iter().any(|(k, v)| k == "馬達端護罩規格" && !v.contains("每褶收合厚度")));
+        assert!(doc.contains("每褶收合厚度 2 mm") && !doc.contains("每褶收合厚度 40 mm"));
+    }
+
+    #[test]
+    fn one_sided_cover_excludes_the_unused_end_from_reports_and_travel() {
+        for (side, installed, absent, unused, length, center) in [
+            ("tail", "尾端", "motor", "馬達端護罩", 80.0, 40.0),
+            ("motor", "馬達端", "tail", "尾端護罩", 40.0, -20.0),
+        ] {
+            let input = serde_json::json!({"cover": {"kind": "bellows", "sides": side, "closed_tail": 80, "closed_motor": 40}});
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let (cover, size) = (&report["cover"], &report["size_mm"]);
+            assert_eq!(cover["sides"], side);
+            assert_eq!(cover[side]["enabled"], true);
+            assert_eq!(cover[side]["closed_mm"], length);
+            assert_eq!(cover["closed_mm"], length);
+            assert_eq!(cover["open_mm"], length + 320.0);
+            assert_eq!(cover[absent]["enabled"], false);
+            assert_eq!(cover[absent]["count"], 0);
+            assert!(cover[absent]["closed_mode"].is_null() && cover[absent]["closed_input_mm"].is_null());
+            for field in ["closed_mm", "open_mm", "extra_mm", "extension_mm"] {
+                assert_eq!(cover[absent][field], 0.0, "{absent} {field}");
+            }
+            assert_eq!(size["cover_extra"], length);
+            assert_eq!(size["travel_center"], center);
+            assert_eq!(size["mechanical_travel"], length + 320.0);
+            let about = sheet(&m).about;
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let label = format!("僅安裝於{installed}");
+            assert!(about.iter().any(|(k, v)| k == "伸縮護罩" && v.contains(&label)));
+            assert!(about.iter().any(|(k, v)| k == unused && v == "未安裝"));
+            assert!(doc.contains(&label) && doc.contains(unused) && doc.contains("未安裝"));
+            assert!(!doc.contains("伸縮護罩為一對外購件"));
+        }
+    }
+
+    #[test]
+    fn economy_cover_reports_external_space_separately_from_travel() {
+        for (input, offset, mechanical, open) in [
+            (r#"{"travel":300,"cover":{"kind":"bellows","closed":60,"economy":true}}"#, 60.0, 320.0, 380.0),
+            // Each 10 mm urethane stop still occupies 7.5 mm at maximum compression.
+            (r#"{"travel_mode":"mechanical","travel":328,"stops":{"kind":"urethane","length":10},"cover":{"kind":"bellows","closed":60,"economy":true}}"#, 52.5, 328.0, 373.0),
+        ] {
+            let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let (cover, size) = (&report["cover"], &report["size_mm"]);
+            assert_eq!(cover["economy"], true);
+            assert_eq!(cover["extension_mm"], offset);
+            assert_eq!(cover["closed_mm"], 60.0);
+            assert_eq!(cover["open_mm"], open);
+            assert_eq!(size["cover_extra"], 0.0);
+            assert_eq!(size["usable_travel"], 300.0);
+            assert_eq!(size["mechanical_travel"], mechanical);
+            assert_eq!(size["base"][0], mechanical + 105.0);
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let about = sheet(&m).about;
+            assert_eq!(size["travel_center"], 0.0);
+            let automatic = format!("外移 {offset} mm（自動）");
+            for end in ["尾端護罩", "馬達端護罩"] {
+                assert!(about.iter().any(|(k, v)| k == end && v.contains(&automatic)));
+            }
+            assert!(about.iter().any(|(k, v)| k == "伸縮護罩" && v.contains("節省模式")));
+            assert!(about.iter().any(|(k, v)| k == "行程" && v.contains("底座內護罩兩端合計 0 mm")));
+            assert!(doc.contains(&automatic) && doc.contains("底座內兩端合計 0 mm") && doc.contains("延伸支架"));
+        }
+    }
+
+    #[test]
+    fn independent_cover_mounts_follow_the_motor_and_shift_the_usable_midpoint() {
+        for (mode, travel, side, center, direction) in [("usable", 300, "right", -20.0, "左"), ("mechanical", 360, "left", 20.0, "右")] {
+            let input = serde_json::json!({
+                "travel_mode": mode, "travel": travel, "motor": {"side": side},
+                "cover": {"kind": "bellows", "closed": 60, "economy": true, "extension_tail": null, "extension_motor": 20}
+            });
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let (cover, size) = (&report["cover"], &report["size_mm"]);
+            assert!(cover["extension_mm"].is_null());
+            assert!(cover["tail"]["extension_input_mm"].is_null());
+            assert_eq!(cover["motor"]["extension_input_mm"], 20.0);
+            for (end, extension, extra) in [("tail", 60.0, 0.0), ("motor", 20.0, 40.0)] {
+                assert_eq!(cover[end]["extension_mm"], extension);
+                assert_eq!(cover[end]["extra_mm"], extra);
+                assert_eq!(cover[end]["open_mm"], 380.0);
+            }
+            assert_eq!(size["cover_extra"], 40.0);
+            assert_eq!(size["usable_travel"], 300.0);
+            assert_eq!(size["mechanical_travel"], 360.0);
+            assert_eq!(size["base"][0], 465.0);
+            assert_eq!(size["travel_center"], center);
+            let about = sheet(&m).about;
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            let shift = format!("相對底座中心向{direction}偏移 20 mm");
+            for (key, value) in [
+                ("尾端護罩", "19 褶（自動計算），收合 60 mm（手動輸入），外移 60 mm（自動），底座內補回 0 mm，所需展開 380 mm"),
+                ("馬達端護罩", "19 褶（自動計算），收合 60 mm（手動輸入），外移 20 mm（手動），底座內補回 40 mm，所需展開 380 mm"),
+                ("可用行程中心", shift.as_str()),
+            ] {
+                assert!(about.iter().any(|(k, v)| k == key && v == value), "{side} {key}");
+                assert!(doc.contains(key) && doc.contains(value), "{side} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn longer_bracket_cannot_make_up_for_the_missing_one_at_the_other_end() {
+        let input = r#"{"travel":300,"cover":{"kind":"bellows","closed":60,"economy":true,"extension_tail":80,"extension_motor":0}}"#;
+        let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+        let report = crate::agent::report(&m);
+        let (cover, size) = (&report["cover"], &report["size_mm"]);
+        assert_eq!(cover["motor"]["extension_input_mm"], 0.0);
+        assert_eq!(cover["motor"]["extension_mm"], 0.0);
+        assert_eq!(cover["motor"]["open_mm"], 380.0);
+        assert_eq!(cover["tail"]["open_mm"], 400.0);
+        assert_eq!(cover["open_mm"], 400.0);
+        assert_eq!(size["cover_extra"], 60.0);
+        assert_eq!(size["mechanical_travel"], 380.0);
+        let about = sheet(&m).about;
+        let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+        for (key, value) in [("伸縮護罩", "最大所需展開 400 mm"), ("馬達端護罩", "外移 0 mm（無支架），底座內補回 60 mm")] {
+            assert!(about.iter().any(|(k, v)| k == key && v.contains(value)));
+            assert!(doc.contains(value));
+        }
+    }
+
+    #[test]
+    fn disabled_cover_preserves_the_setting_without_using_it() {
+        let spec = Spec::parse(r#"{"cover":{"kind":"none","closed":60,"economy":true}}"#).unwrap();
+        let m = Machine::build(&spec, 0.1).unwrap();
+        let report = crate::agent::report(&m);
+        let axis = m.axis().unwrap();
+        assert_eq!(axis.spec.cover.closed, 60.0);
+        assert!(axis.spec.cover.economy);
+        assert!(report["cover"].is_null());
+        assert_eq!(report["size_mm"]["cover_extra"], 0.0);
+        assert_eq!(report["size_mm"]["mechanical_travel"], 320.0);
+        assert!(!sheet(&m).about.iter().any(|(key, _)| key == "伸縮護罩"));
+        assert!(!format!("{:?}", crate::book::blocks(axis, None)).contains("單側收合"));
+    }
+
+    #[test]
+    fn cover_dimensions_agree_across_reports() {
+        for (input, kind, unit, setting) in [
+            (r#"{"cover":{"kind":"u_shape","sections":0,"closed":0,"thickness":1,"overlap":15}}"#, "u_shape", "節", "板厚 1 mm"),
+            (r#"{"cover":{"kind":"roof","sections":5,"rise":8}}"#, "roof", "節", "屋脊高 8 mm"),
+            (r#"{"cover":{"kind":"bellows","pitch":20}}"#, "bellows", "褶", "最大展開節距 20 mm"),
+        ] {
+            let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+            let axis = m.axis().unwrap();
+            let dims = axis.layout.dims.cover.as_ref().unwrap();
+            let report = crate::agent::report(&m);
+            assert_eq!(report["travel_mode"], "usable");
+            assert_eq!(report["size_mm"]["travel"], 300.0);
+            let c = &report["cover"];
+            assert_eq!(c["kind"], kind);
+            assert_eq!(c["width_mode"], "auto");
+            assert_eq!(c["height_mode"], "auto");
+            assert_eq!(c["width_input_mm"], 0.0);
+            assert_eq!(c["height_input_mm"], 0.0);
+            for value in [c, &c["tail"], &c["motor"]] {
+                assert_eq!(value["side_clearance_mm"], 1.5);
+                assert_eq!(value["top_clearance_mm"], 1.5);
+                assert_eq!(value["bottom_clearance_mm"], 1.0);
+            }
+            assert_eq!(c["count_per_side"], dims.count);
+            assert_eq!(c["closed_mode"], "auto");
+            assert_eq!(c["closed_input_mm"], 0.0);
+            if kind == "bellows" {
+                assert!(c.get("section_clearance_mm").unwrap().is_null());
+                assert!(c.get("scissors").unwrap().is_null());
+                assert!(c["sections_mode"].is_null() && c["sections_input"].is_null());
+                assert_eq!(c["folds_mode"], "auto");
+                assert_eq!(c["folds_input"], 0);
+                assert_eq!(c["packed_pitch_mm"], 2.0);
+            } else {
+                assert!(c["packed_pitch_mm"].is_null());
+                assert!(c["folds_mode"].is_null() && c["folds_input"].is_null());
+                for field in ["skin_mm", "depth_mode", "depth_input_mm", "depth_mm"] {
+                    assert!(c.get(field).unwrap().is_null(), "{field}");
+                }
+                let manual = kind == "roof";
+                assert_eq!(c["sections_mode"], if manual { "manual" } else { "auto" });
+                assert_eq!(c["sections_input"], if manual { 5 } else { 0 });
+                assert_eq!(c["thickness_mm"], 1.0);
+                assert_eq!(c["overlap_mm"], 15.0);
+                assert_eq!(c["section_clearance_mm"], 0.6);
+                assert_eq!(c["scissors"], false);
+            }
+            assert!(c.get("scissors_link_mm").unwrap().is_null());
+            for (key, v) in [("closed_mm", dims.closed), ("open_mm", dims.open), ("width_mm", dims.width), ("height_mm", dims.height)] {
+                assert!((c[key].as_f64().unwrap() - v).abs() < 1e-4, "{kind} {key}");
+            }
+            let doc = format!("{:?}", crate::book::blocks(axis, None));
+            let about = sheet(&m).about;
+            assert!(about.iter().any(|(k, v)| k == "護罩規格" && v.contains(setting)), "{kind}");
+            let steel = kind != "bellows";
+            assert_eq!(doc.contains("節間間隙 0.6 mm"), steel);
+            assert_eq!(about.iter().any(|(k, v)| k == "護罩規格" && v.contains("節間間隙 0.6 mm")), steel);
+            let (_, summary) = about.into_iter().find(|(k, _)| k == "伸縮護罩").unwrap();
+            let selection = match kind {
+                "roof" => "節（手動輸入）",
+                "bellows" => "褶（自動計算）",
+                _ => "節（自動計算）",
+            };
+            assert!(summary.contains(selection) && doc.contains(selection));
+            assert!(doc.contains(setting), "{kind}");
+            for field in [format!("兩端各 {} {unit}", dims.count), format!("單側收合 {} mm（自動計算）", plain(dims.closed, 2)), format!("展開 {} mm", plain(dims.open, 2))] {
+                assert!(summary.contains(&field) && doc.contains(&field), "{kind} {field}");
+            }
+        }
+    }
 }

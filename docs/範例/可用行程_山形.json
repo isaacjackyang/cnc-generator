@@ -1,0 +1,12 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind": "roof",
+    "sections": 0,
+    "thickness": 1,
+    "overlap": 15,
+    "rise": 8
+  }
+}

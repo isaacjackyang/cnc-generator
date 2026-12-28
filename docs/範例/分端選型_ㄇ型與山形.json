@@ -1,0 +1,13 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 520,
+  "margin": 10,
+  "cover": {
+    "sides": "both",
+    "kind_tail": "u_shape",
+    "kind_motor": "roof",
+    "thickness": 1,
+    "overlap": 15,
+    "rise": 8
+  }
+}

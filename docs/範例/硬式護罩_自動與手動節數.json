@@ -1,0 +1,15 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind_tail": "u_shape",
+    "kind_motor": "roof",
+    "sections_tail": 0,
+    "sections_motor": 6,
+    "thickness_tail": 0.8,
+    "thickness_motor": 1.5,
+    "overlap_tail": 12,
+    "overlap_motor": 20
+  }
+}

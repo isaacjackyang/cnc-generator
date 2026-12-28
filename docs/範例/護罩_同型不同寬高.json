@@ -1,0 +1,13 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 520,
+  "margin": 10,
+  "motor": { "side": "left" },
+  "cover": {
+    "kind": "u_shape",
+    "width_tail": 170,
+    "height_tail": 60,
+    "width_motor": 200,
+    "height_motor": 75
+  }
+}

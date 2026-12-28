@@ -1,0 +1,11 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 520,
+  "margin": 10,
+  "cover": {
+    "kind": "u_shape",
+    "sections": 5,
+    "thickness": 1,
+    "overlap": 15
+  }
+}

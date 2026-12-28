@@ -156,7 +156,7 @@ impl Under {
         // a block on a sideways carriage, if its upright would meet the end plates or an offset motor
         let mut block = 0.0;
         if on_side {
-            let pass = 0.5 * s.x.travel + s.x.crash() + half_x;
+            let pass = 0.5 * d.usable_travel + s.x.crash() + half_x;
             let own = Frame::new(V3::ZERO, V3::Z, V3::X);
             let high = most(edges(&l, &own).into_iter().filter(|e| !e.0).filter_map(|e| between(e.1, V3::X, [-pass, pass])).flatten().map(|p| p.z));
             if high + GAP > top {
@@ -356,7 +356,7 @@ pub(crate) fn clear_of(c: f64, half: f64, things: &[[f64; 2]]) -> bool {
 
 /// Middles of the feet of an axis on its side, clear of the things behind its base.
 fn feet(d: &Dims, things: &[[f64; 2]]) -> Result<Vec<f64>, String> {
-    let x = 0.5 * d.base_length - FOOT - 8.0;
+    let x = 0.5 * d.centered_span() - FOOT - 8.0;
     let short = "X 軸太短，立著時放不下腳座；請把行程加長，或把馬達改成不在底座背面 (the X axis is too short for its feet)";
     if x < 0.0 {
         return Err(short.into());
@@ -656,8 +656,8 @@ impl Table {
             }
             if side || mixed { with_feet(s, tol, port) } else { layout_on(s, tol, &|_| Ok(Vec::new()), port).map(|l| (l, vec![])) }
         };
-        // the pulleys of both belt axes have to turn the same way, so both axes look to the same side then
-        let mirrored = !(linked && axis.drive.kind == DriveKind::Belt);
+        // Linked belts turn the same way. Linked offset screws must be at the same height on upright axes.
+        let mirrored = !(linked && (axis.drive.kind == DriveKind::Belt || axis.split_guide()));
         let sides: &[f64] = if two { &[-1.0, 1.0] } else { &[-1.0] };
         let looks = |k: usize| if !on_side[k] { 1.0 } else if mirrored { sides[k] } else { -1.0 };
         let ports = if linked { Some(ports(s, &axis, need, |k| if on_side[k] { V3::Z * -sides[k] * looks(k) } else { V3::Y * -sides[k] })?) } else { None };
@@ -701,7 +701,7 @@ impl Table {
         let half = most(halves.iter().copied());
         let in_the_way = "Y 軸底座下方（背面）的馬達擋住連接板的位置；請把 Y 軸行程加長，或把馬達改到旁邊 (the motor below the Y axis is in the way of the connecting plate)";
         let distance = |d: &Dims, things: &[[f64; 2]]| -> Result<f64, String> {
-            let far = (d.base_length - 2.0 * half - 2.0).floor();
+            let far = (d.centered_span() - 2.0 * half - 2.0).floor();
             let least = (under(0).wide + under(1).wide + 10.0).max(extent[0][1] + extent[1][0] + 10.0).ceil();
             if far < least {
                 return Err(format!("橫樑只有 {} mm，兩支 X 軸放不下；Y 軸行程至少要再加 {} mm (y.travel is too short for two legs)", plain(d.base_length, 1), plain(least - far, 0)));
@@ -741,7 +741,7 @@ impl Table {
                 return distance(d, things).map(|v| vec![-0.5 * v, 0.5 * v]);
             }
             // in the middle, or as near to it as possible
-            let far = (0.5 * d.base_length - half - 1.0).max(0.0) as i64;
+            let far = (0.5 * d.centered_span() - half - 1.0).max(0.0) as i64;
             let all: Vec<f64> = (0..=far).flat_map(|v| [-v as f64, v as f64]).collect();
             let best = if y_side { None } else { all.iter().find(|c| clear_of(**c, widest[0], things)) };
             best.or(all.iter().find(|c| clear_of(**c, half, things))).map(|c| vec![*c]).ok_or(in_the_way.to_string())
@@ -801,7 +801,7 @@ impl Table {
         let lowest = legs.iter().map(|leg| {
             let u = &lowers[leg.of];
             let own = edges(&u.l, &leg.at);
-            let pass = 0.5 * s.x.travel + s.x.crash() + wide.max(plate_half(u) - 0.1);
+            let pass = 0.5 * u.l.dims.usable_travel + s.x.crash() + wide.max(plate_half(u) - 0.1);
             let fixed = most(own.iter().chain(&link_edges).filter(|e| !e.0).filter_map(|e| between(e.1, V3::X, [-pass, pass])).flatten().map(|p| p.z));
             let sliding = most(own.iter().filter(|e| e.0).flat_map(|e| e.1).map(|p| p.z));
             // how far something hangs below the base of the upper axis where it crosses this leg or the link
@@ -1087,7 +1087,7 @@ impl Table {
         // the motor of a linked axis moves the other leg as well
         let twin = link_parts.as_ref().map(|l| {
             let other = &lowers[1].l;
-            let own: f64 = other.items.iter().filter(|i| i.motion == Motion::Slide).map(|i| other.parts[i.part].mass()).sum();
+            let own: f64 = other.items.iter().map(|i| other.parts[i.part].mass() * i.motion.follow()).sum();
             let rest = loads.upper + loads.joint + loads.load - loads.carried;
             Twin { mass: own + rest + x.load.mass, turning: turning(&other.parts, &other.items) + turning(&l.parts, &l.items), efficiency: if s.link == Link::Belt { 0.95 } else { 1.0 } }
         });
@@ -1109,12 +1109,12 @@ impl Table {
 
     /// How far the carriages move from the middle to both sides.
     pub fn reach(&self) -> Spot {
-        [0.5 * self.spec.x.travel, 0.5 * self.spec.y.travel, 0.0]
+        [self.axes[0].half(), self.axes[1].half(), 0.0]
     }
 
     /// Parts that take up the same space. The first call has to look for them.
     pub fn clashes(&self) -> &[Clash] {
-        let [a, b] = [&self.spec.x, &self.spec.y].map(|s| 0.5 * s.travel + s.overrun() - 0.2);
+        let [a, b] = [&self.axes[0], &self.axes[1]].map(|m| m.half() + m.spec.overrun() - 0.2);
         self.clashes.get_or_init(|| clashes(&self.parts, &self.items, [a, b, 0.0]))
     }
 
@@ -1370,6 +1370,17 @@ mod tests {
         problems(all_links("low", |s| (s.motor.level, s.motor.side) = (Level::Below, Side::Left)));
         problems(all_links("plain", |_| ()).into_iter().filter(|(_, s)| s.link == Link::Shaft || s.x_pose == Pose::OnSide).collect());
     }
+    #[test]
+    fn split_guide_linked_upright_axes() {
+        let mut s = TableExample::HLongBelt.spec();
+        for axis in [&mut s.x, &mut s.y] {
+            (axis.guide.low_load, axis.guide.split) = (true, true);
+            axis.motor.mount = MotorMount::OnePiece;
+            axis.motor.bracket.flange = true;
+        }
+        problems(vec![("upright axes with offset screws".into(), s)]);
+    }
+
     #[test]
     fn table_links_of_screw_axes() {
         problems(all_links("screw", |s| s.drive.kind = DriveKind::Screw));

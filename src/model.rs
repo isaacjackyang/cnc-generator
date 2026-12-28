@@ -58,7 +58,7 @@ impl Model {
 
     /// Half of the travel, by which the carriage moves to both sides.
     pub fn half(&self) -> f64 {
-        0.5 * self.spec.travel
+        0.5 * self.layout.dims.usable_travel
     }
 
     /// The same for functions that know three axes.
@@ -83,7 +83,12 @@ pub fn rows(parts: &[Part], items: &[Item]) -> Vec<Row> {
     items.iter().for_each(|i| count[i.part] += 1);
     for ((p, n), file) in parts.iter().zip(count).zip(crate::export::made_names(parts, items)) {
         // what a bought part already contains is no line of its own
-        if p.spec.contains("（含在") {
+        if let Some((order, _)) = p.spec.split_once("（含在") {
+            // Sliding sections share the order specification of the first sheet.
+            // Count the whole kit once, with the mass of all its sheets.
+            if let Some(kit) = rows.iter_mut().find(|r| r.name == p.name && r.spec == order) {
+                kit.mass += p.mass() * n as f64;
+            }
             continue;
         }
         rows.push(Row { name: p.name.clone(), spec: p.spec.clone(), source: p.source, material: p.material, count: n, mass: p.mass() * n as f64, file: file.unwrap_or_default() });

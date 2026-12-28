@@ -1,0 +1,16 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "motor": { "side": "left" },
+  "cover": {
+    "sides": "both",
+    "kind_tail": "bellows",
+    "kind_motor": "roof",
+    "closed_tail": 60,
+    "closed_motor": 0,
+    "economy": true,
+    "extension_tail": 20,
+    "extension_motor": null
+  }
+}
