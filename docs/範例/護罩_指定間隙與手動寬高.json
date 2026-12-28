@@ -1,0 +1,15 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 520,
+  "margin": 10,
+  "motor": { "side": "left" },
+  "cover": {
+    "kind": "u_shape",
+    "side_clearance": 3.5,
+    "top_clearance": 2.5,
+    "side_clearance_motor": 8.5,
+    "top_clearance_tail": 7.5,
+    "height_tail": 55,
+    "width_motor": 172
+  }
+}

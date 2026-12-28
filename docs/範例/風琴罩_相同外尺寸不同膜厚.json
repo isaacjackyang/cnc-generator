@@ -1,0 +1,15 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "motor": { "side": "left" },
+  "cover": {
+    "kind": "bellows",
+    "folds": 20,
+    "closed": 40,
+    "skin_tail": 0.5,
+    "skin_motor": 1,
+    "depth_tail": 8.5,
+    "depth_motor": 8
+  }
+}

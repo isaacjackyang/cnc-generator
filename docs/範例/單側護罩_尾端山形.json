@@ -1,0 +1,11 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 420,
+  "margin": 10,
+  "motor": { "side": "left" },
+  "cover": {
+    "kind": "roof",
+    "sides": "tail",
+    "closed_tail": 0
+  }
+}

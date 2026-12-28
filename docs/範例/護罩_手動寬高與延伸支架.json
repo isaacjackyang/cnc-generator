@@ -1,0 +1,16 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind_tail": "u_shape",
+    "kind_motor": "roof",
+    "economy": true,
+    "extension_tail": null,
+    "extension_motor": 60,
+    "width_tail": 200,
+    "height_tail": 65,
+    "width_motor": 180,
+    "height_motor": 85
+  }
+}

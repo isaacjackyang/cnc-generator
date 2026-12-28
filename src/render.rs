@@ -18,6 +18,7 @@ struct Body {
     tris: Vec<Tri>,
     edges: Vec<[[f32; 3]; 2]>,
     color: [f32; 3],
+    cover_panel: bool,
 }
 
 /// What is needed to draw a machine with its carriages at any place.
@@ -97,7 +98,7 @@ impl Scene {
                     }
                 }
             }
-            Body { tris, edges, color: part.color }
+            Body { tris, edges, color: part.color, cover_panel: part.name.ends_with("伸縮護罩") }
         };
         let bodies = parts.iter().map(body).collect();
         let boxes: Vec<(V3, V3)> = parts.iter().map(|p| p.mesh.bbox()).collect();
@@ -105,10 +106,10 @@ impl Scene {
         for i in items {
             let (lo, hi) = boxes[i.part];
             let corners = (0..8).map(|k| [0, 1, 2].map(|c| if k >> c & 1 == 0 { -half[c] } else { half[c] }));
-            for place in corners.map(|p| i.placed(p)) {
+            for to in corners.map(|p| i.mover(p)) {
                 around.extend((0..8).map(|k| {
                     let pick = |bit: usize, a: f64, b: f64| if k & bit == 0 { a } else { b };
-                    f3(place.apply(V3 { x: pick(1, lo.x, hi.x), y: pick(2, lo.y, hi.y), z: pick(4, lo.z, hi.z) }))
+                    f3(to(V3 { x: pick(1, lo.x, hi.x), y: pick(2, lo.y, hi.y), z: pick(4, lo.z, hi.z) }))
                 }));
             }
         }
@@ -217,18 +218,22 @@ impl Scene {
 struct Mover {
     axes: [[f32; 3]; 3],
     to: [f32; 3],
+    stretch: f32,
 }
 
 impl Mover {
-    fn new(p: &Placement) -> Mover {
-        Mover { axes: [V3::X, V3::Y, V3::Z].map(|a| f3(p.apply_dir(a))), to: [p.x as f32, p.y as f32, p.z as f32] }
+    fn new(p: &Placement, stretch: f32) -> Mover {
+        Mover { axes: [V3::X, V3::Y, V3::Z].map(|a| f3(p.apply_dir(a))), to: [p.x as f32, p.y as f32, p.z as f32], stretch }
     }
     fn dir(&self, d: [f32; 3]) -> [f32; 3] {
         [0, 1, 2].map(|k| self.axes[0][k] * d[0] + self.axes[1][k] * d[1] + self.axes[2][k] * d[2])
     }
     fn point(&self, p: [f32; 3]) -> [f32; 3] {
-        let d = self.dir(p);
+        let d = self.dir([p[0], p[1], p[2] * self.stretch]);
         [d[0] + self.to[0], d[1] + self.to[1], d[2] + self.to[2]]
+    }
+    fn normal(&self, n: [f32; 3]) -> [f32; 3] {
+        if self.stretch == 1.0 { self.dir(n) } else { norm(self.dir([n[0], n[1], n[2] / self.stretch])) }
     }
 }
 
@@ -265,6 +270,11 @@ impl Proj {
 
 /// Renders the scene with the carriages at `pos` into an RGB image (row-major, `w * h` pixels).
 pub fn render(scene: &Scene, pos: Spot, cam: &Camera, w: usize, h: usize, ss: f32, edges: bool, dark: bool) -> Vec<[u8; 3]> {
+    render_preview(scene, pos, cam, [w, h], ss, edges, dark, false)
+}
+
+/// Omit steel panels from both faces and edges without changing the scene or the camera fit.
+pub(crate) fn render_preview(scene: &Scene, pos: Spot, cam: &Camera, [w, h]: [usize; 2], ss: f32, edges: bool, dark: bool, hide_cover_panels: bool) -> Vec<[u8; 3]> {
     let (right, up, d) = cam.basis();
     let s = cam.zoom * (w.min(h) as f32) / (2.2 * scene.radius);
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
@@ -287,7 +297,10 @@ pub fn render(scene: &Scene, pos: Spot, cam: &Camera, w: usize, h: usize, ss: f3
     };
     let w_i = w as i32;
     let h_i = h as i32;
-    let bodies: Vec<(&Body, Mover)> = scene.items.iter().map(|i| (&scene.bodies[i.part], Mover::new(&i.placed(pos)))).collect();
+    let bodies: Vec<(&Body, Mover)> = scene.items.iter()
+        .filter(|i| !hide_cover_panels || !scene.bodies[i.part].cover_panel)
+        .map(|i| (&scene.bodies[i.part], Mover::new(&i.placed(pos), i.stretch(pos) as f32)))
+        .collect();
     let mut projs: Vec<Proj> = Vec::with_capacity(scene.triangle_count() / 2);
     for (t, body, mover) in bodies.iter().flat_map(|(b, m)| b.tris.iter().map(move |t| (t, b, m))) {
         let [a, b, cc] = t.p.map(|p| proj(mover.point(p)));
@@ -309,7 +322,7 @@ pub fn render(scene: &Scene, pos: Spot, cam: &Camera, w: usize, h: usize, ss: f3
             x: xs,
             y: ys,
             z: [a.2, b.2, cc.2],
-            c: t.n.map(|n| shade(mover.dir(n), body.color)),
+            c: t.n.map(|n| shade(mover.normal(n), body.color)),
             area,
             y0: (miny.floor() as i32).max(0),
             y1: (maxy.ceil() as i32).min(h_i - 1),

@@ -135,18 +135,18 @@ struct Probe {
 impl Probe {
     fn new(z: &AxisSpec, tol: f64) -> Result<Probe, String> {
         let l = layout_on(z, tol, &|_| Ok(Vec::new()), None).map_err(of_z)?;
-        let way = 0.5 * z.travel + z.crash();
+        let way = 0.5 * l.dims.usable_travel + z.crash();
         let all = cloud(&l, &Frame::new(V3::ZERO, V3::Z, V3::X));
         let low = -most(all.iter().map(|(slides, p)| if *slides { way - p.x } else { -p.x }));
         let (front, side) = (most(all.iter().map(|(_, p)| p.z)), most(all.iter().map(|(_, p)| p.y.abs())));
-        let edge = -0.5 * z.travel - 0.5 * l.dims.carriage[0];
+        let edge = -0.5 * l.dims.usable_travel - 0.5 * l.dims.carriage[0];
         Ok(Probe { low, front, side, things: hanging(&l), behind: under_base(&l), edge, dims: l.dims })
     }
 
     /// Where the connection is on the base: as high as allowed, which brings the axis down. `most`: its highest place. `free`: how far below and
     /// above it nothing may stand out behind the base; `keep`: half of the length that has to lie on the base.
     fn place(&self, most: f64, free: [f64; 2], keep: f64) -> Result<f64, String> {
-        let end = 0.5 * self.dims.base_length - keep;
+        let end = 0.5 * self.dims.centered_span() - keep;
         if end < 0.0 {
             return Err(format!("Z 軸底座只有 {} mm，比連接板短；請把 Z 行程至少加長 {} mm (z.travel is too short for its connection)", plain(self.dims.base_length, 1), plain((-2.0 * end).ceil(), 0)));
         }
@@ -165,6 +165,9 @@ fn of_z(e: String) -> String {
 /// Boxes around parts over the whole way of the carriages, seen from something that moves by `own` while they move by `way`.
 fn swept(parts: &[Part], items: &[Item], way: Spot, own: V3, which: impl Fn(&Item) -> bool) -> Vec<(V3, V3)> {
     let around = |i: &Item| {
+        if let Some(bounds) = i.scissor_sweep(&parts[i.part].mesh, way, own) {
+            return bounds;
+        }
         let to = i.place.mover();
         let (mut lo, mut hi) = (V3::X * 1e9 + V3::Y * 1e9 + V3::Z * 1e9, V3::X * -1e9 - V3::Y * 1e9 - V3::Z * 1e9);
         for p in parts[i.part].mesh.faces.iter().flat_map(|f| &f.pts).map(|p| to(*p)) {
@@ -172,8 +175,9 @@ fn swept(parts: &[Part], items: &[Item], way: Spot, own: V3, which: impl Fn(&Ite
             hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
         }
         let d = i.shift(way) - own;
-        let d = v3(d.x.abs(), d.y.abs(), d.z.abs());
-        (lo - d, hi + d)
+        let expand = i.growth(way);
+        let abs = |v: V3| v3(v.x.abs(), v.y.abs(), v.z.abs());
+        (lo - abs(d - expand), hi + abs(d + expand))
     };
     items.iter().filter(|i| which(i)).map(around).collect()
 }
@@ -216,7 +220,7 @@ struct Host<'a> {
 
 /// How far the carriage of an axis goes until it touches something.
 fn way(s: &AxisSpec) -> f64 {
-    0.5 * s.travel + s.crash()
+    0.5 * s.usable_travel() + s.crash()
 }
 
 /// What stands between the face of the Y carriage and the plate on it, so that this plate passes all that stands still of the Y axis.
@@ -331,7 +335,7 @@ fn on_side(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
     let floor = (top_in(&st.others, [face, back + t + p.dims.base_height + p.front], [-reach, reach]) + GAP).max(st.least);
     // a motor behind the base has to stay above or below the Y axis
     let body = most(cloud(st.y, &Frame::new(V3::ZERO, V3::Z, V3::X)).iter().map(|(_, q)| q.y.abs())) + GAP;
-    let end = 0.5 * p.dims.base_length - high;
+    let end = 0.5 * p.dims.centered_span() - high;
     let missing = (floor - (zc - high)).max(too_low(s, p, zc, end, st.level, floor));
     if missing > 1e-6 {
         return Ok(Err(missing));
@@ -398,7 +402,7 @@ fn on_flat(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
         if over > z0 && !st.lifts {
             return Err(BLOCKED.into());
         }
-        let missing = (over - z0).max(too_low(s, p, zc, 0.5 * p.dims.base_length - keep, st.level, floor));
+        let missing = (over - z0).max(too_low(s, p, zc, 0.5 * p.dims.centered_span() - keep, st.level, floor));
         if missing > 1e-6 {
             return Ok(Err(missing));
         }
@@ -584,7 +588,7 @@ fn apart(s: &XyzSpec, tol: f64, t: f64, p: &Probe, table: &Table) -> Result<(Hun
 
     // the beam behind the axis, as near to the middle of the base as possible
     let half = 0.5 * h + 24.0;
-    let end = 0.5 * d.base_length - half;
+    let end = 0.5 * d.centered_span() - half;
     if end < 0.0 {
         return Err(format!("Z 軸底座只有 {} mm，蓋不住 {} mm 高的橫樑；請把 Z 行程加長 {} mm，或把機架的高度格數改小 (z.travel is too short for the beam)", plain(d.base_length, 1), plain(h, 0), plain((-2.0 * end).ceil(), 0)));
     }
@@ -740,7 +744,7 @@ fn bed(s: &XyzSpec, tol: f64, t: f64, p: &Probe) -> Result<Bed, String> {
     let v = loop {
         let first = layout_on(&beam, tol, &none, None).map_err(named("Y"))?;
         let things = hanging(&first);
-        let far = (0.5 * first.dims.base_length - half - 1.0).floor();
+        let far = (0.5 * first.dims.centered_span() - half - 1.0).floor();
         let clear = |v: &f64| bars.sides().iter().all(|side| clear_of(side * v, half, &things));
         // a portal as wide as Y allows, but a column as near to the middle as possible
         let places = if far < least { vec![] } else { down(far, least, 1.0) };
@@ -749,7 +753,7 @@ fn bed(s: &XyzSpec, tol: f64, t: f64, p: &Probe) -> Result<Bed, String> {
             break v;
         }
         let more = if far < least { least - far } else { 10.0 };
-        if beam.margin.max(beam.room()) + more > *limits::MARGIN.end() {
+        if beam.travel_mode == TravelMode::Mechanical || beam.margin.max(beam.room()) + more > *limits::MARGIN.end() {
             return Err(if far < least {
                 format!("Y 軸只有 {} mm，立柱放不到 X 軸兩旁；請把 Y 行程加長 (table.y.travel is too short for the columns)", plain(first.dims.base_length, 1))
             } else {
@@ -871,7 +875,7 @@ fn behind(s: &XyzSpec, tol: f64, t: f64, p: &Probe) -> Result<Bed, String> {
         }
         let first = layout_on(&beam, tol, &none, None).map_err(named("Y"))?;
         let things = hanging(&first);
-        let far = (0.5 * first.dims.base_length - half - 1.0).floor();
+        let far = (0.5 * first.dims.centered_span() - half - 1.0).floor();
         let clear = |v: &f64| clear_of(*v, half, &things);
         if s.stand.kind == StandKind::Column {
             if let Some(v) = (0..=(far.max(-1.0) as i64)).flat_map(|v| [v as f64, -v as f64]).find(clear) {
@@ -884,7 +888,7 @@ fn behind(s: &XyzSpec, tol: f64, t: f64, p: &Probe) -> Result<Bed, String> {
                 break vec![a, b];
             }
         }
-        if beam.margin.max(beam.room()) + 10.0 > *limits::MARGIN.end() {
+        if beam.travel_mode == TravelMode::Mechanical || beam.margin.max(beam.room()) + 10.0 > *limits::MARGIN.end() {
             return Err("Y 軸太短或底座背面的馬達擋住，立柱放不下；請把 Y 行程加長、把 Y 馬達改成直結，或改用單柱 (no room for the columns below the Y axis)".into());
         }
         beam.margin = beam.margin.max(beam.room()) + 10.0;
@@ -937,7 +941,7 @@ fn behind(s: &XyzSpec, tol: f64, t: f64, p: &Probe) -> Result<Bed, String> {
     let least_y = if floor { ground + d.base_height } else { ground + (bars.foot + 5.0 * bars.slot.screw.d + 10.0 + cap + d.base_height).max(deep + GAP) };
     // lower edge of the beam for a height of Z
     let beam_at = |z: f64| if floor { least_y + face + r + t } else { (least_y + face + r + t).max(over).max(z + p.low).ceil() };
-    let ends = 0.5 * p.dims.base_length - 1.0;
+    let ends = 0.5 * p.dims.centered_span() - 1.0;
     // upper end of the upright: that of the base of Z, or below a motor behind it
     let top_at = |z: f64| -> Option<f64> {
         let (low, mut high) = (beam_at(z), z + ends);
@@ -1177,7 +1181,7 @@ fn behind(s: &XyzSpec, tol: f64, t: f64, p: &Probe) -> Result<Bed, String> {
         z: [z_top.mass, z_top.centers.iter().map(|c| c.y).fold(f64::INFINITY, f64::min), 0.5 * (bottom.max(z0 - ends) + zt)],
         brace: brace.map(|b| BraceDims { head: b.head, foot: b.foot, section: [b.wide, tw] }),
         under: bottom - level,
-        front: yf - 0.5 * beam.travel,
+        front: yf - 0.5 * beam.usable_travel(),
     };
     let hung = Hung { reach: y0 - s.load_height, parts, items, ..bare };
 
@@ -1244,16 +1248,19 @@ impl Hung {
 
     /// Mass and center of gravity with the load of Z, in the lowest and in the highest place of its carriage.
     fn top(&self, s: &XyzSpec) -> Top {
-        let mut all: Vec<(f64, V3, bool)> = self.items.iter().map(|i| (&self.parts[i.part], i.place, false)).map(|(p, at, up)| (p.mass(), at.apply(p.mesh.center()), up)).collect();
+        let mut all: Vec<(f64, V3, f64)> = self.items.iter().map(|i| {
+            let p = &self.parts[i.part];
+            (p.mass(), i.place.apply(p.mesh.center()), 0.0)
+        }).collect();
         all.extend(self.l.items.iter().map(|i| {
             let p = &self.l.parts[i.part];
-            (p.mass(), self.at.point(i.place.apply(p.mesh.center())), i.motion == Motion::Slide)
+            (p.mass(), self.at.point(i.place.apply(p.mesh.center())), i.motion.follow())
         }));
         let d = &self.l.dims;
-        all.push((s.z.load.mass, self.at.point(V3::Z * (d.carriage_z + d.carriage[2] + s.load_height)), true));
+        all.push((s.z.load.mass, self.at.point(V3::Z * (d.carriage_z + d.carriage[2] + s.load_height)), 1.0));
         let mass: f64 = all.iter().map(|a| a.0).sum();
-        let center = |z: f64| all.iter().fold(V3::ZERO, |sum, (m, c, up)| sum + (*c + if *up { V3::Z * z } else { V3::ZERO }) * (m / mass));
-        Top { mass, centers: [-0.5, 0.5].map(|k| center(k * s.z.travel)).into() }
+        let center = |z: f64| all.iter().fold(V3::ZERO, |sum, (m, c, up)| sum + (*c + V3::Z * (z * up)) * (m / mass));
+        Top { mass, centers: [-0.5, 0.5].map(|k| center(k * d.usable_travel)).into() }
     }
 }
 
@@ -1337,7 +1344,7 @@ impl Xyz {
             riser: hung.riser,
             at: hung.at,
             level: level - ground,
-            room: [edge, edge + s.z.travel],
+            room: [edge, edge + hung.l.dims.usable_travel],
             base: hung.at.o.z + p.low - level,
             reach: hung.reach.abs(),
             stand,
@@ -1428,12 +1435,12 @@ impl Xyz {
 
     /// How far the carriages move from the middle to both sides.
     pub fn reach(&self) -> Spot {
-        [&self.spec.table.x, &self.spec.table.y, &self.spec.z].map(|s| 0.5 * s.travel)
+        [&self.spec.table.x, &self.spec.table.y, &self.spec.z].map(|s| 0.5 * s.usable_travel())
     }
 
     /// Parts that take up the same space. The first call has to look for them.
     pub fn clashes(&self) -> &[Clash] {
-        let ends = [&self.spec.table.x, &self.spec.table.y, &self.spec.z].map(|s| 0.5 * s.travel + s.overrun() - 0.2);
+        let ends = [&self.spec.table.x, &self.spec.table.y, &self.spec.z].map(|s| 0.5 * s.usable_travel() + s.overrun() - 0.2);
         self.clashes.get_or_init(|| clashes(&self.parts, &self.items, ends))
     }
     pub fn known_clashes(&self) -> Option<&[Clash]> {

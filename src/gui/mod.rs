@@ -230,6 +230,13 @@ impl App {
         self.page
     }
 
+    /// Pause the preview at each axis's relative position, from -1 to +1, with 0 in the middle.
+    pub fn set_preview_position(&mut self, pos: [f64; 3]) {
+        self.playing = false;
+        self.pos = pos.map(|v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+        self.ctx.request_repaint();
+    }
+
     /// Parameters of the page that is shown.
     fn current(&self) -> Spec {
         match self.page {
@@ -306,13 +313,31 @@ impl App {
             }
             match done.result {
                 Ok((model, scene)) => {
-                    let of = |s: &AxisSpec| format!("{:?} {:?} {:.0}", s.drive.kind, s.base.kind, s.travel);
+                    let of = |s: &AxisSpec| {
+                        let ends = [0, 1].map(|i| {
+                            let kind = s.cover.installed_kind(i);
+                            let count = if kind == CoverKind::Bellows { s.cover.folds_at(i) } else { s.cover.sections_at(i) };
+                            let width = s.cover.width_at(i);
+                            let height = s.cover.height_at(i);
+                            let side = if width == 0.0 { s.cover.side_clearance_at(i) } else { 0.0 };
+                            let top = if height == 0.0 { s.cover.top_clearance_at(i) } else { 0.0 };
+                            let section = if s.cover.steel(i) && (width == 0.0 || height == 0.0) { s.cover.section_clearance_at(i) } else { 0.0 };
+                            let scissors = s.cover.steel(i) && s.cover.scissors_at(i);
+                            (kind, count, width, height, side, top, s.cover.bottom_clearance_at(i), section, scissors)
+                        });
+                        format!("{:?} {:?} {:.0} {ends:?} {}", s.drive.kind, s.base.kind, s.usable_travel(), s.cover.economy)
+                    };
                     let two = |s: &TableSpec, legs: f64| format!("{:?} {:?} {:?} {legs:.0} {} {}", s.kind, (s.x_pose, s.second().1, s.raise), s.y_pose, of(&s.x), of(&s.y));
                     let what = Some(match &*model {
                         Machine::Axis(m) => of(&m.spec),
                         Machine::Table(t) => two(&t.spec, t.dims.legs),
                         Machine::Xyz(t) => format!("{:?} {:?} {:?} {:.0} {} {}", t.spec.mount, t.spec.stand_zh(), t.spec.stand.place, t.dims.size[2] / 50.0, of(&t.spec.z), two(&t.spec.table, 0.0)),
                     });
+                    let has_scissors = model.axes().into_iter().any(|axis| {
+                        let cover = &axis.spec.cover;
+                        (0..2).any(|i| cover.steel(i) && cover.scissors_at(i))
+                    });
+                    self.view.hide_cover_panels = has_scissors.then_some(self.view.hide_cover_panels.unwrap_or(false));
                     self.view.set_scene(scene, self.looked_at.is_none());
                     if self.looked_at != what {
                         self.view.refit();
@@ -595,6 +620,10 @@ impl App {
                 }
             }
             ui.checkbox(&mut self.view.show_edges, "邊線");
+            if let Some(hide) = &mut self.view.hide_cover_panels {
+                ui.checkbox(hide, "隱藏罩板")
+                    .on_hover_text("隱藏硬式護罩的罩板，播放時可觀察剪刀連桿。只影響 3D 預覽，干涉檢查和匯出仍保留罩板。");
+            }
         });
         let half = self.model.as_ref().map_or([0.0; 3], |m| m.reach());
         let size = vec2(width, ui.available_height() - 4.0 - 28.0 * half.iter().filter(|h| **h > 0.0).count().max(1) as f32);
@@ -640,7 +669,10 @@ impl App {
         ui.spacing_mut().slider_width = (ui.available_width() - 110.0).clamp(60.0, 620.0);
         // counted from the left, front or lower end of the travel
         let mut at = (self.pos[k] + 1.0) * half;
-        let r = ui.add(egui::Slider::new(&mut at, 0.0..=(2.0 * half).max(1e-6)).fixed_decimals(1).suffix(" mm")).labelled_by(l.id);
+        // The animated position has more precision than the readout. Rounding
+        // it on every frame makes the slider report a user edit and stop playback.
+        let r = ui.add(egui::Slider::new(&mut at, 0.0..=(2.0 * half).max(1e-6))
+            .clamping(egui::SliderClamping::Edits).fixed_decimals(1).suffix(" mm")).labelled_by(l.id);
         if r.changed() && half > 0.0 {
             (self.pos[k], self.playing) = ((at / half - 1.0).clamp(-1.0, 1.0), false);
         }
@@ -876,17 +908,81 @@ fn xyz_sizes(t: &Xyz) -> Pairs {
 fn axis_sizes(m: &Model) -> Pairs {
     let d = &m.layout.dims;
     let mut rows = vec![
+        ("可用／機械行程", format!("{} ／ {} mm", plain(d.usable_travel, 3), plain(d.mechanical_travel, 3))),
+        ("兩端實際預留", format!("{} mm × 2", plain(m.spec.room(), 3))),
         ("底座 長×寬×高", format!("{} × {} × {}", plain(d.base_length, 1), plain(d.base_width, 1), mm(d.base_height))),
         ("滑台 長×寬×厚", format!("{} × {} × {}", plain(d.carriage[0], 1), plain(d.carriage[1], 1), mm(d.carriage[2]))),
         ("滑台頂面高度", mm(d.base_height + d.carriage_z + d.carriage[2])),
-        ("導軌間距", mm(d.spacing)),
-        ("端板厚度", mm(d.end_thickness)),
     ];
+    if m.spec.low_load() {
+        let placement = if m.spec.split_guide() { "分置兩側" } else { "螺桿置中" };
+        rows.push(("導軌配置", format!("單軌＋單螺桿，滑塊 {} 個", m.spec.block_count())));
+        rows.push(("螺桿至底座中心", format!("{} mm（{placement}）", plain(d.screw_y.abs(), 2))));
+        rows.push(("軌心至螺桿", format!("{} mm", plain(d.spacing, 2))));
+    } else {
+        rows.push(("導軌間距", mm(d.spacing)));
+    }
+    rows.push(("端板厚度", mm(d.end_thickness)));
+    let cover = m.spec.cover;
+    if let (Some(c), Some(sides)) = (&d.cover, cover.active_sides()) {
+        let kinds = if cover.mixed() {
+            format!("尾端{}、馬達端{}", cover.installed_kind(0).label_zh(), cover.installed_kind(1).label_zh())
+        } else {
+            let kind = cover.installed_kind(usize::from(sides == CoverSides::Motor));
+            format!("{}，{}", kind.label_zh(), sides.label_zh())
+        };
+        rows.push(("伸縮護罩", kinds));
+        let outer = |value: f64, input: f64| format!("{} mm（{}）", plain(value, 3), if input == 0.0 { "自動" } else { "手動" });
+        for (i, label) in ["尾端收合／展開", "馬達端收合／展開"].into_iter().enumerate() {
+            if !cover.enabled(i) { continue; }
+            let unit = if cover.installed_kind(i) == CoverKind::Bellows { "褶" } else { "節" };
+            rows.push((label, format!("{} ／ {} mm（{} {unit}）", plain(c.closed_lengths[i], 3), plain(c.openings[i], 3), c.counts[i])));
+            if cover.steel(i) {
+                let steel = ["尾端板厚／搭接", "馬達端板厚／搭接"][i];
+                rows.push((steel, format!("{} ／ {} mm", plain(cover.thickness_at(i), 3), plain(cover.overlap_at(i), 3))));
+                rows.push((["尾端節間間隙", "馬達端節間間隙"][i], format!("{} mm", plain(cover.section_clearance_at(i), 3))));
+                if cover.scissors_at(i) {
+                    rows.push((["尾端內部機構", "馬達端內部機構"][i], "剪刀機構".into()));
+                }
+                if cover.installed_kind(i) == CoverKind::Roof {
+                    rows.push((["尾端屋脊高", "馬達端屋脊高"][i], format!("{} mm", plain(cover.rise_at(i), 3))));
+                }
+            } else {
+                let mode = if cover.folds_at(i) == 0 { "自動" } else { "手動" };
+                rows.push((["尾端褶距上限", "馬達端褶距上限"][i], format!("{} mm（褶數{mode}）", plain(cover.pitch_at(i), 3))));
+                let profile = ["尾端膜厚／褶深", "馬達端膜厚／褶深"][i];
+                rows.push((profile, format!("{} ／ {} mm", plain(cover.skin_at(i), 3), plain(cover.resolved_depth(i), 3))));
+                let basis = if cover.uses_packed_pitch(i) {
+                    format!("每褶 {} mm", plain(cover.packed_pitch_at(i), 3))
+                } else {
+                    format!("廠商長度 {} mm", plain(c.closed_lengths[i], 3))
+                };
+                rows.push((["尾端收合依據", "馬達端收合依據"][i], basis));
+            }
+            rows.push((["尾端護罩外寬", "馬達端護罩外寬"][i], outer(c.widths[i], cover.width_at(i))));
+            rows.push((["尾端護罩外高", "馬達端護罩外高"][i], outer(c.heights[i], cover.height_at(i))));
+            let clearance = ["尾端最小間隙", "馬達端最小間隙"][i];
+            rows.push((clearance, format!("左右各 {} mm，上方 {} mm", plain(cover.side_clearance_at(i), 3), plain(cover.top_clearance_at(i), 3))));
+            rows.push((["尾端底部間隙", "馬達端底部間隙"][i], format!("{} mm", plain(cover.bottom_clearance_at(i), 3))));
+            if cover.economy {
+                let bracket = ["尾端外移／補回", "馬達端外移／補回"][i];
+                rows.push((bracket, format!("{} ／ {} mm", plain(c.extension[i], 3), plain(c.extra[i], 3))));
+            }
+        }
+        rows.push((if cover.economy { "護罩補回總長" } else { "護罩額外預留" }, format!("{} mm", plain(d.cover_extra, 3))));
+    }
     if d.offset_teeth[0] > 0 {
         rows.push(("減速比", format!("{} : 1（{}T → {}T）", plain(d.ratio, 3), d.offset_teeth[0], d.offset_teeth[1])));
         rows.push(("偏置軸距", mm(d.offset_distance)));
     }
     if d.coupler[0] > 0.0 {
+        let name = m.spec.motor.mount.label_zh();
+        let mount = match d.bracket {
+            Some(b) => format!("{name}（{}）", if b.flange { "有法蘭" } else { "無法蘭" }),
+            None => name.into(),
+        };
+        rows.push(("馬達座", mount));
+        rows.push(("馬達座鎖固螺絲", format!("M5×{}（4 顆）", plain(d.mount_bolt, 1))));
         rows.push(("聯軸器", format!("Ø{} × {} mm（額定 {} N·m）", plain(d.coupler[0], 1), plain(d.coupler[1], 1), plain(d.coupler[2], 2))));
     }
     if d.belt_length > 0.0 {

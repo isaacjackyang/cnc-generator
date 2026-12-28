@@ -1,7 +1,7 @@
 //! 3D preview widget: the software renderer drawn into an egui texture, with orbit / pan / zoom.
 
 use crate::asm::Spot;
-use crate::render::{Camera, Scene, View, dot, render};
+use crate::render::{Camera, Scene, View, dot, render_preview};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ struct RenderKey {
     h: usize,
     cam: Camera,
     edges: bool,
+    hide_cover_panels: bool,
     /// Places of the carriages.
     pos: Spot,
     ss: u32,
@@ -21,6 +22,8 @@ struct RenderKey {
 pub struct View3D {
     cam: Camera,
     pub show_edges: bool,
+    /// Only available when the displayed machine includes a scissor mechanism.
+    pub hide_cover_panels: Option<bool>,
     /// Keep the model fitted to the view until the user zooms or pans.
     auto_fit: bool,
     fitted_size: Vec2,
@@ -38,6 +41,7 @@ impl Default for View3D {
         View3D {
             cam: Camera::default(),
             show_edges: true,
+            hide_cover_panels: None,
             auto_fit: true,
             fitted_size: Vec2::ZERO,
             scene: None,
@@ -142,10 +146,11 @@ impl View3D {
             let scale = (ppp * ss as f32).min(most / rect.width().max(rect.height()).max(1.0));
             let w = ((rect.width() * scale).floor() as usize).max(8);
             let h = ((rect.height() * scale).floor() as usize).max(8);
-            let key = RenderKey { w, h, cam: self.cam, edges: self.show_edges, pos, ss, scene: self.scene_gen, dark };
+            let hide_cover_panels = self.hide_cover_panels.unwrap_or(false);
+            let key = RenderKey { w, h, cam: self.cam, edges: self.show_edges, hide_cover_panels, pos, ss, scene: self.scene_gen, dark };
             if self.rendered.as_ref() != Some(&key) {
                 let t0 = Instant::now();
-                let px = render(scene, pos, &self.cam, w, h, ss as f32, self.show_edges, dark);
+                let px = render_preview(scene, pos, &self.cam, [w, h], ss as f32, self.show_edges, dark, hide_cover_panels);
                 let img = ColorImage::new([w, h], px.into_iter().map(|p| Color32::from_rgb(p[0], p[1], p[2])).collect());
                 match &mut self.tex {
                     Some(t) => t.set(img, TextureOptions::LINEAR),

@@ -458,6 +458,15 @@ choices! {
     }
 }
 choices! {
+    /// Motor support for an inline shaft coupling.
+    MotorMount {
+        /// Separate motor plate and four spacers.
+        Spacers = "支柱＋馬達板",
+        /// A U-shaped bracket machined from one block with side access to the coupling.
+        OnePiece = "一體式馬達座",
+    }
+}
+choices! {
     /// Shaft coupling between the motor and the screw or the pulley shaft.
     CouplerKind {
         /// One piece without any give; the shafts have to be aligned precisely.
@@ -550,10 +559,16 @@ choices! {
     Example {
         /// Plate, MGN12 rails, T8 screw, NEMA 17 in line.
         PlateRailScrew = "板材＋滑軌＋螺桿",
+        /// One MGN12 guide beside a T8 screw on a plate.
+        PlateSingleScrew = "低負載｜單滑軌＋單螺桿",
+        /// Single guide and screw on opposite sides of a narrow plate.
+        PlateSplitScrew = "低負載｜滑軌與螺桿分置兩側",
         /// 2080 profile, MGN12 rails, belt, NEMA 17.
         ExtrusionRailBelt = "鋁擠型＋滑軌＋皮帶",
         /// Plate, round shafts held at their ends, T8 screw.
         PlateShaftScrew = "板材＋光軸＋螺桿",
+        /// Plate, fully supported SBR16 guides and SBR16UU blocks, T8 screw.
+        PlateSbrScrew = "板材＋SBR16 導軌＋螺桿",
         /// Two profiles, HGH20 rails, SFU1605, NEMA 23 folded back with a belt 2:1.
         HeavyBallScrew = "雙鋁擠型＋HG 滑軌＋滾珠螺桿",
         /// Round shafts, belt, motor with gears 3:1.
@@ -561,10 +576,20 @@ choices! {
     }
 }
 
+choices! {
+    /// Whether travel specifies usable movement or the full gap available to the carriage.
+    TravelMode {
+        Usable = "可用行程",
+        Mechanical = "機械行程（絕對）",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AxisSpec {
-    /// Way that the carriage can be used over [mm].
+    /// Usable travel by default. Mechanical travel fixes end plate spacing minus carriage length.
+    pub travel_mode: TravelMode,
+    /// Input in the selected travel mode [mm].
     pub travel: f64,
     /// From the end of the travel to the mechanical stop, on both sides [mm]. The limit switches lie in between.
     pub margin: f64,
@@ -574,6 +599,8 @@ pub struct AxisSpec {
     pub motor: Motor,
     pub limits: Limits,
     pub stops: Stops,
+    /// A pair of way covers between the carriage and the end plates.
+    pub cover: Cover,
     pub carriage: Carriage,
     pub load: Load,
     /// Material of the end plates, motor plate, brackets and other small plates.
@@ -1147,19 +1174,24 @@ pub struct Base {
     pub wide: u32,
     /// Extrusion: grid cells in height.
     pub high: u32,
-    /// Extrusion: one profile, or two side by side with a rail on each; 0 = automatic.
+    /// Extrusion: one profile, or two side by side; 0 = automatic.
     pub count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Guide {
+    /// For screw drives, use one guide beside the screw instead of one on each side.
+    pub low_load: bool,
+    /// In single-guide mode, place the guide and screw on opposite sides of the base center.
+    pub split: bool,
     pub kind: GuideKind,
     pub rail: RailModel,
+    /// For kind "shaft": "ends" for SCS blocks, "supported" for SBR guides on a plate.
     pub shaft_mount: ShaftMount,
     /// 6, 8, 10, 12, 13, 16, 20, 25 or 30 mm; supported shafts: 16, 20, 25 or 30 mm.
     pub shaft_diameter: f64,
-    /// Distance between the two rails or shafts [mm]; 0 = automatic.
+    /// Guide center distance [mm]. With one guide, measured from its center to the screw. 0 = automatic.
     pub spacing: f64,
     /// Bearing blocks on every rail or shaft, 1 to 8, evenly spaced. The carriage and the base become longer with their number.
     pub blocks: u32,
@@ -1193,6 +1225,10 @@ pub struct Motor {
     /// Front or back. Belt: the side from which the motor drives the pulley. Screw: the side for `offset` = `beside`.
     pub face: Face,
     pub coupling: Coupling,
+    /// For direct drives with a coupler (screw or separate pulley shaft).
+    pub mount: MotorMount,
+    /// Dimensions of the one-piece motor mount. Ignored for the separate plate and spacers.
+    pub bracket: MotorBracket,
     pub offset: Offset,
     /// Turns of the motor per turn of the screw or pulley; above 1 it is a reduction. Not for a direct drive.
     pub ratio: f64,
@@ -1209,6 +1245,35 @@ pub struct Motor {
     pub level: Level,
     /// Shaft coupling of a direct drive.
     pub coupler: Coupler,
+}
+
+/// U-shaped motor mount, dimensions in mm. Zero selects the automatic value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct MotorBracket {
+    /// Side wall thickness. At least 10 mm for long through bolts, 4 mm with flanges.
+    pub wall: f64,
+    /// Thickness of the face carrying the motor.
+    pub web: f64,
+    /// Width of both access windows along the motor shaft.
+    pub window_width: f64,
+    /// Height of both access windows across the motor shaft.
+    pub window_height: f64,
+    /// Integral feet at the driven end for short M5 bolts.
+    pub flange: bool,
+}
+
+impl MotorBracket {
+    /// Axial thickness and lateral projection of each integral flange.
+    pub fn foot(self) -> [f64; 2] {
+        if self.flange { [8.0, 14.0] } else { [0.0; 2] }
+    }
+
+    pub fn description(self) -> String {
+        use crate::geom::plain;
+        let feet = if self.flange { format!("法蘭厚 {}", self.foot()[0]) } else { "無法蘭".into() };
+        format!("{feet}，側壁 {}，馬達端厚 {}，雙側窗 {}×{}", plain(self.wall, 2), plain(self.web, 2), plain(self.window_width, 2), plain(self.window_height, 2))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1235,6 +1300,320 @@ pub struct Limits {
     pub right: Switch,
     /// How far beyond the end of the travel the switches react [mm].
     pub overtravel: f64,
+}
+
+choices! {
+    /// Protection of the guides and drive on one or both sides of the carriage.
+    CoverKind {
+        None = "無護罩",
+        UShape = "ㄇ型",
+        Roof = "山形",
+        Bellows = "風琴罩",
+    }
+}
+
+choices! {
+    /// Installed ends follow the motor when it moves from right to left.
+    CoverSides {
+        Both = "兩端",
+        Tail = "僅尾端",
+        Motor = "僅馬達端",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Cover {
+    /// Common style, also used by older files without per-end overrides.
+    pub kind: CoverKind,
+    /// Style at the tail. Null inherits kind, "none" leaves the end uncovered.
+    pub kind_tail: Option<CoverKind>,
+    /// Style on the motor side. Follows the drive when the motor changes sides.
+    pub kind_motor: Option<CoverKind>,
+    pub sides: CoverSides,
+    /// Shift the fixed ends out on brackets instead of reserving travel for the stacks.
+    pub economy: bool,
+    /// Outward offset from the tail plate's inside face [mm]. None = automatic, 0 = no bracket.
+    pub extension_tail: Option<f64>,
+    /// Outward offset at the drive end [mm], independent of the motor's left/right setting.
+    pub extension_motor: Option<f64>,
+    /// Default compressed length per cover [mm] for files without per-end overrides. Zero = automatic.
+    pub closed: f64,
+    /// Compressed length at the tail [mm]. Zero = automatic, null inherits closed.
+    pub closed_tail: Option<f64>,
+    /// Compressed length at the drive [mm]. Zero = automatic, null inherits closed.
+    pub closed_motor: Option<f64>,
+    /// Overall width across the outermost sheet or fold [mm]. Zero = automatic.
+    pub width: f64,
+    /// Per-end outer widths [mm]. Null inherits width, zero forces automatic.
+    pub width_tail: Option<f64>,
+    pub width_motor: Option<f64>,
+    /// Overall height from the skirt bottom to the highest point [mm]. Zero = automatic.
+    pub height: f64,
+    /// Per-end outer heights including the ridge or fold [mm]. Null inherits height, zero forces automatic.
+    pub height_tail: Option<f64>,
+    pub height_motor: Option<f64>,
+    /// Minimum gap from the protected envelope to each inside skirt [mm].
+    pub side_clearance: f64,
+    /// Per-end gaps on each side [mm]. Null inherits side_clearance, zero adds no gap.
+    pub side_clearance_tail: Option<f64>,
+    pub side_clearance_motor: Option<f64>,
+    /// Minimum gap above the protected envelope, under the innermost layer [mm].
+    pub top_clearance: f64,
+    /// Per-end upper gaps [mm]. Null inherits top_clearance, zero adds no gap.
+    pub top_clearance_tail: Option<f64>,
+    pub top_clearance_motor: Option<f64>,
+    /// Vertical distance from the top of the base to the bottom edge of the skirt [mm].
+    pub bottom_clearance: f64,
+    /// Per-end bottom gaps [mm]. Null inherits bottom_clearance, zero is flush with the base top.
+    pub bottom_clearance_tail: Option<f64>,
+    pub bottom_clearance_motor: Option<f64>,
+    /// Default steel section count, 2–12 or 0 for automatic.
+    pub sections: u32,
+    /// Per-end steel section counts. Null inherits sections, 0 forces automatic.
+    pub sections_tail: Option<u32>,
+    pub sections_motor: Option<u32>,
+    /// Default steel sheet thickness [mm].
+    pub thickness: f64,
+    /// Per-end sheet thickness [mm]. Null inherits thickness.
+    pub thickness_tail: Option<f64>,
+    pub thickness_motor: Option<f64>,
+    /// Gap between adjacent steel sheets, measured horizontally at the skirts
+    /// and allowed vertically at the roof [mm]. Independent of axial overlap.
+    pub section_clearance: f64,
+    /// Null inherits section_clearance. Zero gives a nominal sliding contact.
+    pub section_clearance_tail: Option<f64>,
+    pub section_clearance_motor: Option<f64>,
+    /// Internal scissor synchronizer for telescoping steel covers.
+    pub scissors: bool,
+    /// Null inherits scissors. Retained but inactive on an uncovered end or a bellows.
+    pub scissors_tail: Option<bool>,
+    pub scissors_motor: Option<bool>,
+    /// Default minimum overlap of consecutive steel sections [mm].
+    pub overlap: f64,
+    /// Per-end minimum overlap [mm]. Null inherits overlap.
+    pub overlap_tail: Option<f64>,
+    pub overlap_motor: Option<f64>,
+    /// Default height of the ridge above the sides of a pitched cover [mm].
+    pub rise: f64,
+    /// Per-end roof heights [mm]. Null inherits rise.
+    pub rise_tail: Option<f64>,
+    pub rise_motor: Option<f64>,
+    /// Default maximum pitch of a fully extended bellows fold [mm].
+    pub pitch: f64,
+    /// Per-end maximum fold pitches [mm]. Null inherits pitch.
+    pub pitch_tail: Option<f64>,
+    pub pitch_motor: Option<f64>,
+    /// Bellows membrane thickness in the transverse section [mm].
+    pub skin: f64,
+    /// Null inherits skin. Independent of the axial thickness per packed fold.
+    pub skin_tail: Option<f64>,
+    pub skin_motor: Option<f64>,
+    /// Bellows fold depth from valley to crest [mm], 0 for automatic.
+    pub depth: f64,
+    /// Null inherits depth. Zero selects automatic depth for just this end.
+    pub depth_tail: Option<f64>,
+    pub depth_motor: Option<f64>,
+    /// Estimated compressed thickness along the axis per bellows fold [mm].
+    /// Applies only when the full closed length is automatic.
+    pub packed_pitch: f64,
+    /// Null inherits packed_pitch. Each end can use a different material.
+    pub packed_pitch_tail: Option<f64>,
+    pub packed_pitch_motor: Option<f64>,
+    /// Default bellows fold count, 2–1000 or 0 for automatic.
+    pub folds: u32,
+    /// Per-end fold counts. Null inherits folds, 0 forces automatic.
+    pub folds_tail: Option<u32>,
+    pub folds_motor: Option<u32>,
+}
+
+impl Default for Cover {
+    fn default() -> Self {
+        Self {
+            kind: CoverKind::None, kind_tail: None, kind_motor: None, sides: CoverSides::Both,
+            economy: false, extension_tail: None, extension_motor: None,
+            closed: 0.0, closed_tail: None, closed_motor: None,
+            width: 0.0, width_tail: None, width_motor: None,
+            height: 0.0, height_tail: None, height_motor: None,
+            side_clearance: 1.5, side_clearance_tail: None, side_clearance_motor: None,
+            top_clearance: 1.5, top_clearance_tail: None, top_clearance_motor: None,
+            bottom_clearance: 1.0, bottom_clearance_tail: None, bottom_clearance_motor: None,
+            sections: 0, sections_tail: None, sections_motor: None,
+            thickness: 1.0, thickness_tail: None, thickness_motor: None,
+            section_clearance: 0.6, section_clearance_tail: None, section_clearance_motor: None,
+            scissors: false, scissors_tail: None, scissors_motor: None,
+            overlap: 15.0, overlap_tail: None, overlap_motor: None,
+            rise: 8.0, rise_tail: None, rise_motor: None,
+            pitch: 20.0, pitch_tail: None, pitch_motor: None,
+            skin: 0.6, skin_tail: None, skin_motor: None,
+            depth: 0.0, depth_tail: None, depth_motor: None,
+            packed_pitch: 2.0, packed_pitch_tail: None, packed_pitch_motor: None,
+            folds: 0, folds_tail: None, folds_motor: None,
+        }
+    }
+}
+
+impl Cover {
+    /// End pairs are ordered [tail, motor]. Retain the selection at an inactive end.
+    pub fn kind_at(self, i: usize) -> CoverKind {
+        [self.kind_tail, self.kind_motor][i].unwrap_or(self.kind)
+    }
+
+    pub fn installed_kind(self, i: usize) -> CoverKind {
+        match (i, self.sides) {
+            (0, CoverSides::Both | CoverSides::Tail) | (1, CoverSides::Both | CoverSides::Motor) => self.kind_at(i),
+            _ => CoverKind::None,
+        }
+    }
+
+    pub fn enabled(self, i: usize) -> bool {
+        self.installed_kind(i) != CoverKind::None
+    }
+
+    pub fn active_sides(self) -> Option<CoverSides> {
+        match (self.enabled(0), self.enabled(1)) {
+            (true, true) => Some(CoverSides::Both),
+            (true, false) => Some(CoverSides::Tail),
+            (false, true) => Some(CoverSides::Motor),
+            (false, false) => None,
+        }
+    }
+
+    pub fn mixed(self) -> bool {
+        self.active_sides() == Some(CoverSides::Both) && self.kind_at(0) != self.kind_at(1)
+    }
+
+    pub fn has(self, kind: CoverKind) -> bool {
+        kind != CoverKind::None && (0..2).any(|i| self.installed_kind(i) == kind)
+    }
+
+    pub fn closed_at(self, i: usize) -> f64 {
+        [self.closed_tail, self.closed_motor][i].unwrap_or(self.closed)
+    }
+
+    pub fn width_at(self, i: usize) -> f64 {
+        [self.width_tail, self.width_motor][i].unwrap_or(self.width)
+    }
+
+    pub fn height_at(self, i: usize) -> f64 {
+        [self.height_tail, self.height_motor][i].unwrap_or(self.height)
+    }
+
+    pub fn side_clearance_at(self, i: usize) -> f64 {
+        [self.side_clearance_tail, self.side_clearance_motor][i].unwrap_or(self.side_clearance)
+    }
+
+    pub fn top_clearance_at(self, i: usize) -> f64 {
+        [self.top_clearance_tail, self.top_clearance_motor][i].unwrap_or(self.top_clearance)
+    }
+
+    pub fn bottom_clearance_at(self, i: usize) -> f64 {
+        [self.bottom_clearance_tail, self.bottom_clearance_motor][i].unwrap_or(self.bottom_clearance)
+    }
+
+    pub(crate) fn bottom_clearance_key(self, i: usize) -> &'static str {
+        if [self.bottom_clearance_tail, self.bottom_clearance_motor][i].is_some() {
+            ["cover.bottom_clearance_tail", "cover.bottom_clearance_motor"][i]
+        } else { "cover.bottom_clearance" }
+    }
+
+    pub(crate) fn width_key(self, i: usize) -> &'static str {
+        if [self.width_tail, self.width_motor][i].is_some() {
+            ["cover.width_tail", "cover.width_motor"][i]
+        } else { "cover.width" }
+    }
+
+    pub(crate) fn height_key(self, i: usize) -> &'static str {
+        if [self.height_tail, self.height_motor][i].is_some() {
+            ["cover.height_tail", "cover.height_motor"][i]
+        } else { "cover.height" }
+    }
+
+    pub fn steel(self, i: usize) -> bool {
+        matches!(self.installed_kind(i), CoverKind::UShape | CoverKind::Roof)
+    }
+
+    pub fn sections_at(self, i: usize) -> u32 {
+        [self.sections_tail, self.sections_motor][i].unwrap_or(self.sections)
+    }
+
+    pub fn thickness_at(self, i: usize) -> f64 {
+        [self.thickness_tail, self.thickness_motor][i].unwrap_or(self.thickness)
+    }
+
+    pub fn section_clearance_at(self, i: usize) -> f64 {
+        [self.section_clearance_tail, self.section_clearance_motor][i].unwrap_or(self.section_clearance)
+    }
+
+    pub fn scissors_at(self, i: usize) -> bool {
+        [self.scissors_tail, self.scissors_motor][i].unwrap_or(self.scissors)
+    }
+
+    pub fn overlap_at(self, i: usize) -> f64 {
+        [self.overlap_tail, self.overlap_motor][i].unwrap_or(self.overlap)
+    }
+
+    pub fn rise_at(self, i: usize) -> f64 {
+        [self.rise_tail, self.rise_motor][i].unwrap_or(self.rise)
+    }
+
+    pub fn pitch_at(self, i: usize) -> f64 {
+        [self.pitch_tail, self.pitch_motor][i].unwrap_or(self.pitch)
+    }
+
+    pub fn skin_at(self, i: usize) -> f64 {
+        [self.skin_tail, self.skin_motor][i].unwrap_or(self.skin)
+    }
+
+    pub fn depth_at(self, i: usize) -> f64 {
+        [self.depth_tail, self.depth_motor][i].unwrap_or(self.depth)
+    }
+
+    /// Automatic depth uses the same 40% of the maximum pitch as older models.
+    pub fn resolved_depth(self, i: usize) -> f64 {
+        let depth = self.depth_at(i);
+        if depth == 0.0 { (self.pitch_at(i) * 2.0 / 5.0).clamp(4.0, 12.0) } else { depth }
+    }
+
+    pub fn packed_pitch_at(self, i: usize) -> f64 {
+        [self.packed_pitch_tail, self.packed_pitch_motor][i].unwrap_or(self.packed_pitch)
+    }
+
+    pub fn uses_packed_pitch(self, i: usize) -> bool {
+        self.installed_kind(i) == CoverKind::Bellows && self.closed_at(i) == 0.0
+    }
+
+    pub(crate) fn packed_pitch_key(self, i: usize) -> &'static str {
+        match i {
+            0 if self.packed_pitch_tail.is_some() => "cover.packed_pitch_tail",
+            1 if self.packed_pitch_motor.is_some() => "cover.packed_pitch_motor",
+            _ => "cover.packed_pitch",
+        }
+    }
+
+    pub fn folds_at(self, i: usize) -> u32 {
+        [self.folds_tail, self.folds_motor][i].unwrap_or(self.folds)
+    }
+
+    pub(crate) fn folds_key(self, i: usize) -> &'static str {
+        match i {
+            0 if self.folds_tail.is_some() => "cover.folds_tail",
+            1 if self.folds_motor.is_some() => "cover.folds_motor",
+            _ => "cover.folds",
+        }
+    }
+
+    pub(crate) fn closed_key(self, i: usize) -> &'static str {
+        match i {
+            0 if self.closed_tail.is_some() => "cover.closed_tail",
+            1 if self.closed_motor.is_some() => "cover.closed_motor",
+            _ => "cover.closed",
+        }
+    }
+
+    pub(crate) fn extension_at(self, i: usize) -> Option<f64> {
+        if self.economy { [self.extension_tail, self.extension_motor][i] } else { Some(0.0) }
+    }
 }
 
 /// Two stops on the inside of each end plate, right and left of the drive. The base becomes longer if the margin has no room for them.
@@ -1278,6 +1657,7 @@ pub struct Load {
 impl Default for AxisSpec {
     fn default() -> Self {
         AxisSpec {
+            travel_mode: TravelMode::Usable,
             travel: 300.0,
             margin: 10.0,
             base: Base::default(),
@@ -1286,6 +1666,7 @@ impl Default for AxisSpec {
             motor: Motor::default(),
             limits: Limits::default(),
             stops: Stops::default(),
+            cover: Cover::default(),
             carriage: Carriage::default(),
             load: Load::default(),
             plates: Stock::A6061,
@@ -1301,7 +1682,22 @@ impl Default for Base {
 
 impl Default for Guide {
     fn default() -> Self {
-        Guide { kind: GuideKind::Rail, rail: RailModel::Mgn12h, shaft_mount: ShaftMount::Ends, shaft_diameter: 12.0, spacing: 0.0, blocks: 2 }
+        Guide { low_load: false, split: false, kind: GuideKind::Rail, rail: RailModel::Mgn12h, shaft_mount: ShaftMount::Ends, shaft_diameter: 12.0, spacing: 0.0, blocks: 2 }
+    }
+}
+
+impl Guide {
+    /// Profile rails ignore the saved shaft settings.
+    pub fn active_mount(&self) -> Option<ShaftMount> {
+        (self.kind == GuideKind::Shaft).then_some(self.shaft_mount)
+    }
+
+    pub fn label_zh(&self) -> String {
+        match self.active_mount() {
+            None => format!("線性滑軌 {}", self.rail.label_zh()),
+            Some(ShaftMount::Ends) => format!("光軸 Ø{}（兩端固定）", self.shaft_diameter),
+            Some(ShaftMount::Supported) => format!("SBR{} 導軌（全長支撐）", self.shaft_diameter),
+        }
     }
 }
 
@@ -1328,6 +1724,8 @@ impl Default for Motor {
             side: Side::Right,
             face: Face::Back,
             coupling: Coupling::Direct,
+            mount: MotorMount::Spacers,
+            bracket: MotorBracket::default(),
             offset: Offset::Beside,
             ratio: 1.0,
             motor_teeth: 0,
@@ -1388,7 +1786,7 @@ impl Stops {
 const BEFORE_STOP: f64 = 2.0;
 
 impl AxisSpec {
-    /// From the end of the travel to the end plate [mm]: the margin, or more if the stops need it.
+    /// Per-end allowance [mm] for the margin and stops, before reserving cover space.
     pub fn room(&self) -> f64 {
         let l = self.stops.long();
         if l > 0.0 { self.margin.max(self.limits.overtravel + BEFORE_STOP + l) } else { self.margin }
@@ -1400,6 +1798,40 @@ impl AxisSpec {
     /// The same with the stops compressed as far as they may be [mm].
     pub fn crash(&self) -> f64 {
         self.overrun() + self.stops.most() * self.stops.long()
+    }
+
+    /// Total gap left for travel between end plates, including both cover stacks.
+    pub fn mechanical_for(&self, usable: f64) -> f64 {
+        let extra = crate::cover::CoverDims::plan(self, usable).map_or(0.0, |c| c.extra.iter().sum());
+        usable + 2.0 * self.room() + extra
+    }
+
+    /// The commanded stroke used for motion, limit positions and calculations.
+    /// The cover stack depends on this same stroke. Invert its continuous envelope,
+    /// then use the actual integer number of sheets or folds for the geometry.
+    pub fn usable_travel(&self) -> f64 {
+        if self.travel_mode == TravelMode::Usable {
+            return self.travel;
+        }
+        // A fully automatic bracket keeps its stack outside the stroke. Only
+        // an active, estimated stack behind a fixed offset needs inversion.
+        let c = self.cover;
+        if !(0..2).any(|i| c.enabled(i) && c.closed_at(i) == 0.0 && c.extension_at(i).is_some()) {
+            return self.travel - self.mechanical_for(0.0);
+        }
+        let (mut lo, mut hi) = (*limits::TRAVEL.start(), *limits::TRAVEL.end());
+        for _ in 0..56 {
+            let x = 0.5 * (lo + hi);
+            let needed = self.mechanical_for(x);
+            if needed == self.travel {
+                return x;
+            } else if needed < self.travel {
+                lo = x;
+            } else {
+                hi = x;
+            }
+        }
+        0.5 * (lo + hi)
     }
 }
 
@@ -1414,6 +1846,11 @@ impl Example {
         let mut s = AxisSpec::default();
         match self {
             Example::PlateRailScrew => {}
+            Example::PlateSingleScrew | Example::PlateSplitScrew => {
+                s.guide.low_load = true;
+                s.guide.split = self == Example::PlateSplitScrew;
+                s.load.mass = 1.0;
+            }
             Example::ExtrusionRailBelt => {
                 s.travel = 500.0;
                 s.base.kind = BaseKind::Extrusion;
@@ -1423,6 +1860,9 @@ impl Example {
             Example::PlateShaftScrew => {
                 s.travel = 200.0;
                 s.guide.kind = GuideKind::Shaft;
+            }
+            Example::PlateSbrScrew => {
+                (s.guide.kind, s.guide.shaft_mount, s.guide.shaft_diameter) = (GuideKind::Shaft, ShaftMount::Supported, 16.0);
             }
             Example::HeavyBallScrew => {
                 s.travel = 400.0;
@@ -1451,12 +1891,14 @@ impl Example {
 pub mod limits {
     use std::ops::RangeInclusive;
     pub const TRAVEL: RangeInclusive<f64> = 20.0..=3000.0;
+    pub const MECHANICAL_TRAVEL: RangeInclusive<f64> = 20.0..=10000.0;
     pub const MARGIN: RangeInclusive<f64> = 5.0..=100.0;
     pub const THICKNESS: RangeInclusive<f64> = 10.0..=50.0;
     pub const WIDTH: RangeInclusive<f64> = 40.0..=600.0;
     pub const CELLS: RangeInclusive<u32> = 1..=4;
     pub const HIGH: RangeInclusive<u32> = 1..=2;
     pub const SPACING: RangeInclusive<f64> = 30.0..=500.0;
+    pub const SINGLE_SPACING: RangeInclusive<f64> = 15.0..=250.0;
     /// Bearing blocks on every rail or shaft.
     pub const BLOCKS: RangeInclusive<u32> = 1..=8;
     pub const CARRIAGE: RangeInclusive<f64> = 40.0..=1000.0;
@@ -1465,12 +1907,33 @@ pub mod limits {
     pub const TEETH: RangeInclusive<u32> = 12..=200;
     pub const MODULE: RangeInclusive<f64> = 0.5..=4.0;
     pub const MOTOR_LENGTH: RangeInclusive<f64> = 20.0..=300.0;
+    pub const BRACKET_WALL: RangeInclusive<f64> = 4.0..=30.0;
+    pub const BRACKET_WEB: RangeInclusive<f64> = 6.0..=20.0;
+    pub const BRACKET_WINDOW: RangeInclusive<f64> = 4.0..=200.0;
     pub const TORQUE: RangeInclusive<f64> = 0.01..=50.0;
     pub const COUPLER_DIAMETER: RangeInclusive<f64> = 10.0..=100.0;
     pub const COUPLER_LENGTH: RangeInclusive<f64> = 15.0..=150.0;
     pub const OVERTRAVEL: RangeInclusive<f64> = 0.0..=50.0;
     pub const STOP_SIZE: RangeInclusive<f64> = 12.0..=60.0;
     pub const STOP_LENGTH: RangeInclusive<f64> = 8.0..=50.0;
+    // Two stacks, max usable travel and margins must still fit MECHANICAL_TRAVEL.
+    pub const COVER_CLOSED: RangeInclusive<f64> = 1.0..=3400.0;
+    pub const COVER_WIDTH: RangeInclusive<f64> = 1.0..=5000.0;
+    pub const COVER_HEIGHT: RangeInclusive<f64> = 1.0..=5000.0;
+    pub const COVER_CLEARANCE: RangeInclusive<f64> = 0.0..=500.0;
+    pub const COVER_EXTENSION: RangeInclusive<f64> = 0.0..=3400.0;
+    pub const COVER_SECTIONS: RangeInclusive<u32> = 2..=12;
+    pub const COVER_SECTION_CLEARANCE: RangeInclusive<f64> = 0.0..=50.0;
+    pub const COVER_THICKNESS: RangeInclusive<f64> = 0.5..=2.0;
+    pub const COVER_OVERLAP: RangeInclusive<f64> = 3.0..=50.0;
+    pub const COVER_RISE: RangeInclusive<f64> = 2.0..=40.0;
+    pub const COVER_PITCH: RangeInclusive<f64> = 8.0..=40.0;
+    pub const COVER_SKIN: RangeInclusive<f64> = 0.1..=3.0;
+    pub const COVER_DEPTH: RangeInclusive<f64> = 1.0..=50.0;
+    // At least two folds make up a 1 mm minimum stack. The upper bound is
+    // further limited by the selected maximum open pitch on this end.
+    pub const COVER_PACKED_PITCH: RangeInclusive<f64> = 0.5..=40.0;
+    pub const COVER_FOLDS: RangeInclusive<u32> = 2..=1000;
     pub const PLATE: RangeInclusive<f64> = 10.0..=30.0;
     pub const LEGS: RangeInclusive<f64> = 100.0..=3000.0;
     pub const LINK_SHAFT: RangeInclusive<f64> = 6.0..=50.0;
@@ -1496,11 +1959,94 @@ impl Motor {
 }
 
 impl AxisSpec {
+    /// Belts retain the usual two guides even when the saved screw mode is single.
+    pub fn low_load(&self) -> bool {
+        self.guide.low_load && self.drive.kind == DriveKind::Screw
+    }
+
+    pub fn split_guide(&self) -> bool {
+        self.low_load() && self.guide.split
+    }
+
+    pub fn guide_count(&self) -> u32 {
+        if self.low_load() { 1 } else { 2 }
+    }
+
+    pub fn block_count(&self) -> u32 {
+        self.guide_count() * self.guide.blocks
+    }
+
     /// Checks single values. Whether everything fits together is found out when the axis is laid out.
     pub fn check(&self) -> Result<(), String> {
         use limits::*;
-        within("行程", "travel", self.travel, &TRAVEL)?;
+        match self.travel_mode {
+            TravelMode::Usable => within("可用行程", "travel", self.travel, &TRAVEL)?,
+            TravelMode::Mechanical => within("機械行程", "travel", self.travel, &MECHANICAL_TRAVEL)?,
+        }
         within("行程餘量", "margin", self.margin, &MARGIN)?;
+        let c = self.cover;
+        for i in 0..2 {
+            if !c.enabled(i) { continue; }
+            if c.closed_at(i) != 0.0 {
+                within(["尾端收合長度", "馬達端收合長度"][i], c.closed_key(i), c.closed_at(i), &COVER_CLOSED)?;
+            }
+            if c.width_at(i) != 0.0 {
+                within(["尾端外寬", "馬達端外寬"][i], c.width_key(i), c.width_at(i), &COVER_WIDTH)?;
+            }
+            if c.height_at(i) != 0.0 {
+                within(["尾端外高", "馬達端外高"][i], c.height_key(i), c.height_at(i), &COVER_HEIGHT)?;
+            }
+            if c.economy && let Some(value) = c.extension_at(i) {
+                within(["尾端延伸量", "馬達端延伸量"][i], ["cover.extension_tail", "cover.extension_motor"][i], value, &COVER_EXTENSION)?;
+            }
+            let key = |overridden: bool, common, tail, motor| if overridden { [tail, motor][i] } else { common };
+            let side = key([c.side_clearance_tail, c.side_clearance_motor][i].is_some(), "cover.side_clearance", "cover.side_clearance_tail", "cover.side_clearance_motor");
+            let top = key([c.top_clearance_tail, c.top_clearance_motor][i].is_some(), "cover.top_clearance", "cover.top_clearance_tail", "cover.top_clearance_motor");
+            within(["尾端側邊間隙", "馬達端側邊間隙"][i], side, c.side_clearance_at(i), &COVER_CLEARANCE)?;
+            within(["尾端上方間隙", "馬達端上方間隙"][i], top, c.top_clearance_at(i), &COVER_CLEARANCE)?;
+            within(["尾端底部間隙", "馬達端底部間隙"][i], c.bottom_clearance_key(i), c.bottom_clearance_at(i), &COVER_CLEARANCE)?;
+            if c.steel(i) {
+                if c.sections_at(i) != 0 {
+                    let field = key([c.sections_tail, c.sections_motor][i].is_some(), "cover.sections", "cover.sections_tail", "cover.sections_motor");
+                    within(["尾端節數", "馬達端節數"][i], field, c.sections_at(i), &COVER_SECTIONS)?;
+                }
+                let thickness = key([c.thickness_tail, c.thickness_motor][i].is_some(), "cover.thickness", "cover.thickness_tail", "cover.thickness_motor");
+                let clearance = key([c.section_clearance_tail, c.section_clearance_motor][i].is_some(), "cover.section_clearance", "cover.section_clearance_tail", "cover.section_clearance_motor");
+                within(["尾端節間間隙", "馬達端節間間隙"][i], clearance, c.section_clearance_at(i), &COVER_SECTION_CLEARANCE)?;
+                let overlap = key([c.overlap_tail, c.overlap_motor][i].is_some(), "cover.overlap", "cover.overlap_tail", "cover.overlap_motor");
+                within(["尾端板厚", "馬達端板厚"][i], thickness, c.thickness_at(i), &COVER_THICKNESS)?;
+                within(["尾端搭接長度", "馬達端搭接長度"][i], overlap, c.overlap_at(i), &COVER_OVERLAP)?;
+            }
+            match c.installed_kind(i) {
+                CoverKind::Roof => {
+                    let field = key([c.rise_tail, c.rise_motor][i].is_some(), "cover.rise", "cover.rise_tail", "cover.rise_motor");
+                    within(["尾端屋脊高度", "馬達端屋脊高度"][i], field, c.rise_at(i), &COVER_RISE)?;
+                }
+                CoverKind::Bellows => {
+                    let field = key([c.pitch_tail, c.pitch_motor][i].is_some(), "cover.pitch", "cover.pitch_tail", "cover.pitch_motor");
+                    within(["尾端最大褶距", "馬達端最大褶距"][i], field, c.pitch_at(i), &COVER_PITCH)?;
+                    let skin = key([c.skin_tail, c.skin_motor][i].is_some(), "cover.skin", "cover.skin_tail", "cover.skin_motor");
+                    within(["尾端膜厚", "馬達端膜厚"][i], skin, c.skin_at(i), &COVER_SKIN)?;
+                    if c.depth_at(i) != 0.0 {
+                        let field = key([c.depth_tail, c.depth_motor][i].is_some(), "cover.depth", "cover.depth_tail", "cover.depth_motor");
+                        within(["尾端褶深", "馬達端褶深"][i], field, c.depth_at(i), &COVER_DEPTH)?;
+                    }
+                    if c.uses_packed_pitch(i) {
+                        let packed = c.packed_pitch_at(i);
+                        let label = ["尾端每褶收合厚度", "馬達端每褶收合厚度"][i];
+                        let field = c.packed_pitch_key(i);
+                        within(label, field, packed, &COVER_PACKED_PITCH)?;
+                        if packed >= c.pitch_at(i) {
+                            return Err(format!("{label} {packed} mm 必須小於該端最大褶距 {} mm ({field})", c.pitch_at(i)));
+                        }
+                    }
+                    if c.folds_at(i) != 0 {
+                        within(["尾端褶數", "馬達端褶數"][i], c.folds_key(i), c.folds_at(i), &COVER_FOLDS)?;
+                    }
+                }
+                _ => {}
+            }
+        }
         within("底板厚度", "base.thickness", self.base.thickness, &THICKNESS)?;
         within("鋁擠型高度格數", "base.high", self.base.high, &HIGH)?;
         within("速度", "load.speed", self.load.speed, &(1.0..=5000.0))?;
@@ -1511,10 +2057,30 @@ impl AxisSpec {
         within("每軌滑塊數", "guide.blocks", self.guide.blocks, &BLOCKS)?;
         within("鋁擠型支數", "base.count", self.base.count, &(0..=2))?;
         within("減速比", "motor.ratio", self.motor.ratio, &RATIO)?;
+        if self.motor.mount == MotorMount::OnePiece && self.motor.coupled(self.drive.kind) {
+            let b = self.motor.bracket;
+            for (label, field, value, range) in [
+                ("側壁厚度", "motor.bracket.wall", b.wall, BRACKET_WALL),
+                ("馬達端厚度", "motor.bracket.web", b.web, BRACKET_WEB),
+                ("開窗寬度", "motor.bracket.window_width", b.window_width, BRACKET_WINDOW),
+                ("開窗高度", "motor.bracket.window_height", b.window_height, BRACKET_WINDOW),
+            ] {
+                if value != 0.0 {
+                    within(label, field, value, &range)?;
+                }
+            }
+            if !b.flange && b.wall != 0.0 && b.wall < 10.0 {
+                return Err("無法蘭時，側壁厚度至少要 10 mm 才能容納 M5 貫穿孔。可加厚側壁或選「有法蘭」 (motor.bracket.wall must be at least 10 without flanges)".into());
+            }
+        }
         // 0 stands for automatic
         for (zh, field, v, range) in [
             ("底板寬度", "base.width", self.base.width, WIDTH),
-            ("導軌間距", "guide.spacing", self.guide.spacing, SPACING),
+            if self.low_load() {
+                ("軌心至螺桿", "guide.spacing", self.guide.spacing, SINGLE_SPACING)
+            } else {
+                ("導軌間距", "guide.spacing", self.guide.spacing, SPACING)
+            },
             ("滑台長度", "carriage.length", self.carriage.length, CARRIAGE),
             ("擋塊尺寸", "stops.size", self.stops.size, STOP_SIZE),
             ("擋塊長度", "stops.length", self.stops.length, STOP_LENGTH),
@@ -1544,6 +2110,16 @@ impl AxisSpec {
         if self.stops.long() > thin {
             return Err(format!("擋塊長度 {} mm 比直徑／邊長 {thin} mm 還長，受壓會挫曲；請縮短或加粗 (stops.length must not be larger than stops.size)", self.stops.long()));
         }
+        if self.travel_mode == TravelMode::Mechanical {
+            let min = self.mechanical_for(*TRAVEL.start());
+            let max = self.mechanical_for(*TRAVEL.end());
+            if self.travel < min - 1e-8 || self.travel > max + 1e-8 {
+                let limit = if self.travel < min { format!("至少 {} mm", (min * 100.0 - 1e-8).ceil() / 100.0) }
+                            else { format!("最多 {} mm", (max * 100.0 + 1e-8).floor() / 100.0) };
+                return Err(format!("機械行程 {} mm 無法配合目前的兩端餘量與護罩。為保留 {}～{} mm 可用行程，請將機械行程設為{limit} (travel outside mechanical range)", self.travel, TRAVEL.start(), TRAVEL.end()));
+            }
+        }
+        crate::cover::check_fit(self)?;
         if self.stops.kind == StopKind::None && self.limits.overtravel > self.margin - 3.0 {
             return Err(format!(
                 "極限開關在行程外 {} mm 才觸發，但滑台在 {} mm 就撞到端板；請把觸發位置減到 {} mm 以下，或加大行程餘量 (limits.overtravel must be at least 3 mm smaller than margin)",

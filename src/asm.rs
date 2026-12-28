@@ -80,8 +80,36 @@ pub enum Motion {
     Fixed,
     /// Moves with the carriage.
     Slide,
+    /// A telescoping section moves a fraction of the carriage travel.
+    Section(f64),
+    /// A pair of crossed links opens in the local XY plane. Each link turns
+    /// about its center; its outer pin follows the changing transverse span.
+    Scissor {
+        follow: f64,
+        pitch: f64,
+        length: f64,
+        gaps: f64,
+        branch: f64,
+        joint: bool,
+    },
+    /// Centered on its own local Z axis, which runs from the end plate to the carriage.
+    /// The value is its length in the middle position.
+    Bellows(f64),
     /// Turns about its own Z axis, by this angle for every mm that the carriage moves to the right [rad/mm].
     Spin(f64),
+}
+
+impl Motion {
+    /// Fraction of carriage travel followed by the center of mass.
+    pub fn follow(self) -> f64 {
+        match self {
+            Motion::Fixed | Motion::Spin(_) => 0.0,
+            Motion::Slide => 1.0,
+            Motion::Section(f) => f,
+            Motion::Scissor { follow, .. } => follow,
+            Motion::Bellows(_) => 0.5,
+        }
+    }
 }
 
 /// Places of the carriages of X, Y and Z [mm from the middle]. A single axis is the first one.
@@ -153,9 +181,9 @@ impl Item {
         Item { part, place, motion, of: Of::X }
     }
 
-    /// How far it is moved when the carriages stand at `pos`.
-    pub fn shift(&self, pos: Spot) -> V3 {
-        let own = if self.motion == Motion::Slide { pos[self.of.index()] } else { 0.0 };
+    /// Translation from the carrying axes and the part's fraction of its own stroke.
+    fn travel(&self, pos: Spot) -> V3 {
+        let own = self.motion.follow() * pos[self.of.index()];
         match self.of {
             Of::X => v3(own, 0.0, 0.0),
             Of::Y => v3(pos[0], own, 0.0),
@@ -167,11 +195,118 @@ impl Item {
         }
     }
 
+    /// Undo the link's initial turn to recover the frame pointing from
+    /// the fixed end towards the carriage. Pins already use that frame.
+    fn scissor_frame(&self, pitch: f64, length: f64, branch: f64, joint: bool) -> (V3, V3, f64) {
+        let initial = if joint { 0.0 } else { branch * (pitch / length).clamp(-1.0, 1.0).acos() };
+        let [along, across, _] = Placement { rot: self.place.rot - initial, ..self.place }.frame();
+        (along, across, initial)
+    }
+
+    /// Translation and additional turn about local Z. The placement already
+    /// includes the motor-end reversal and any tilt of the assembled axis.
+    fn movement(&self, pos: Spot) -> (V3, f64) {
+        let travel = self.travel(pos);
+        let k = self.of.index();
+        let stroke = pos[k];
+        match self.motion {
+            Motion::Spin(rate) => (travel, rate * stroke),
+            Motion::Scissor { pitch, length, gaps, branch, joint, .. } if stroke != 0.0 => {
+                let (along, across, initial) = self.scissor_frame(pitch, length, branch, joint);
+                let next = pitch + [along.x, along.y, along.z][k] * stroke / gaps;
+                if joint {
+                    let span = |p: f64| ((length - p) * (length + p)).max(0.0).sqrt();
+                    (travel + across * (0.5 * branch * (span(next) - span(pitch))), 0.0)
+                } else {
+                    (travel, branch * (next / length).clamp(-1.0, 1.0).acos() - initial)
+                }
+            }
+            _ => (travel, 0.0),
+        }
+    }
+
+    /// Bounds over the full stroke relative to a moving frame. Corners of a
+    /// rotating link can reach their furthest point between the two limits.
+    pub(crate) fn scissor_sweep(&self, mesh: &SolidMesh, way: Spot, own: V3) -> Option<(V3, V3)> {
+        let Motion::Scissor { pitch, length, gaps, branch, joint, .. } = self.motion else { return None };
+        let k = self.of.index();
+        if way[k] == 0.0 { return None; }
+        let axis = [V3::X, V3::Y, V3::Z][k];
+        let (along, across, _) = self.scissor_frame(pitch, length, branch, joint);
+        let step = along.dot(axis) * way[k] / gaps;
+        let relative = self.travel(way) - own;
+        let slide = axis * relative.dot(axis);
+        let carried = relative - slide;
+        let pad = v3(carried.x.abs(), carried.y.abs(), carried.z.abs());
+        // Over normalized stroke q in [-1,1], every coordinate has form
+        // a*q + b*sqrt(length² - (pitch + step*q)²) plus a constant.
+        let span = |p: f64| ((length - p) * (length + p)).max(0.0).sqrt();
+        let mid = span(pitch);
+        let range = |center: f64, a: f64, b: f64| {
+            let at = |q: f64| center + a * q + b * (span(pitch + step * q) - mid);
+            let (left, right) = (at(-1.0), at(1.0));
+            let (mut lo, mut hi) = (left.min(right), left.max(right));
+            let rate = b * step;
+            if rate != 0.0 {
+                // There is at most one interior point with zero derivative.
+                let p = length * rate.signum() * a / a.hypot(rate);
+                let q = (p - pitch) / step;
+                if q.abs() < 1.0 {
+                    let value = at(q);
+                    lo = lo.min(value);
+                    hi = hi.max(value);
+                }
+            }
+            (lo, hi)
+        };
+        let to = self.place.mover();
+        let mut lo = v3(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = -lo;
+        for &p in mesh.faces.iter().flat_map(|f| &f.pts) {
+            let (a, b) = if joint {
+                (slide, across * (0.5 * branch))
+            } else {
+                (slide + (along * p.x + across * p.y) * (step / length), (across * p.x - along * p.y) * (branch / length))
+            };
+            let c = to(p);
+            let (x, y, z) = (range(c.x, a.x, b.x), range(c.y, a.y, b.y), range(c.z, a.z, b.z));
+            lo = v3(lo.x.min(x.0), lo.y.min(y.0), lo.z.min(z.0));
+            hi = v3(hi.x.max(x.1), hi.y.max(y.1), hi.z.max(z.1));
+        }
+        Some((lo - pad, hi + pad))
+    }
+
+    /// How far it is moved when the carriages stand at `pos`.
+    pub fn shift(&self, pos: Spot) -> V3 {
+        self.movement(pos).0
+    }
+
+    /// Length factor of the pleats, including a left-hand motor and the world orientation of the axis.
+    pub fn stretch(&self, pos: Spot) -> f64 {
+        let Motion::Bellows(mid) = self.motion else { return 1.0 };
+        let k = self.of.index();
+        let dir = self.place.axis;
+        1.0 + [dir.x, dir.y, dir.z][k] * pos[k] / mid
+    }
+
+    /// Change in half-extent of a flexible cover along its world axis.
+    pub(crate) fn growth(&self, pos: Spot) -> V3 {
+        if matches!(self.motion, Motion::Bellows(_)) { self.place.axis * (0.5 * pos[self.of.index()]) } else { V3::ZERO }
+    }
+
+    /// Point transform including changes in length, for the view and collision checks.
+    pub fn mover(&self, pos: Spot) -> impl Fn(V3) -> V3 + use<> {
+        let place = self.placed(pos);
+        let stretch = self.stretch(pos);
+        let [x, y, z] = place.frame();
+        let to = v3(place.x, place.y, place.z);
+        move |p| x * p.x + y * p.y + z * (stretch * p.z) + to
+    }
+
     /// Placement when the carriages stand at `pos`.
     pub fn placed(&self, pos: Spot) -> Placement {
-        let d = self.shift(pos);
+        let (d, turn) = self.movement(pos);
         // the shortest tilt to the axis comes after the turn about Z
-        let turn = if let Motion::Spin(per_mm) = self.motion { per_mm * pos[self.of.index()] } else { 0.0 };
         Placement { x: self.place.x + d.x, y: self.place.y + d.y, z: self.place.z + d.z, rot: self.place.rot + turn, ..self.place }
     }
 }
@@ -220,6 +355,8 @@ pub enum Layer {
     Tap(usize, f64),
     /// Thread that is there already, with its depth.
     Thread(f64),
+    /// A stop extension with a tapped front and a stud in the end plate (plate, length, diameter).
+    StopPost(usize, f64, f64),
     Nut,
     /// Slot nut in a profile.
     SlotNut(Series),
@@ -403,6 +540,16 @@ impl Asm {
             grip += t;
         }
         let from = at + dir * grip;
+        // A small remaining deficit leaves too little stock for a tapped post.
+        // Pass a longer screw through a plain shim into the original end plate.
+        if let Layer::StopPost(plate, long, _) = *end && long < 16.0 {
+            let mut stack = clamped.to_vec();
+            stack.push(Layer::Own(long));
+            stack.push(Layer::Tap(plate, self.body(plate).depth_at(from + dir * long, dir)? - 2.0));
+            let mut bolt = self.plan(m, at, dir, &stack, head)?;
+            bolt.end = Some((grip, *end));
+            return Some(bolt);
+        }
         let mut room = f64::INFINITY;
         // how far the screw may and should reach beyond the clamped parts
         let (least, most, best) = match end {
@@ -412,6 +559,7 @@ impl Asm {
                 ((0.9 * m.d).min(0.9 * most), most, 1.4 * m.d)
             }
             Layer::Thread(max) => ((0.9 * m.d).min(0.7 * max), *max, 1.4 * m.d),
+            Layer::StopPost(_, _, _) => (0.9 * m.d, 2.0 * m.d, 1.4 * m.d),
             Layer::Nut => (m.nut[1] + 0.5, m.nut[1] + 12.0, 0.0),
             Layer::SlotNut(s) => {
                 let s = profile(*s);
@@ -449,8 +597,11 @@ impl Asm {
                     let through = depth > room - 1.0;
                     holes.push((*b, from, vec![(round(0.5 * m.tap), if through { 0.0 } else { depth })], through));
                 }
+                if let Layer::StopPost(plate, long, _) = end {
+                    holes.push((*plate, from + dir * *long, vec![(round(0.5 * m.tap), m.d + 1.5)], false));
+                }
                 if holes.iter().all(|(b, p, steps, through)| self.body(*b).can_drill(*p, dir, steps, *through)) {
-                    let end = matches!(end, Layer::Nut | Layer::SlotNut(_)).then_some((grip, *end));
+                    let end = matches!(end, Layer::Nut | Layer::SlotNut(_) | Layer::StopPost(..)).then_some((grip, *end));
                     return Some(Bolt { m, low, at, dir, seat, length, holes, end });
                 }
             }
@@ -481,6 +632,18 @@ impl Asm {
         )?;
         let none = None::<fn() -> Result<Solid, String>>;
         match b.end {
+            Some((z, Layer::StopPost(_, long, diameter))) => {
+                let at = Frame::new(b.at + b.dir * z, b.dir, x);
+                if long < 16.0 {
+                    let spec = format!("Ø{}×{}，通孔 Ø{}", plain(diameter, 1), plain(long, 6), m.clear);
+                    return self.add("擋塊間隔墊片", &spec, STEEL, Source::Bought, &at, || parts::ring(m.clear, diameter, long, tol), none);
+                }
+                let make = |stud| parts::turned(&[(diameter, long), (stud, m.d)], [Some((m, 2.0 * m.d + 1.5)), None], tol);
+                // The two ends may use slightly different lengths. The purchase
+                // spec is also the solid cache key, so keep the shim precision.
+                let spec = format!("Ø{}×{} M{} 公母牙", plain(diameter, 1), plain(long, 6), m.d);
+                self.add("擋塊延長柱", &spec, STEEL, Source::Bought, &at, || make(m.d), Some(|| make(m.tap - 0.1)))
+            }
             Some((z, Layer::Nut)) => {
                 let at = Frame::new(b.at + b.dir * z, b.dir, x);
                 self.add("六角螺帽", &format!("M{}", m.d), STEEL, Source::Screw, &at, || parts::nut(m.nut[0], m.nut[1], m.tap, tol), none)
@@ -497,6 +660,11 @@ impl Asm {
     }
 
     pub fn bolt(&mut self, m: Metric, at: V3, dir: V3, layers: &[Layer], head: Head) -> Result<(), String> {
+        self.bolt_with_length(m, at, dir, layers, head).map(|_| ())
+    }
+
+    /// Installs a bolt and reports the actual catalogue length selected by the planner.
+    pub(crate) fn bolt_with_length(&mut self, m: Metric, at: V3, dir: V3, layers: &[Layer], head: Head) -> Result<f64, String> {
         let plan = self.plan(m, at, dir, layers, head).ok_or_else(|| {
             let names = layers.iter().filter_map(|l| if let Layer::Clear(b, _) | Layer::Tap(b, _) = l { Some(self.works[*b].name.as_str()) } else { None });
             format!(
@@ -509,7 +677,9 @@ impl Asm {
                 m.d
             )
         })?;
-        self.put(plan)
+        let length = plan.length;
+        self.put(plan)?;
+        Ok(length)
     }
 
     /// Puts a screw at the first of some points where it fits.

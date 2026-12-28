@@ -1,0 +1,11 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind_tail": "roof",
+    "kind_motor": "bellows",
+    "bottom_clearance_tail": 3.5,
+    "bottom_clearance_motor": 7
+  }
+}

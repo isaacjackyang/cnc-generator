@@ -1,0 +1,11 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind": "bellows",
+    "economy": true,
+    "closed": 60,
+    "pitch": 20
+  }
+}

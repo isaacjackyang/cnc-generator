@@ -188,20 +188,22 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
     c.motor_rpm = s.load.speed * 60.0 / c.per_turn;
     c.driven_rpm = c.motor_rpm / d.ratio;
 
-    c.own_mass = l.items.iter().filter(|i| i.motion == Motion::Slide).map(|i| l.parts[i.part].mass()).sum();
+    // Intermediate sheets and the two bellows contribute in proportion to their travel.
+    c.own_mass = l.items.iter().map(|i| l.parts[i.part].mass() * i.motion.follow()).sum();
     c.moving_mass = c.own_mass + s.load.mass;
     let (mass, a) = (c.moving_mass, 1e-3 * s.load.acceleration);
     let vertical = s.load.mounting == Mounting::Vertical;
     c.force_inertia = mass * a;
     // rolling friction and the seals of the bearing blocks
-    c.force_friction = if vertical { 0.0 } else { FRICTION * mass * G } + SEAL * 2.0 * s.guide.blocks as f64;
+    let blocks = s.block_count() as f64;
+    c.force_friction = if vertical { 0.0 } else { FRICTION * mass * G } + SEAL * blocks;
     c.force_weight = if vertical { mass * G } else { 0.0 };
     c.force = c.force_inertia + c.force_friction + c.force_weight + s.load.force;
     (c.motor_force, c.motor_inertia_force) = (c.force, c.force_inertia);
     if let Some(t) = twin {
         c.twin_mass = t.mass;
         c.motor_inertia_force += t.mass * a;
-        c.motor_force += t.mass * a + FRICTION * t.mass * G + SEAL * 2.0 * s.guide.blocks as f64;
+        c.motor_force += t.mass * a + FRICTION * t.mass * G + SEAL * blocks;
     }
     c.efficiency = twin.map_or(1.0, |t| t.efficiency) * screw_model.as_ref().map_or(0.95, |k| k.efficiency) * if s.motor.coupling == Coupling::Direct { 1.0 } else { 0.95 };
     // way of the carriage per radian of the motor [m]
@@ -217,8 +219,8 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
     c.torque_braking = c.torque_steady - ramp;
 
     let (v, acc) = (s.load.speed, s.load.acceleration);
-    c.ramp_time = (v / acc).min((s.travel / acc).sqrt());
-    c.steady_time = (s.travel / v - v / acc).max(0.0);
+    c.ramp_time = (v / acc).min((l.dims.usable_travel / acc).sqrt());
+    c.steady_time = (l.dims.usable_travel / v - v / acc).max(0.0);
     c.travel_time = 2.0 * c.ramp_time + c.steady_time;
     let squares = (c.torque.powi(2) + c.torque_braking.powi(2)) * c.ramp_time + c.torque_steady.powi(2) * c.steady_time;
     c.torque_rms = (squares / c.travel_time).sqrt();
@@ -330,18 +332,18 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
         }
     }
     let pressing = if vertical { 0.0 } else { mass * G } + s.load.force;
-    c.block_load = SHOCK * pressing / (2.0 * s.guide.blocks as f64);
+    c.block_load = SHOCK * pressing / blocks;
     if c.block_load > 0.0 {
         c.block_life = 50.0 * (1e3 * rating(s) / c.block_load).powi(3);
         if c.block_life < LIFE {
             warn(format!("滑塊壽命只有約 {:.0} km；請換大一號的導軌或增加滑塊", c.block_life));
         }
     }
-    if s.guide.kind == GuideKind::Shaft && s.guide.shaft_mount == ShaftMount::Ends {
+    if s.guide.active_mount() == Some(ShaftMount::Ends) {
         let i = PI / 64.0 * s.guide.shaft_diameter.powi(4);
-        c.deflection = 0.5 * pressing * d.free_length.powi(3) / (48.0 * E_STEEL * i);
+        c.deflection = pressing / s.guide_count() as f64 * d.free_length.powi(3) / (48.0 * E_STEEL * i);
         if c.deflection > BENDING {
-            warn(format!("光軸在行程中央下垂約 {} mm；請加粗光軸、縮短行程，或改用全長支撐／滑軌", plain(c.deflection, 2)));
+            warn(format!("光軸在行程中央下垂約 {} mm，請加粗光軸、縮短行程，或改用 SBR 導軌或線性滑軌", plain(c.deflection, 2)));
         }
     }
     if vertical && !holding(s, &m).1 {
@@ -358,6 +360,22 @@ mod tests {
 
     fn of(s: &AxisSpec) -> Calc {
         calc(s, &layout(s, 0.1).unwrap(), None)
+    }
+
+    #[test]
+    fn single_guide_load_and_seals() {
+        let mut s = AxisSpec::default();
+        s.guide.low_load = true;
+        let twin = Twin { mass: 2.0, efficiency: 1.0, ..Twin::default() };
+        for drive in [DriveKind::Screw, DriveKind::Belt] {
+            s.drive.kind = drive;
+            let c = calc(&s, &layout(&s, 0.1).unwrap(), Some(&twin));
+            let blocks = if drive == DriveKind::Screw { 2.0 } else { 4.0 };
+            assert!((c.block_load * blocks - SHOCK * c.moving_mass * G).abs() < 1e-9);
+            assert!((c.force_friction - FRICTION * c.moving_mass * G - SEAL * blocks).abs() < 1e-9);
+            let both = (c.moving_mass + twin.mass) * (FRICTION * G + 1e-3 * s.load.acceleration) + 2.0 * SEAL * blocks;
+            assert!((c.motor_force - both).abs() < 1e-9);
+        }
     }
 
     /// The energy of the moving axis is what the stops take up.

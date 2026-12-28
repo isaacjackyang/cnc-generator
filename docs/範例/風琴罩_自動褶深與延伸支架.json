@@ -1,0 +1,19 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 340,
+  "margin": 10,
+  "cover": {
+    "kind": "bellows",
+    "pitch_tail": 8,
+    "pitch_motor": 36,
+    "skin_tail": 0.25,
+    "skin_motor": 1.2,
+    "depth_tail": 0,
+    "depth_motor": 0,
+    "closed_tail": 120,
+    "closed_motor": 40,
+    "economy": true,
+    "extension_tail": null,
+    "extension_motor": 20
+  }
+}

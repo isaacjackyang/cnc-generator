@@ -5,6 +5,7 @@
 
 use crate::asm::*;
 use crate::catalog::*;
+pub use crate::cover::CoverDims;
 use crate::geom::*;
 use crate::params::*;
 use crate::parts;
@@ -15,11 +16,23 @@ type Done = Result<(), String>;
 /// Main dimensions, for the summary, the drawing and the calculation [mm].
 #[derive(Clone, Debug, Default)]
 pub struct Dims {
+    /// Travel available to the user and the full end plate gap minus the carriage.
+    pub usable_travel: f64,
+    pub mechanical_travel: f64,
+    /// Total travel reserved for the covers in addition to the two end allowances.
+    pub cover_extra: f64,
+    /// Working midpoint relative to the base center on the assembled axis (+X right).
+    pub travel_center: f64,
     pub base_length: f64,
     pub base_width: f64,
     pub base_height: f64,
+    /// Center distance between guides, or from the single guide to the screw.
     pub spacing: f64,
+    /// Screw center relative to the middle of the base, including the turn for a left motor.
+    pub screw_y: f64,
     pub carriage: [f64; 3],
+    /// Per-end way cover, if installed.
+    pub cover: Option<CoverDims>,
     /// Underside of the carriage and middle of the screw or pulley above the base.
     pub carriage_z: f64,
     pub drive_z: f64,
@@ -35,6 +48,10 @@ pub struct Dims {
     pub closed_belt: u32,
     /// Shaft coupling: outer diameter, length and rated torque [N·m]; 0 if there is none.
     pub coupler: [f64; 3],
+    /// One-piece motor mount with the automatic dimensions filled in, when fitted.
+    pub bracket: Option<MotorBracket>,
+    /// Selected M5 mounting screw length, excluding its head [mm].
+    pub mount_bolt: f64,
     /// Between the bearings of the screw, or between the supports of the shafts.
     pub free_length: f64,
     pub belt_length: f64,
@@ -46,6 +63,13 @@ pub struct Dims {
     /// Grid cells across one profile of the base, and number of profiles; 0 for a plate.
     pub cells: u32,
     pub profiles: usize,
+}
+
+impl Dims {
+    /// Width of the region for symmetric supports about the working midpoint.
+    pub(crate) fn centered_span(&self) -> f64 {
+        self.base_length - 2.0 * self.travel_center.abs()
+    }
 }
 
 /// A place below the base where something else is screwed to it: four screws at `c ± a` along the axis and `± b` across it.
@@ -135,6 +159,8 @@ struct Lay<'a> {
     fy: f64,
     block: Block,
     motor: MotorSize,
+    /// Lateral offset and both heights of the original motor plate screws.
+    standoffs: [f64; 3],
     /// Half of the base length.
     xe: f64,
     /// Inner side of the brackets of the switches.
@@ -273,9 +299,24 @@ impl Lay<'_> {
         Layer::SlotNut(self.s.base.series)
     }
 
+    /// Local screw coordinate before the final turn for a left motor.
+    fn screw_y(&self) -> f64 {
+        self.d.screw_y * self.k
+    }
+
+    /// A single guide is on the negative Y side in the construction frame.
+    fn guide_offset(&self) -> f64 {
+        self.d.spacing / self.s.guide_count() as f64 - self.screw_y()
+    }
+
+    fn guide_centers(&self) -> impl Iterator<Item = f64> + use<> {
+        let y = self.guide_offset();
+        [-y, y].into_iter().take(self.s.guide_count() as usize)
+    }
+
     fn guides(&mut self) -> Done {
         let (l, tol) = (self.d.base_length, self.a.tol);
-        let ys = [-0.5 * self.d.spacing, 0.5 * self.d.spacing];
+        let ys = self.guide_centers();
         match (self.s.guide.kind, self.s.guide.shaft_mount) {
             (GuideKind::Rail, _) => {
                 let r = rail(self.s.guide.rail);
@@ -347,7 +388,7 @@ impl Lay<'_> {
             GuideKind::Shaft if self.s.guide.shaft_mount == ShaftMount::Supported => zc - self.block.least,
             GuideKind::Shaft => 0.0,
         };
-        for y in [-0.5 * self.d.spacing, 0.5 * self.d.spacing] {
+        for y in self.guide_centers() {
             for x in (0..n).map(|i| if n == 1 { 0.0 } else { shift * (2.0 * i as f64 / (n - 1) as f64 - 1.0) }) {
                 match self.s.guide.kind {
                     GuideKind::Rail => {
@@ -476,6 +517,8 @@ impl Lay<'_> {
     /// Returns their screws, which are not yet in, and the area of each that touches the carriage.
     fn stops_of(&mut self, size: f64, long: f64, tap: f64) -> Result<Option<Vec<(Bolt, f64)>>, String> {
         let (r, st, tol) = (0.5 * size, self.s.stops.clone(), self.a.tol);
+        // Stand the stops off the end plates by exactly the space reserved for the covers.
+        let extras = self.d.cover.map_or([0.0; 2], |c| c.extra);
         let [lc, wc, tc] = self.d.carriage;
         let zc = self.d.carriage_z;
         let screws: &[Metric] = if size >= 30.0 { &[M6, M5, M4] } else if size >= 20.0 { &[M5, M4] } else { &[M4] };
@@ -491,14 +534,14 @@ impl Lay<'_> {
         };
         let whole = if round_one { std::f64::consts::PI * r * r } else { size * size };
         let mut chosen = Vec::new();
-        for (side, end) in [(-1.0, self.ends[0]), (1.0, self.ends[1])] {
-            let (face, front) = (side * self.xe, side * (self.xe - long));
+        for ((side, end), extra) in [(-1.0, self.ends[0]), (1.0, self.ends[1])].into_iter().zip(extras) {
+            let (face, front) = (side * (self.xe - extra), side * (self.xe - extra - long));
             // what the stop would touch: everything that is fixed there, and what moves ahead of the carriage
             let in_the_way: Vec<_> = boxes
                 .iter()
                 .filter(|(m, a, b)| {
                     let (near, far) = if side > 0.0 { (a.x, b.x) } else { (-b.x, -a.x) };
-                    if *m == Motion::Slide { far > 0.5 * lc + 0.05 } else { near < self.xe - 0.01 && far > self.xe - long - 0.5 }
+                    if *m == Motion::Slide { far > 0.5 * lc + 0.05 } else { near < self.xe - 0.01 && far > self.xe - extra - long - 0.5 }
                 })
                 .collect();
             let free = |y: f64, z: f64| in_the_way.iter().all(|(_, a, b)| y + r + 0.5 <= a.y || y - r - 0.5 >= b.y || z + r + 0.5 <= a.z || z - r - 0.5 >= b.z);
@@ -526,7 +569,8 @@ impl Lay<'_> {
                     let [a, t] = [size, long].map(|v| plain(v, 1));
                     let spec = if round_one { format!("{what} Ø{a}×{t}") } else { format!("{what} {a}×{a}×{t}") };
                     let stop = self.a.made(name, spec, look, body);
-                    let layers = [Layer::Clear(stop, V3::ZERO), Layer::Tap(end, tap)];
+                    let seat = if extra > 0.0 { Layer::StopPost(end, extra, size) } else { Layer::Tap(end, tap) };
+                    let layers = [Layer::Clear(stop, V3::ZERO), seat];
                     // the head stays below the face even if the stop is compressed as far as it may be
                     let deep = Head::Sunk(st.most() * long + 0.5);
                     let plan = screws.iter().find_map(|m| self.a.plan(*m, v3(front, y, z), V3::X * side, &layers, deep).map(|p| (p, 0.5 * m.low[0] + 0.4)));
@@ -556,8 +600,12 @@ impl Lay<'_> {
         if self.s.base.kind != BaseKind::Plate || !self.s.base.mounting_holes {
             return Ok(());
         }
-        let y = 0.5 * self.d.spacing - self.block.foot - 7.5;
-        let rows = if y > 9.0 { vec![-y, y] } else { vec![0.0] };
+        let y = self.guide_offset() - self.block.foot - 7.5;
+        let rows = if self.s.split_guide() {
+            // Leave the full width of the support clear, especially on an SBR guide.
+            let (lo, hi) = (-y, 0.5 * self.d.base_width - 8.0);
+            if hi - lo >= 15.0 { vec![lo, hi] } else { vec![0.5 * (lo + hi)] }
+        } else if y > 9.0 { vec![-y, y] } else { vec![0.0] };
         let x = self.xe - 22.0;
         let n = (2.0 * x / 200.0).ceil().max(1.0) as i32;
         let steps = [(round(0.5 * M6.head[0] + 0.5), M6.head[1] + 0.4), (round(0.5 * M6.clear), 0.0)];
@@ -588,7 +636,7 @@ impl Lay<'_> {
         let mut out = Vec::new();
         let (m, layer) = self.seat();
         for pad in pads {
-            let c = self.k * pad.c;
+            let c = self.k * (pad.c + self.d.travel_center);
             let mut across: Vec<f64> = if self.s.base.kind == BaseKind::Plate {
                 (0..).map(|i| pad.b[1] - 2.5 * i as f64).take_while(|b| *b >= pad.b[0]).collect()
             } else {
@@ -857,6 +905,7 @@ impl Lay<'_> {
         let tol = self.a.tol;
         let s = screw(self.s.drive.screw);
         let (b, zc, xe) = (s.bearing, self.d.drive_z, self.xe);
+        let yc = self.screw_y();
         let (r, w) = (0.5 * b.outer, b.width);
         let (lock, lock_d, lock_w) = s.lock;
         // the nut in its housing below the carriage
@@ -866,9 +915,9 @@ impl Lay<'_> {
         let x0 = -0.5 * (lh + thick);
         let low = zc - 0.5 * s.flange[1];
         self.a.motion = Motion::Slide;
-        let housing = self.a.block("螺帽座", PLATE, V3::X, v3(x0, -hm, low), v3(x0 + lh, hm, under), 0.0)?;
-        self.a.drill(housing, v3(x0 + lh, 0.0, zc), -V3::X, &[(round(0.5 * s.body + 0.1), 0.0)], true)?;
-        let at = Frame::new(v3(x0 + lh + thick, 0.0, zc), -V3::X, V3::Y);
+        let housing = self.a.block("螺帽座", PLATE, V3::X, v3(x0, yc - hm, low), v3(x0 + lh, yc + hm, under), 0.0)?;
+        self.a.drill(housing, v3(x0 + lh, yc, zc), -V3::X, &[(round(0.5 * s.body + 0.1), 0.0)], true)?;
+        let at = Frame::new(v3(x0 + lh + thick, yc, zc), -V3::X, V3::Y);
         self.a.bought(if s.ball { "滾珠螺帽" } else { "梯形螺帽" }, s.name, if s.ball { STEEL } else if s.bronze { BRONZE } else { BRASS }, &at, || parts::screw_nut(&s, tol))?;
         for a in s.angles {
             let p = at.point(V3::X.rot_z(a.to_radians()) * (0.5 * s.circle));
@@ -881,7 +930,7 @@ impl Lay<'_> {
             let mut points = Vec::new();
             for a in 0..12 {
                 for y in 0..24 {
-                    points.push(v3(x0 + 0.5 * lh + i * (0.5 * lh - 4.0 - a as f64 * 0.75), k * (hm - 3.0 - 0.5 * y as f64), top));
+                    points.push(v3(x0 + 0.5 * lh + i * (0.5 * lh - 4.0 - a as f64 * 0.75), yc + k * (hm - 3.0 - 0.5 * y as f64), top));
                 }
             }
             let points: Vec<V3> = points.into_iter().filter(|p| (p.x - x0 - 0.5 * lh) * i > 3.5).collect();
@@ -898,14 +947,14 @@ impl Lay<'_> {
         // bearings
         let [left, right] = self.ends;
         let lip = r - 2.0;
-        self.a.drill(right, v3(xe, 0.0, zc), V3::X, &[(round(r), 2.0 * w), (round(lip), 0.0)], true)?;
-        self.a.drill(left, v3(-xe, 0.0, zc), -V3::X, &[(round(r), w), (round(lip), 0.0)], true)?;
+        self.a.drill(right, v3(xe, yc, zc), V3::X, &[(round(r), 2.0 * w), (round(lip), 0.0)], true)?;
+        self.a.drill(left, v3(-xe, yc, zc), -V3::X, &[(round(r), w), (round(lip), 0.0)], true)?;
         for x in [xe, xe + w, -xe - w] {
-            self.a.bought("軸承", b.name, STEEL, &Frame::new(v3(x, 0.0, zc), V3::X, V3::Y), || parts::ring(b.d, b.outer, w, tol))?;
+            self.a.bought("軸承", b.name, STEEL, &Frame::new(v3(x, yc, zc), V3::X, V3::Y), || parts::ring(b.d, b.outer, w, tol))?;
         }
-        let keeper = self.a.block("軸承壓板", PLATE, V3::X, v3(xe - 3.0, -r - 8.0, zc - r - 1.0), v3(xe, r + 8.0, zc + r + 1.0), 4.0)?;
-        self.a.drill(keeper, v3(xe - 3.0, 0.0, zc), V3::X, &[(round(r - 1.75), 0.0)], true)?;
-        for y in [-r - 4.5, r + 4.5] {
+        let keeper = self.a.block("軸承壓板", PLATE, V3::X, v3(xe - 3.0, yc - r - 8.0, zc - r - 1.0), v3(xe, yc + r + 8.0, zc + r + 1.0), 4.0)?;
+        self.a.drill(keeper, v3(xe - 3.0, yc, zc), V3::X, &[(round(r - 1.75), 0.0)], true)?;
+        for y in [yc - r - 4.5, yc + r + 4.5] {
             self.a.bolt(M3, v3(xe - 3.0, y, zc), V3::X, &[Layer::Clear(keeper, V3::ZERO), Layer::Tap(right, 8.0)], Head::LowProud)?;
         }
         let per_mm = -std::f64::consts::TAU / s.lead;
@@ -914,12 +963,12 @@ impl Lay<'_> {
             xe + 2.0 * w + lock_w + 1.0
         } else if self.s.motor.coupling == Coupling::Direct { self.screw_direct(&s, per_mm)? } else { self.screw_fold(&s, per_mm)? };
         self.a.motion = Motion::Spin(per_mm);
-        let ring = Frame::new(v3(xe + 2.0 * w, 0.0, zc), V3::X, V3::Y);
+        let ring = Frame::new(v3(xe + 2.0 * w, yc, zc), V3::X, V3::Y);
         self.a.bought(if s.turned() { "軸承鎖緊螺帽" } else { "軸固定環" }, lock, BLACK_STEEL, &ring, || parts::ring(b.d, lock_d, lock_w, tol))?;
         // the screw ends behind its bearing, or carries a pulley outside of the end plate
         let mut start = -xe - w - 1.0;
         if let Some(q) = self.port.filter(|q| q.link == Link::Belt) {
-            let out = v3(-xe - self.d.end_thickness, 0.0, zc);
+            let out = v3(-xe - self.d.end_thickness, yc, zc);
             let bore = if s.turned() { s.journal } else { s.d };
             start = out.x - self.link_pulley(q, out, -V3::X, V3::Y, bore, V3::X * per_mm)?;
             let side = if q.towards.z.abs() > 0.5 { V3::Y * self.k } else { V3::Z };
@@ -930,13 +979,13 @@ impl Lay<'_> {
             let after = xe + 2.0 * w + lock_w;
             vec![(s.journal, 1.0 - xe - start), (s.d, 2.0 * xe - 1.0), (s.journal, after - xe), (s.stub, end - after)]
         } else {
-            let inner = Frame::new(v3(xe - lock_w, 0.0, zc), V3::X, V3::Y);
+            let inner = Frame::new(v3(xe - lock_w, yc, zc), V3::X, V3::Y);
             self.a.bought("軸固定環", lock, BLACK_STEEL, &inner, || parts::ring(b.d, lock_d, lock_w, tol))?;
             vec![(s.d, end - start)]
         };
         let name = if s.ball { "滾珠螺桿" } else { "梯形螺桿" };
         let spec = format!("{} L={}{}", s.name, plain(end - start, 1), if s.turned() { " 兩端加工" } else { "" });
-        self.a.bought(name, &spec, BRIGHT, &Frame::new(v3(start, 0.0, zc), V3::X, V3::Y), || parts::turned(&steps, [None, None], tol))?;
+        self.a.bought(name, &spec, BRIGHT, &Frame::new(v3(start, yc, zc), V3::X, V3::Y), || parts::turned(&steps, [None, None], tol))?;
         self.a.motion = Motion::Fixed;
         self.d.free_length = 2.0 * xe + w;
         Ok(())
@@ -944,6 +993,7 @@ impl Lay<'_> {
 
     /// Bought units on the outside of the end plates hold the ends of the screw.
     fn screw_units(&mut self, s: &Screw, fixed: &FixedUnit, free: &FreeUnit) -> Done {
+        let yc = self.screw_y();
         let (tol, zc, te) = (self.a.tol, self.d.drive_z, self.d.end_thickness);
         let [left, right] = self.ends;
         let per_mm = -std::f64::consts::TAU / s.lead;
@@ -952,13 +1002,13 @@ impl Lay<'_> {
             [(1.0, right, &fixed.flange, fixed.journal[0], None, "螺桿支撐座（固定側）", fixed.name), (-1.0, left, &free.flange, free.journal[0], Some(recess), "螺桿支撐座（支撐側）", free.name)]
         {
             let (x, dir) = (side * (self.xe + te), V3::X * -side);
-            self.a.drill(plate, v3(x, 0.0, zc), dir, &[(round(0.5 * f.pilot[0]), 0.0)], true)?;
+            self.a.drill(plate, v3(x, yc, zc), dir, &[(round(0.5 * f.pilot[0]), 0.0)], true)?;
             let front = x + side * f.thick;
-            self.a.bought(name, spec, BLACK_STEEL, &Frame::new(v3(front, 0.0, zc), dir, V3::Y), || parts::flange_unit(f, bore, recess, tol))?;
+            self.a.bought(name, spec, BLACK_STEEL, &Frame::new(v3(front, yc, zc), dir, V3::Y), || parts::flange_unit(f, bore, recess, tol))?;
             let away = 0.5 * f.circle * std::f64::consts::FRAC_1_SQRT_2;
             for (y, z) in [(away, away), (-away, away), (-away, -away), (away, -away)] {
                 let layers = [Layer::Own(f.thick - f.head[1]), Layer::Tap(plate, (2.5 * f.screw.d).min(te - 2.0))];
-                self.a.bolt(f.screw, v3(front - side * f.head[1], y, zc + z), dir, &layers, Head::Proud)?;
+                self.a.bolt(f.screw, v3(front - side * f.head[1], yc + y, zc + z), dir, &layers, Head::Proud)?;
             }
         }
         // shoulders of the screw, front of the flange at the free end
@@ -967,11 +1017,11 @@ impl Lay<'_> {
         let x0 = front + free.bearing[1];
         let nut = self.xe + te + fixed.flange.thick;
         self.a.motion = Motion::Spin(per_mm);
-        self.a.bought("支撐座鎖緊螺帽", &format!("{}（含在 {} 內）", fixed.thread.0, fixed.name), BLACK_STEEL, &Frame::new(v3(nut, 0.0, zc), V3::X, V3::Y), || {
+        self.a.bought("支撐座鎖緊螺帽", &format!("{}（含在 {} 內）", fixed.thread.0, fixed.name), BLACK_STEEL, &Frame::new(v3(nut, yc, zc), V3::X, V3::Y), || {
             parts::ring(fixed.journal[0], fixed.nut[0], fixed.nut[1], tol)
         })?;
         let [thick, high] = free.ring;
-        self.a.bought("C 形扣環", &format!("軸用 {}（含在 {} 內）", free.journal[0], free.name), STEEL, &Frame::new(v3(front - thick, 0.0, zc), V3::X, V3::Y), || {
+        self.a.bought("C 形扣環", &format!("軸用 {}（含在 {} 內）", free.journal[0], free.name), STEEL, &Frame::new(v3(front - thick, yc, zc), V3::X, V3::Y), || {
             parts::ring(free.groove[0], free.groove[0] + 2.0 * high, thick, tol)
         })?;
         self.a.motion = Motion::Fixed;
@@ -986,7 +1036,7 @@ impl Lay<'_> {
         let mut start = x0 - free.journal[1];
         if let Some(q) = self.port.filter(|q| q.link == Link::Belt) {
             let lift = free.flange.thick + free.groove[1] + 0.5;
-            let o = v3(-self.xe - te, 0.0, zc);
+            let o = v3(-self.xe - te, yc, zc);
             let out = o - V3::X * lift;
             start = out.x - self.link_pulley(q, out, -V3::X, V3::Y, free.journal[0], V3::X * per_mm)?;
             let side = if q.towards.z.abs() > 0.5 { V3::Y * self.k } else { V3::Z };
@@ -1017,7 +1067,7 @@ impl Lay<'_> {
         );
         self.a.motion = Motion::Spin(per_mm);
         let name = if s.ball { "滾珠螺桿" } else { "梯形螺桿" };
-        self.a.bought(name, &spec, BRIGHT, &Frame::new(v3(start, 0.0, zc), V3::X, V3::Y), || parts::turned(&steps, [None, None], tol))?;
+        self.a.bought(name, &spec, BRIGHT, &Frame::new(v3(start, yc, zc), V3::X, V3::Y), || parts::turned(&steps, [None, None], tol))?;
         self.a.motion = Motion::Fixed;
         self.d.free_length = x1 - front - 0.5 * free.bearing[1];
         if !fixed.usual.contains(&(s.d as u32)) {
@@ -1097,6 +1147,62 @@ impl Lay<'_> {
         Ok(())
     }
 
+    /// The cavity stays the same size when the user changes the outside of the walls.
+    fn mount_half(&self) -> f64 {
+        let ys = self.standoffs[0];
+        match self.d.bracket {
+            Some(b) => b.outer(ys) + b.foot()[1],
+            None => ys + 7.0,
+        }
+    }
+
+    /// The web, walls and optional mounting feet form a single machined piece.
+    fn motor_bracket(&mut self, f: &Inline, face: f64, mut b: MotorBracket, height: [f64; 2], diameter: f64) -> Result<usize, String> {
+        let outer = b.outer(self.standoffs[0]);
+        let inner = outer - b.wall;
+        let [foot, extension] = b.foot();
+        // Leave a flat seat for the counterbores and at least 0.5 mm radial clearance around the coupler.
+        let seats = 0.5 * (self.motor.holes + self.motor.screw.low[0]) + 1.0;
+        let r = (inner - seats.max(0.5 * diameter + 0.5) + 1e-9).floor().min(3.0);
+        if r < 1.0 {
+            return Err(format!("一體式馬達座裝不下 Ø{diameter} 的聯軸器，請將外徑減至 {} mm 以下 (coupler too large for one-piece motor mount)", plain(2.0 * (inner - 1.5), 1)));
+        }
+        // A flange occupies the first part of the wall but frees the space between the long through bolts.
+        let span = face - b.web - foot;
+        let [bottom, top] = if b.flange { height } else { f.ts };
+        let available_height = top - bottom;
+        let opening = |name: &str, requested: f64, auto: f64, room: f64| {
+            let max = ((room - 8.0) * 100.0 + 1e-7).floor() / 100.0;
+            let min = *limits::BRACKET_WINDOW.start();
+            if max < min {
+                return Err(format!("一體式馬達座的{name}空間不足，請減少馬達端厚度或加長聯軸器 (not enough room for the access window)"));
+            }
+            if requested > max {
+                return Err(format!("一體式馬達座的{name} {} mm 太大，這組尺寸最多 {} mm。請縮小或改用自動 (access window exceeds available space)", plain(requested, 2), plain(max, 2)));
+            }
+            Ok(if requested == 0.0 { auto.clamp(min, max) } else { requested })
+        };
+        b.window_width = opening("開窗寬度", b.window_width, span - 10.0, span)?;
+        b.window_height = opening("開窗高度", b.window_height, if b.flange { 0.5 * available_height } else { available_height - 12.0 }, available_height)?;
+        self.d.bracket = Some(b);
+        // The profile is symmetric about the shaft, so rotating it to w also covers the opposite motor face.
+        let plane = across(f.t);
+        let project = |p: V3| v2(p.dot(plane.x), p.dot(plane.y));
+        let path = parts::motor_mount_path(face, inner, r, b).rotated(project(f.w).angle()).moved(project(f.o));
+        let body = Body::new(f.t, path, vec![], height.map(|h| f.o.dot(f.t) + h), self.a.tol)?;
+        let size = [face, 2.0 * (outer + extension), height[1] - height[0]].map(|x| plain(x, 2)).join("×");
+        let spec = format!("{} {size}，{}", stock(self.a.stock).name, b.description());
+        let part = self.a.made("一體式馬達座", spec, PLATE, body);
+
+        let center = f.o + f.w * (foot + 0.5 * span) + f.t * (0.5 * (bottom + top));
+        let r = (0.4 * b.window_width.min(b.window_height)).min(4.0);
+        let window = Bore { r, half: f.w * (0.5 * b.window_width - r), wide: f.t * (0.5 * b.window_height - r) };
+        for side in [f.v, -f.v] {
+            self.a.drill(part, center + side * outer, -side, &[(window, 0.0)], true)?;
+        }
+        Ok(part)
+    }
+
     /// Motor in line behind a coupler. Returns how far the shaft reaches beyond the mounting face.
     fn inline(&mut self, f: &Inline) -> Result<f64, String> {
         let tol = self.a.tol;
@@ -1123,7 +1229,12 @@ impl Lay<'_> {
             let least = plain(1.3 * bore + c.gap, 1);
             return Err(format!("聯軸器長度 {} mm 太短，夾不住 Ø{bore} 的軸，至少要 {least} mm (motor.coupler.length must be at least {least} mm)", c.l));
         }
-        let tp = if self.motor.size < 57.0 { 8.0 } else { 10.0 };
+        let tp = self.d.bracket.map_or_else(|| motor_web(self.motor), |b| b.web);
+        let flanged = self.d.bracket.is_some_and(|b| b.flange);
+        let min_web = self.motor.screw.low[1] + 0.3 + 2.5;
+        if tp < min_web - 1e-9 {
+            return Err(format!("馬達端厚度不足，這顆馬達的螺絲沉孔至少需要 {} mm (motor.bracket.web is too thin)", plain(min_web, 1)));
+        }
         // a coupler that does not fit into the opening of the motor plate stays in front of it
         let free = if c.d + 1.0 > pilot[0] { shaft[1] - tp - 1.0 } else { shaft[1] - pilot[1] - 0.5 };
         // the motor moves out a little if that is needed for screws of a usual length
@@ -1132,22 +1243,39 @@ impl Lay<'_> {
             let grip = f.start + c.l - held + shaft[1];
             LENGTHS.iter().any(|l| (grip + 0.9 * M5.d..=grip + f.thick - 1.5).contains(l))
         };
-        let held = (0..=20).map(|i| most - 0.5 * i as f64).filter(|h| *h >= 0.65 * shaft[0]).find(|h| fits(*h)).unwrap_or(most);
+        let held = if flanged { most } else { (0..=20).map(|i| most - 0.5 * i as f64).filter(|h| *h >= 0.65 * shaft[0]).find(|h| fits(*h)).unwrap_or(most) };
+        if held < 0.65 * shaft[0] && self.d.bracket.is_some() && self.s.motor.bracket.web > 0.0 && c.d + 1.0 > pilot[0] {
+            let limit = shaft[1] - 1.0 - 0.65 * shaft[0];
+            return Err(format!("馬達端太厚，馬達軸伸入聯軸器的長度不足。請將馬達端厚度減至 {} mm 以下 (motor.bracket.web is too thick)", plain((limit * 100.0).floor() / 100.0, 2)));
+        }
         if held < 0.65 * shaft[0] {
             self.note(format!("馬達軸只插入聯軸器 {} mm，建議用較小的聯軸器或長軸馬達 (the motor shaft reaches only {} mm into the coupler)", plain(held, 1), plain(held, 1)));
         }
         let face = f.start + c.l - held + shaft[1];
-        let (ys, [ta, tb]) = (self.standoffs()[0], f.ts);
+        let (ys, [ta, tb]) = (self.standoffs[0], f.ts);
         let corner = |a: f64, t: f64, w: f64| f.o + f.v * a + f.t * t + f.w * w;
-        let (p, r) = (corner(-ys - 7.0, (ta - 7.0).min(-h - 1.0), face - tp), corner(ys + 7.0, (tb + 7.0).max(h + 1.0), face));
-        let plate = self.a.block("馬達板", PLATE, f.w, p, r, 4.0)?;
-        self.mount_motor(plate, tp, Frame::new(f.o + f.w * face, -f.w, f.v), V3::ZERO)?;
         let length = face - tp;
-        for (y, z) in [(ys, ta), (-ys, ta), (-ys, tb), (ys, tb)] {
-            let layers = [Layer::Clear(plate, V3::ZERO), Layer::Own(length), Layer::Tap(f.mount, f.thick - 1.5)];
-            self.a.bolt(M5, corner(y, z, face), -f.w, &layers, Head::Proud)?;
-            let at = Frame::new(corner(y, z, 0.0), f.w, f.v);
-            self.a.bought("鋁間隔柱", &format!("Ø12×{} 孔 5.5", plain(length, 1)), SILVER, &at, || parts::ring(M5.clear, 12.0, length, tol))?;
+        let height = [(ta - 7.0).min(-h - 1.0), (tb + 7.0).max(h + 1.0)];
+        let plate = match self.d.bracket {
+            None => self.a.block("馬達板", PLATE, f.w, corner(-ys - 7.0, height[0], length), corner(ys + 7.0, height[1], face), 4.0)?,
+            Some(b) => self.motor_bracket(f, face, b, height, c.d)?,
+        };
+        self.mount_motor(plate, tp, Frame::new(f.o + f.w * face, -f.w, f.v), V3::ZERO)?;
+        let mut layers = vec![Layer::Clear(plate, V3::ZERO)];
+        if self.s.motor.mount == MotorMount::Spacers {
+            layers.push(Layer::Own(length));
+        }
+        layers.push(Layer::Tap(f.mount, f.thick - 1.5));
+        let (fix_y, fix_w) = match self.d.bracket {
+            Some(b) if b.flange => (b.flange_center(ys), b.foot()[0]),
+            _ => (ys, face),
+        };
+        for (y, z) in [(fix_y, ta), (-fix_y, ta), (-fix_y, tb), (fix_y, tb)] {
+            self.d.mount_bolt = self.a.bolt_with_length(M5, corner(y, z, fix_w), -f.w, &layers, Head::Proud)?;
+            if self.s.motor.mount == MotorMount::Spacers {
+                let at = Frame::new(corner(y, z, 0.0), f.w, f.v);
+                self.a.bought("鋁間隔柱", &format!("Ø12×{} 孔 5.5", plain(length, 1)), SILVER, &at, || parts::ring(M5.clear, 12.0, length, tol))?;
+            }
         }
         // the coupler
         self.a.motion = Motion::Spin(f.spin);
@@ -1164,19 +1292,11 @@ impl Lay<'_> {
             Some((u, _)) => ((u.flange.thick + u.nut[1]).max(u.journal[1] - u.flange.pilot[1]) + 1.0, u.stub[0]),
             None => ((2.0 * s.bearing.width + s.lock.2 - te).max(0.0) + 2.0, s.stub),
         };
-        let o = v3(x, 0.0, self.d.drive_z);
-        let [_, za, zb] = self.standoffs();
+        let o = v3(x, self.screw_y(), self.d.drive_z);
+        let [_, za, zb] = self.standoffs;
         let ts = [za - o.z, zb - o.z];
         let f = Inline { mount: self.ends[1], thick: te, o, w: V3::X, v: V3::Y, t: V3::Z, ts, start, bore, spin: per_mm };
         Ok(x + self.inline(&f)?)
-    }
-
-    /// Spacers of the motor plate: distance to the middle and both heights.
-    fn standoffs(&self) -> [f64; 3] {
-        let (zc, h) = (self.d.drive_z, 0.5 * self.motor.size);
-        // beside the flange of a support unit
-        let flange = self.s.drive.units().map_or(0.0, |u| 0.5 * u.0.flange.square + 7.0);
-        [(h + 6.5).max(flange), (zc - 0.6 * h).max(self.low() + 7.0), zc + 0.6 * h]
     }
 
     /// How far everything reaches out at one side of the carriage.
@@ -1184,7 +1304,8 @@ impl Lay<'_> {
         let l = &self.s.limits;
         let any = [l.left, l.right].iter().any(|s| s.enabled && self.face(s.face) == fy);
         let switch = if l.kind == SwitchKind::Microswitch { 14.0 } else { 15.5 };
-        let ends = self.end_half();
+        let [a, b] = self.end_bounds(true);
+        let ends = if fy > 0.0 { b } else { -a };
         (0.5 * self.d.carriage[1]).max(0.5 * self.d.base_width).max(ends).max(if any { self.y1 + switch } else { 0.0 })
     }
 
@@ -1196,10 +1317,10 @@ impl Lay<'_> {
         let (zc, te, h) = (self.d.drive_z, self.d.end_thickness, 0.5 * self.motor.size);
         let r = 0.5 * s.bearing.outer;
         let (u, least) = match self.s.motor.offset {
-            Offset::Beside => (V3::Y * self.fy, self.side_extent(self.fy) + h + 2.0),
+            Offset::Beside => (V3::Y * self.fy, self.side_extent(self.fy) - self.fy * self.screw_y() + h + 2.0),
             Offset::Below => (-V3::Z, zc + self.d.base_height + h + 2.0),
         };
-        let o = v3(self.xe + te, 0.0, zc);
+        let o = v3(self.xe + te, self.screw_y(), zc);
         if let Some((unit, _)) = self.s.drive.units() {
             // on spacers above the flange; the thread and the nut end inside of the plate
             let lift = (unit.flange.thick + 1.0).max(unit.journal[1] - unit.flange.pilot[1] - self.fold_plate());
@@ -1233,17 +1354,41 @@ impl Lay<'_> {
     /// Top of the side plates with the bearings of the pulley shaft.
     fn cheek_top(&self, b: &Belt) -> f64 {
         let top = self.d.drive_z + 0.5 * b.shaft.outer + 9.0;
-        if self.s.motor.coupling == Coupling::Direct { top.max(self.standoffs()[2] + 7.0) } else { top }
+        if self.s.motor.coupling == Coupling::Direct { top.max(self.standoffs[2] + 7.0) } else { top }
     }
 
-    /// Half of the width and the top of the end plates.
+    /// Each end plate may extend past the base to support the offset screw or motor.
+    fn end_bounds(&self, motor_end: bool) -> [f64; 2] {
+        if !self.s.split_guide() {
+            let half = self.end_half();
+            return [-half, half];
+        }
+        let base = 0.5 * self.d.base_width;
+        let yc = self.screw_y();
+        let guide = if self.s.guide.active_mount() == Some(ShaftMount::Ends) {
+            self.guide_offset() + 0.5 * self.s.guide.shaft_diameter + 7.0
+        } else {
+            0.0
+        };
+        let mut reach = if let Some((fixed, free)) = self.s.drive.units() {
+            let flange = if motor_end { fixed.flange } else { free.flange };
+            0.5 * flange.square + if motor_end && self.s.motor.coupling != Coupling::Direct { 13.0 } else { 1.0 }
+        } else {
+            0.5 * screw(self.s.drive.screw).bearing.outer + if motor_end { 8.5 } else { 3.0 }
+        };
+        if motor_end && self.has_motor() && self.s.motor.coupling == Coupling::Direct {
+            reach = reach.max(self.mount_half());
+        }
+        [(-base.max(guide)).min(yc - reach), base.max(yc + reach)]
+    }
+
     fn end_half(&self) -> f64 {
         let mut half = 0.5 * self.d.base_width;
         if self.s.guide.kind == GuideKind::Shaft && self.s.guide.shaft_mount == ShaftMount::Ends {
-            half = half.max(0.5 * self.d.spacing + 0.5 * self.s.guide.shaft_diameter + 7.0);
+            half = half.max(self.guide_offset() + 0.5 * self.s.guide.shaft_diameter + 7.0);
         }
         if self.s.drive.kind == DriveKind::Screw && self.s.motor.coupling == Coupling::Direct {
-            half = half.max(self.standoffs()[0] + 7.0);
+            half = half.max(self.mount_half());
         }
         if let Some((u, _)) = self.s.drive.units() {
             // the flange, and the spacers of an offset motor beside it
@@ -1266,7 +1411,7 @@ impl Lay<'_> {
                 None => zc + 0.5 * screw(self.s.drive.screw).bearing.outer + 8.0,
             });
             if self.s.motor.coupling == Coupling::Direct {
-                top = top.max(self.standoffs()[2] + 7.0);
+                top = top.max(self.standoffs[2] + 7.0);
             }
             return top;
         }
@@ -1287,9 +1432,10 @@ impl Lay<'_> {
     }
 
     fn end_plates(&mut self) -> Done {
-        let (half, top, low, te) = (self.end_half(), self.plate_top(), self.low(), self.d.end_thickness);
+        let (top, low, te) = (self.plate_top(), self.low(), self.d.end_thickness);
         for (i, side) in [-1.0, 1.0].into_iter().enumerate() {
-            let (mut p, mut q) = (v3(side * self.xe, -half, low), v3(side * (self.xe + te), half, top));
+            let [a, b] = self.end_bounds(i == 1);
+            let (mut p, mut q) = (v3(side * self.xe, a, low), v3(side * (self.xe + te), b, top));
             if let Some(l) = self.port.filter(|l| i == 0 && !l.motor && l.link == Link::Belt && self.s.drive.kind == DriveKind::Screw) {
                 // room for the idler of the long belt, on the way to the other axis
                 let keep = self.s.drive.units().map_or(0.0, |u| 0.5 * u.1.flange.square + 1.0);
@@ -1297,10 +1443,12 @@ impl Lay<'_> {
                 let y = l.towards.y * self.k;
                 if l.towards.z < -0.5 {
                     p.z = p.z.min(self.d.drive_z - more);
+                } else if l.towards.z > 0.5 {
+                    q.z = q.z.max(self.d.drive_z + more);
                 } else if y > 0.5 {
-                    q.y = q.y.max(more);
+                    q.y = q.y.max(self.screw_y() + more);
                 } else if y < -0.5 {
-                    p.y = p.y.min(-more);
+                    p.y = p.y.min(self.screw_y() - more);
                 }
             }
             let name = if side > 0.0 { "馬達端板" } else { "尾端板" };
@@ -1384,11 +1532,11 @@ impl Lay<'_> {
             let mut behind = (rk + 9.0).max(rf + 2.0);
             let mut before = behind;
             let mut gearing = None;
-            let [ys, za, zb] = self.standoffs();
+            let [_, za, zb] = self.standoffs;
             // a horizontal belt has as much room on one side as on the other
             let ts = if flat { [-0.6 * h, 0.6 * h] } else { [za - zc, zb - zc] };
             if coupled {
-                behind = behind.max(ys + 7.0);
+                behind = behind.max(self.mount_half());
                 before = behind;
             } else {
                 let g2 = self.gearing(if below { h + 2.0 - low } else { behind + h + 2.0 }, k.d)?;
@@ -1439,10 +1587,10 @@ impl Lay<'_> {
             let omega = t.cross(V3::X) * (1.0 / rp);
             let mut first = 2.0;
             if let Some(q) = link.filter(|q| q.link == Link::Belt) {
-                let clear = self.standoffs()[0] - 7.0;
+                let clear = self.standoffs[0] - 7.0;
                 let rf = parts::pulley_radii(&q.belt, q.teeth)[1];
                 if q.motor && rf > clear {
-                    return Err(format!("長皮帶的帶輪太大，會碰到馬達的隔柱（半徑 {} mm，最多 {} mm）；請減少連動帶輪的齒數或換小一點的皮帶 (link_teeth is too large)", plain(rf, 1), plain(clear, 1)));
+                    return Err(format!("長皮帶的帶輪太大，會碰到馬達座（半徑 {} mm，最多 {} mm）。請減少連動帶輪的齒數或換小一點的皮帶 (link_teeth is too large)", plain(rf, 1), plain(clear, 1)));
                 }
                 first = 1.0 + self.link_pulley(q, o, w, V3::X, k.d, omega)?;
                 self.tighten = Some(Tighten { mount: cheeks[1], o, w, side: V3::X, lift: 0.0, keep: 0.0 });
@@ -1586,7 +1734,8 @@ impl Lay<'_> {
         let zh = zb - parts::SWITCH_TOP - 0.2;
         let zm = if self.s.base.kind == BaseKind::Plate { 0.5 * self.low() } else { -0.5 * profile(self.s.base.series).grid };
         let zlow = (zm - 5.5).max(self.low() + 0.5);
-        let xr = 0.5 * self.s.travel + l.overtravel + 0.5 * ld - 8.0;
+        let xr = 0.5 * self.d.usable_travel + l.overtravel + 0.5 * ld - 8.0;
+        let center = self.k * self.d.travel_center;
         let small = l.kind == SwitchKind::Microswitch;
         let base_of = |a: &Lay, fy: f64| if a.bases.len() == 1 || fy < 0.0 { a.bases[0] } else { a.bases[1] };
         for (i, (s, sx, zh_name)) in sides.iter().enumerate() {
@@ -1598,9 +1747,10 @@ impl Lay<'_> {
             let shared = other.enabled && other.face == s.face;
             // the screws of the bracket go to the middle of the axis if there is room, else to its end
             let place = [-sx, *sx].into_iter().find_map(|d| {
-                let x = if small { xr * sx + parts::SWITCH_ROLLER * d } else { xr * sx };
+                let x = center + xr * sx + if small { parts::SWITCH_ROLLER * d } else { 0.0 };
                 let ends = [x - 11.0 * d, x + 40.5 * d].map(|v| v * sx);
-                (ends[0].max(ends[1]) <= self.xe - 0.5 && (!shared || ends[0].min(ends[1]) >= 0.5)).then_some((x, d))
+                (ends[0].max(ends[1]) <= self.xe - 0.5 && ends[0].min(ends[1]) >= -self.xe + 0.5
+                    && (!shared || ends[0].min(ends[1]) >= center * sx + 0.5)).then_some((x, d))
             });
             let (x, d) = place.ok_or_else(|| {
                 format!(
@@ -1631,12 +1781,22 @@ impl Lay<'_> {
                 Layer::Clear(bracket, V3::X * if nut > 20.0 { 2.0 } else { 3.0 }),
                 if self.s.base.kind == BaseKind::Plate { Layer::Tap(base_of(self, fy), 9.0) } else { Layer::SlotNut(self.s.base.series) },
             ];
-            for from in if nut > 20.0 { [11.5, 34.0] } else if nut > 14.0 { [12.5, 33.0] } else { [17.5, 32.5] } {
+            let head = if thick > 7.5 { Head::Flush } else { Head::LowProud };
+            let mut centers = if nut > 20.0 { [11.5, 34.0] } else if nut > 14.0 { [12.5, 33.0] } else { [17.5, 32.5] };
+            // An asymmetric stroke can put an SBR foot screw under a switch
+            // mounting hole. Try translating the slot pair on the plate before
+            // drilling either hole, keeping the roller and slot spacing fixed.
+            if self.s.base.kind == BaseKind::Plate {
+                let fits = |from: f64| self.a.plan(M4, v3(x + from * d, c, zm), V3::Y * -fy, &layers, head).is_some();
+                if let Some(pair) = (0..=8).map(|shift| centers.map(|from| from - shift as f64)).find(|pair| pair.iter().copied().all(fits)) {
+                    centers = pair;
+                }
+            }
+            for from in centers {
                 // the longest nuts may only move apart
                 let out = if from < 20.0 { -d } else { d };
                 let moves = if nut > 20.0 { [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 2.5].map(|v| v * out) } else { [0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0] };
                 let points = moves.map(|v| v3(x + from * d + v, c, zm));
-                let head = if thick > 7.5 { Head::Flush } else { Head::LowProud };
                 // the slot stays where it is in the bracket, so that it is the first point that has to fit
                 if self.a.bolt_first(M4, &points[..1], V3::Y * -fy, &layers, head)?.is_none() {
                     self.a.bolt_first(M4, &points[1..], V3::Y * -fy, &layers, head)?.ok_or("極限開關座鎖不到底座側面 (no room for the screws of a limit switch bracket)")?;
@@ -1686,7 +1846,13 @@ pub(crate) fn put_coupler(a: &mut Asm, kind: CouplerKind, c: &CouplerSize, d: [f
             a.bought(&name, &spec, SILVER, &at(0.0, f.z, f.x), || parts::coupler_hub(c.d, hub, d[0], [bore, jaws], tol))?;
             // the jaws of the second hub stand between those of the first one
             let half = inner.clone() + &format!(" 孔 {}", d[1]);
-            a.bought("聯軸器輪轂", &half, SILVER, &at(c.l, -f.z, -f.x), || parts::coupler_hub(c.d, hub, d[1], [bore, jaws], tol))?;
+            // Its local Z points back toward the first hub. Reverse the
+            // local rate so both halves and the spider rotate together.
+            let drive = a.motion;
+            if let Motion::Spin(rate) = drive { a.motion = Motion::Spin(-rate); }
+            let second = a.bought("聯軸器輪轂", &half, SILVER, &at(c.l, -f.z, -f.x), || parts::coupler_hub(c.d, hub, d[1], [bore, jaws], tol));
+            a.motion = drive;
+            second?;
             if kind == CouplerKind::Jaw {
                 a.bought("聯軸器梅花墊", &inner, SPIDER, &at(hub + c.s, f.z, f.x), || parts::coupler_spider(c.d, bore, c.gap - 2.0 * c.s, tol))?;
             } else {
@@ -1711,6 +1877,21 @@ pub fn chosen_motor(s: &AxisSpec) -> Result<MotorSize, String> {
 /// Thickness of the plates that hold the idler, and of the belt clamp beside a horizontal belt.
 const IDLER_CHEEK: f64 = 8.0;
 const CLAMP_SEAT: f64 = 10.0;
+
+fn motor_web(motor: MotorSize) -> f64 {
+    if motor.size < 57.0 { 8.0 } else { 10.0 }
+}
+
+impl MotorBracket {
+    /// Keep the inside of the wall 4.5 mm inboard of the original M5 center.
+    fn outer(self, ys: f64) -> f64 {
+        ys - 4.5 + self.wall
+    }
+
+    fn flange_center(self, ys: f64) -> f64 {
+        self.outer(ys) + 0.5 * self.foot()[1]
+    }
+}
 
 /// Thickness of the plates with the bearings of the pulley shaft.
 fn own_cheek(s: &AxisSpec, b: &Belt) -> f64 {
@@ -1778,7 +1959,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         }
     }
     if supported && s.base.kind == BaseKind::Extrusion {
-        return Err("全長支撐的光軸只能裝在板材底座上；鋁擠型請改用「兩端固定」或線性滑軌 (supported shafts need a plate as the base)".into());
+        return Err("SBR 導軌只能裝在板材底座上。使用鋁擠型時請選「光軸」或「線性滑軌」 (SBR guides require a plate base)".into());
     }
     let block = match s.guide.kind {
         GuideKind::Rail => {
@@ -1849,7 +2030,26 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         zc = z - under;
     }
 
-    // distance of the guides and the base
+    // Keep the motor plate screws clear of FK supports. Both axes of a linked pair
+    // need the same pulley spacing even on the side without a motor.
+    let h = 0.5 * motor.size;
+    let flange = s.drive.units().map_or(0.0, |u| 0.5 * u.0.flange.square + 7.0);
+    let standoffs = [(h + 6.5).max(flange), (zc - 0.6 * h).max(7.0 - height), zc + 0.6 * h];
+    let bracket = (s.motor.mount == MotorMount::OnePiece && s.motor.coupled(s.drive.kind)).then(|| {
+        let mut b = s.motor.bracket;
+        if b.wall == 0.0 {
+            b.wall = 11.5;
+        }
+        if b.web == 0.0 {
+            b.web = motor_web(motor);
+        }
+        b
+    });
+
+    // Keep clearance checks in terms of twice the distance from screw to guide.
+    let scale = if s.low_load() { 2.0 } else { 1.0 };
+    let specified = s.guide.spacing * scale;
+    let dimension = if s.low_load() { "軌心至螺桿距離" } else { "導軌間距" };
     let mut need = 2.0 * (half + 1.5 + 0.5 * block.width);
     if s.drive.kind == DriveKind::Screw {
         let keeper = match s.drive.units() {
@@ -1861,21 +2061,79 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         let own = if held { 0.5 * s.guide.shaft_diameter + 1.0 } else { block.foot };
         need = need.max(2.0 * (keeper + own));
     }
-    if s.guide.spacing > 0.0 && s.guide.spacing < need - 1e-9 {
+    if specified > 0.0 && specified < need - 1e-9 {
+        let least = plain(up_to(need / scale, 0.01), 2);
         return Err(format!(
-            "導軌間距 {} mm 太小，中間放不下傳動機構，至少要 {} mm (guide.spacing must be at least {} mm)",
-            s.guide.spacing,
-            plain(need, 1),
-            plain(need, 1)
+            "{dimension} {} mm 太小，放不下傳動機構，至少要 {least} mm (guide.spacing must be at least {least} mm)",
+            s.guide.spacing
         ));
     }
-    let wanted = if s.guide.spacing > 0.0 { s.guide.spacing } else { up_to(need, 5.0) };
+    let mut wanted = if specified > 0.0 { specified } else { up_to(need, 5.0) };
+    // With end-supported shafts the backing plate also contains shaft pockets.
+    if let Some(b) = bracket.filter(|b| b.flange && held && s.drive.kind == DriveKind::Screw) {
+        let [ys, za, zb] = standoffs;
+        let y = b.flange_center(ys);
+        let d = s.guide.shaft_diameter;
+        let shaft_z = z - shaft_block(d, ShaftMount::Ends)?.up;
+        let clearance = 0.5 * d.max(shaft_screw(d).head[0] + 0.8) + 0.5 * M5.tap + 1.0;
+        if [za, zb].iter().any(|row| (0.5 * wanted - y).hypot(row - shaft_z) < clearance) {
+            let wider = up_to(2.0 * (y + clearance), 5.0);
+            if specified > 0.0 {
+                return Err(format!("馬達座法蘭的螺絲孔會碰到光軸端孔，請將{dimension}設為自動或加大至 {} mm (increase guide.spacing to clear the shaft ends)", wider / scale));
+            }
+            wanted = wider;
+        }
+    }
     let (mut spacing, mut cells, mut base_y) = (wanted, 0, vec![0.0]);
+    let split = s.split_guide();
+    let gap = 0.5 * wanted;
+    // Balance the block and nut housing about the base center. At the ends,
+    // a mechanical stop also needs a clear strip outside the bearing retainer.
+    let drive_edge = if split && s.stops.kind != StopKind::None && s.drive.units().is_none() {
+        let size = if s.stops.size > 0.0 { s.stops.size } else { 15.0_f64.max(s.stops.long()) };
+        half.max(0.5 * screw(s.drive.screw).bearing.outer + 8.5 + size)
+    } else {
+        half
+    };
+    let mut rail_offset = (0.5 * (gap + drive_edge - 0.5 * block.width)).min(gap - 1.0);
+    let envelope = |rail: f64| (rail + 0.5 * block.width).max(gap - rail + drive_edge);
     let mut width = 0.0;
     if s.base.kind == BaseKind::Extrusion {
         let g = profile(s.base.series).grid;
-        let fixed = s.guide.spacing > 0.0;
-        if held {
+        let fixed = specified > 0.0;
+        if split {
+            let span = envelope(rail_offset);
+            if held {
+                // End-supported shafts need no slot along the guide itself.
+                cells = if s.base.wide > 0 { s.base.wide } else if s.base.count == 2 { 1 } else { ((2.0 * span / g).ceil() as u32).clamp(2, 4) };
+                if s.base.count == 2 {
+                    let center = (span - 0.5 * g * cells as f64).max(0.5 * g * cells as f64);
+                    base_y = vec![-center, center];
+                }
+            } else {
+                // Pick a real negative-Y slot. Keep the screw on the opposite side
+                // and prefer the narrowest combined base and carriage.
+                let shaft_r = 0.5 * screw(s.drive.screw).d;
+                let one = (2..=4)
+                    .filter(|n| s.base.wide == 0 || *n == s.base.wide)
+                    .flat_map(|n| slot_spacings(g, n).into_iter().map(move |dist| (n, 0.5 * dist)))
+                    .filter(|(n, rail)| *rail < gap && gap - rail + shaft_r + 1.0 <= 0.5 * g * *n as f64)
+                    .min_by(|(n, a), (m, b)| {
+                        let reach = |n: u32, r: f64| (0.5 * g * n as f64).max(envelope(r) + 1.0);
+                        reach(*n, *a).total_cmp(&reach(*m, *b)).then(n.cmp(m))
+                    });
+                if let Some(pair) = one.filter(|_| s.base.count != 2) {
+                    (cells, rail_offset) = pair;
+                } else if s.base.count == 1 || gap <= 0.5 * g {
+                    return Err("鋁擠型的槽位無法讓滑軌與螺桿分置兩側，請調整軌心至螺桿距離或鋁擠型寬度 (no matching slot for the split guide)".into());
+                } else {
+                    cells = s.base.wide.max(1);
+                    rail_offset = rail_offset.max(0.5 * g);
+                    let away = rail_offset + 0.5 * g * (cells - 1) as f64;
+                    base_y = vec![-away, away];
+                }
+            }
+        } else if held {
             let count = s.base.count.max(1);
             cells = if s.base.wide > 0 { s.base.wide } else if count == 2 { 1 } else { ((spacing / g).round() as u32).clamp(2, 4) };
             if count == 2 {
@@ -1890,6 +2148,9 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
             match one.filter(|_| s.base.count != 2) {
                 Some((n, v)) => (cells, spacing) = (n, v),
                 None if s.base.count == 1 => {
+                    if s.low_load() {
+                        return Err(format!("單支 {g} 系列鋁擠型的槽位無法配合{dimension}，請調整寬度或使用兩支鋁擠型 (no matching slot for the single guide)"));
+                    }
                     return Err(format!(
                         "一支 {g} 系列鋁擠型的槽間距放不下這組滑軌（需要 {} mm），請改用更大的系列、加寬，或設為兩支 (one profile has no slots {} mm apart for the rails: use a larger series or base.count = 2)",
                         plain(if fixed { spacing } else { need }, 1),
@@ -1909,21 +2170,36 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
             return Err("只有一格寬的單支鋁擠型鎖不住端板，請加寬或改用兩支 (a single profile must be at least two cells wide)".into());
         }
     }
-    let outer = 0.5 * (spacing + block.width);
+    let screw_y = if split { gap - rail_offset } else { 0.0 };
+    let outer = if split { envelope(rail_offset) } else { 0.5 * (spacing + block.width) };
     if s.base.kind == BaseKind::Plate {
-        let least = spacing + 2.0 * block.foot + 6.0;
+        let least = if split {
+            2.0 * ((rail_offset + block.foot).max(screw_y + 0.5 * screw(s.drive.screw).d) + 3.0)
+        } else {
+            spacing + 2.0 * block.foot + 6.0
+        };
         width = if s.base.width > 0.0 { s.base.width } else {
             // large pulleys leave less room for the screws at the ends of the plate
             let ends = if s.drive.kind == DriveKind::Belt && belt(s.drive.belt).idler_screw.d > 7.0 { 80.0 } else { 0.0 };
             up_to((2.0 * outer + 2.0).max(least).max(ends), 5.0)
         };
         if width < least {
-            return Err(format!("底板寬度 {width} mm 放不下兩支導軌，至少要 {} mm (base.width must be at least {} mm)", plain(least, 1), plain(least, 1)));
+            return Err(format!("底板寬度 {width} mm 放不下導軌，至少要 {} mm (base.width must be at least {} mm)", plain(least, 1), plain(least, 1)));
         }
     }
     let mut y1 = (0.5 * width).max(outer + 1.0);
-    let least = if any { 2.0 * (y1 + 5.0) } else { spacing + block.holes[0] + 10.0 };
-    let mut wc = if any { least } else { 2.0 * outer };
+    let least = if any {
+        2.0 * (y1 + 5.0)
+    } else if split {
+        2.0 * (rail_offset + 0.5 * block.holes[0] + 5.0).max(screw_y + half)
+    } else {
+        spacing + block.holes[0] + 10.0
+    };
+    // Without limit switches the block outline alone can be too narrow for the counterbores.
+    let mut wc = (2.0 * outer).max(least);
+    if !any && s.low_load() {
+        wc = up_to(wc, 5.0);
+    }
     if s.carriage.width > 0.0 {
         if s.carriage.width < least - 1e-9 {
             return Err(format!("滑台寬度 {} mm 太小，至少要 {} mm (carriage.width must be at least {} mm)", s.carriage.width, plain(least, 1), plain(least, 1)));
@@ -1974,12 +2250,25 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     let te = [12.0, 15.0, 20.0, 25.0, 30.0].into_iter().find(|t| *t >= te - 1e-9).unwrap_or(30.0);
 
     let k = if s.motor.side == Side::Right { 1.0 } else { -1.0 };
-    let base_length = s.travel + lc + 2.0 * s.room();
+    let usable_travel = s.usable_travel();
+    let cover = CoverDims::plan(s, usable_travel);
+    let [tail, motor_extra] = cover.map_or([0.0; 2], |c| c.extra);
+    let cover_extra = tail + motor_extra;
+    let travel_center = k * 0.5 * (tail - motor_extra);
+    let mechanical_travel = if s.travel_mode == TravelMode::Mechanical { s.travel } else { usable_travel + 2.0 * s.room() + cover_extra };
+    let base_length = mechanical_travel + lc;
     let d = Dims {
+        usable_travel,
+        mechanical_travel,
+        cover_extra,
+        travel_center,
+        cover,
+        bracket,
         base_length,
         base_width: width,
         base_height: height,
-        spacing,
+        spacing: spacing / scale,
+        screw_y: k * screw_y,
         carriage: [lc, wc, tc],
         carriage_z: z,
         drive_z: zc,
@@ -1998,6 +2287,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         fy: k * if s.motor.face == Face::Front { -1.0 } else { 1.0 },
         block,
         motor,
+        standoffs,
         xe: 0.5 * base_length,
         y1,
         bases: Vec::new(),
@@ -2040,17 +2330,35 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     l.mounting_holes()?;
     l.payload_holes()?;
     let seats = l.seats(&pads)?;
+    crate::cover::install(&mut l.a, s, &mut l.d, l.ends, &mut l.notes)?;
     let (seat_screw, seat_layer) = l.seat();
     let own = |all: &[V3]| all.iter().map(|p| v3(k * p.x, k * p.y, p.z)).collect::<Vec<V3>>();
     let turned = |p: V3| v3(k * p.x, k * p.y, p.z);
-    let port_at = l.port_at.map(|p| PortAt { at: turned(p.at), dir: turned(p.dir), omega: turned(p.omega) * k, ..p });
-    let links = Links { payload: own(&l.payload), payload_depth: (tc - 1.5).min(12.0), seats: own(&seats), seat_screw, seat_layer, port: port_at };
+    let port_at = l.port_at.map(|p| PortAt { at: turned(p.at) - V3::X * travel_center, dir: turned(p.dir), omega: turned(p.omega) * k, ..p });
+    let seats = own(&seats).into_iter().map(|p| p - V3::X * travel_center).collect();
+    let links = Links { payload: own(&l.payload), payload_depth: (tc - 1.5).min(12.0), seats, seat_screw, seat_layer, port: port_at };
+    if !l.has_motor() {
+        l.d.bracket = None;
+    }
     let Lay { a, d, mut notes, .. } = l;
+    if s.low_load() {
+        notes.push("低負載單軌的壽命估算未計滾轉力矩。請依負載重心核對滑塊的容許力矩，螺桿只提供軸向推力。".into());
+        if s.guide.kind == GuideKind::Shaft {
+            notes.push("單支圓軸需要另設防轉機構，避免滑台繞軸旋轉。".into());
+        }
+    }
     let plate = Some(s.base.material).filter(|_| s.base.kind == BaseKind::Plate);
     if [plate, Some(s.carriage.material), Some(s.plates)].into_iter().flatten().any(|m| matches!(m, Stock::Ss400 | Stock::S45c)) {
         notes.push("SS400 和 S45C 會生鏽，加工後要做染黑、鍍鋅或無電解鎳等表面處理".into());
     }
-    let (mut parts, items) = a.finish(k < 0.0)?;
+    let (mut parts, mut items) = a.finish(k < 0.0)?;
+    // The working midpoint remains the machine origin. All fixed hardware
+    // and covers were drawn from the base center, the carriage from its own.
+    for item in &mut items {
+        if item.motion != Motion::Slide {
+            item.place.x -= travel_center;
+        }
+    }
     if let Some(k) = Some(s).filter(|s| s.base.kind == BaseKind::Extrusion).and_then(|s| catalog_section(s.base.series, d.cells, s.base.high)) {
         parts.iter_mut().filter(|p| p.name == "鋁擠型底座").for_each(|p| p.weight = 1e-3 * k.mass * d.base_length);
     }

@@ -1,0 +1,11 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "cover": {
+    "kind_tail": "u_shape",
+    "kind_motor": "roof",
+    "scissors_tail": true,
+    "scissors_motor": true
+  }
+}

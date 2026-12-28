@@ -1,0 +1,17 @@
+{
+  "travel_mode": "mechanical",
+  "travel": 345,
+  "margin": 10,
+  "cover": {
+    "kind": "roof",
+    "sections_tail": 4,
+    "sections_motor": 7,
+    "thickness_tail": 1.2,
+    "thickness_motor": 0.8,
+    "overlap_tail": 10,
+    "overlap_motor": 18,
+    "economy": true,
+    "extension_tail": null,
+    "extension_motor": 30
+  }
+}

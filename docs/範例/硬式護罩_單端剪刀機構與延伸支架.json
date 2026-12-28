@@ -1,0 +1,15 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "motor": { "side": "left" },
+  "cover": {
+    "kind": "u_shape",
+    "section_clearance_tail": 0.35,
+    "section_clearance_motor": 1.15,
+    "scissors_motor": true,
+    "economy": true,
+    "extension_tail": null,
+    "extension_motor": 60
+  }
+}

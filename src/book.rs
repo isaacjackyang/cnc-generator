@@ -21,6 +21,152 @@ pub fn base_text(s: &AxisSpec, d: &crate::layout::Dims) -> String {
     format!("鋁擠型 {} {}×{}，{} 支（{known}）", s.base.series.label_zh(), g * s.base.high as f64, g * d.cells as f64, d.profiles)
 }
 
+fn cover_count(c: &Cover, i: usize, count: u32) -> String {
+    let (unit, input) = if c.steel(i) { ("節", c.sections_at(i)) } else { ("褶", c.folds_at(i)) };
+    let mode = if input == 0 { "自動計算" } else { "手動輸入" };
+    format!("{count} {unit}（{mode}）")
+}
+
+fn separate_cover_specs(c: &Cover) -> bool {
+    if !c.enabled(0) || !c.enabled(1) { return false; }
+    if c.mixed() { return true; }
+    if c.steel(0) {
+        c.sections_at(0) != c.sections_at(1)
+            || c.thickness_at(0) != c.thickness_at(1)
+            || c.overlap_at(0) != c.overlap_at(1)
+            || c.section_clearance_at(0) != c.section_clearance_at(1)
+            || c.scissors_at(0) != c.scissors_at(1)
+            || (c.installed_kind(0) == CoverKind::Roof && c.rise_at(0) != c.rise_at(1))
+    } else {
+        let packed = |i| c.uses_packed_pitch(i).then(|| c.packed_pitch_at(i));
+        c.pitch_at(0) != c.pitch_at(1) || c.folds_at(0) != c.folds_at(1) || packed(0) != packed(1)
+            || c.skin_at(0) != c.skin_at(1) || c.depth_at(0) != c.depth_at(1)
+    }
+}
+
+fn cover_detail(c: &Cover, i: usize) -> String {
+    if c.installed_kind(i) == CoverKind::Bellows {
+        let mut detail = format!("每褶最大展開節距 {} mm", c.pitch_at(i));
+        if c.uses_packed_pitch(i) {
+            detail += &format!("，每褶收合厚度 {} mm", c.packed_pitch_at(i));
+        }
+        let mode = if c.depth_at(i) == 0.0 { "自動計算" } else { "手動輸入" };
+        detail += &format!("，膜厚 {} mm，褶深 {} mm（{mode}）", c.skin_at(i), c.resolved_depth(i));
+        return detail;
+    }
+    let mut detail = format!("板厚 {} mm，搭接 {} mm", c.thickness_at(i), c.overlap_at(i));
+    if c.installed_kind(i) == CoverKind::Roof {
+        detail += &format!("，屋脊高 {} mm", c.rise_at(i));
+    }
+    detail += &format!("，節間間隙 {} mm（側邊水平、頂部垂直）", c.section_clearance_at(i));
+    detail
+}
+
+pub(crate) fn shared_cover_detail(c: &Cover) -> Option<String> {
+    if separate_cover_specs(c) { return None; }
+    (0..2).find(|&i| c.enabled(i)).map(|i| cover_detail(c, i))
+}
+
+fn cover_mode(s: &AxisSpec, i: usize) -> &'static str {
+    if s.cover.closed_at(i) > 0.0 { "手動輸入" } else { "自動計算" }
+}
+
+/// Use a shared specification only when the two installed covers agree.
+pub(crate) fn cover_summary(s: &AxisSpec, d: &crate::layout::Dims) -> Option<[String; 3]> {
+    let k = d.cover.as_ref()?;
+    let primary = s.cover.installed_kind(if s.cover.enabled(0) { 0 } else { 1 });
+    let mut kind = primary.label_zh().to_string();
+    let lengths = if s.cover.enabled(0) && s.cover.enabled(1) {
+        if !separate_cover_specs(&s.cover) && k.counts[0] == k.counts[1] && k.closed_lengths[0] == k.closed_lengths[1] && k.openings[0] == k.openings[1] && cover_mode(s, 0) == cover_mode(s, 1) {
+            kind += &format!("，兩端各 {}", cover_count(&s.cover, 0, k.count));
+            format!("單側收合 {} mm（{}），展開 {} mm", plain(k.closed, 2), cover_mode(s, 0), plain(k.open, 2))
+        } else {
+            if s.cover.mixed() {
+                kind = format!("尾端{}，馬達端{}", primary.label_zh(), s.cover.installed_kind(1).label_zh());
+            } else {
+                kind += "，兩端分別設定";
+            }
+            format!("最大收合長 {} mm，最大所需展開 {} mm", plain(k.closed, 2), plain(k.open, 2))
+        }
+    } else {
+        let (i, side) = if s.cover.enabled(0) { (0, "尾端") } else { (1, "馬達端") };
+        kind += &format!("，僅安裝於{side}，{}", cover_count(&s.cover, i, k.counts[i]));
+        format!("收合 {} mm（{}），所需展開 {} mm", plain(k.closed_lengths[i], 2), cover_mode(s, i), plain(k.openings[i], 2))
+    };
+    if s.cover.economy {
+        kind += "，節省模式";
+    }
+    Some([kind, lengths, format!("最大外寬 {} mm，最大外高 {} mm", plain(k.width, 6), plain(k.height, 6))])
+}
+
+fn cover_dimension(input: f64, actual: f64) -> String {
+    if input == 0.0 {
+        format!("{} mm（自動計算）", plain(actual, 6))
+    } else {
+        format!("{actual} mm（手動輸入）")
+    }
+}
+
+/// Report physical ends independently of the motor's left/right orientation.
+pub(crate) fn cover_mounts(s: &AxisSpec, d: &crate::layout::Dims) -> Vec<(&'static str, String)> {
+    let Some(k) = d.cover.as_ref() else { return Vec::new() };
+    let separate = separate_cover_specs(&s.cover);
+    let show_lengths = s.cover.economy || separate || !s.cover.enabled(0) || !s.cover.enabled(1) || s.cover.closed_at(0) != s.cover.closed_at(1);
+    let mut rows = Vec::new();
+    for (i, label, detail, shape, clearance, input) in [
+        (0, "尾端護罩", "尾端護罩規格", "尾端護罩外形", "尾端護罩間隙", s.cover.extension_tail),
+        (1, "馬達端護罩", "馬達端護罩規格", "馬達端護罩外形", "馬達端護罩間隙", s.cover.extension_motor),
+    ] {
+        let kind = s.cover.installed_kind(i);
+        if kind == CoverKind::None {
+            rows.push((label, "未安裝".into()));
+            continue;
+        }
+        let width = cover_dimension(s.cover.width_at(i), k.widths[i]);
+        let height = cover_dimension(s.cover.height_at(i), k.heights[i]);
+        rows.push((shape, format!("外寬 {width}，外高 {height}")));
+        let side = s.cover.side_clearance_at(i);
+        let top = s.cover.top_clearance_at(i);
+        let bottom = s.cover.bottom_clearance_at(i);
+        rows.push((clearance, format!("側邊間隙要求左右各至少 {side} mm，上方間隙要求至少 {top} mm，底部間隙 {bottom} mm（裙邊下緣至底座頂面）")));
+        if s.cover.steel(i) && s.cover.scissors_at(i) {
+            let label = if i == 0 { "尾端剪刀機構" } else { "馬達端剪刀機構" };
+            rows.push((label, format!("單支連桿兩端孔中心距 {} mm", plain(k.scissors_length[i], 4))));
+        }
+        if !show_lengths { continue; }
+        let mount = if s.cover.economy {
+            let mode = match input {
+                None if k.extension[i] == 0.0 => "自動，無支架",
+                None => "自動",
+                Some(0.0) => "無支架",
+                Some(_) => "手動",
+            };
+            format!("外移 {} mm（{mode}），底座內補回 {} mm", plain(k.extension[i], 2), plain(k.extra[i], 2))
+        } else {
+            format!("底座內預留 {} mm", plain(k.extra[i], 2))
+        };
+        let lengths = format!(
+            "{}，收合 {} mm（{}），{mount}，所需展開 {} mm",
+            cover_count(&s.cover, i, k.counts[i]), plain(k.closed_lengths[i], 2), cover_mode(s, i), plain(k.openings[i], 2)
+        );
+        if separate {
+            rows.push((label, format!("{}，{lengths}", kind.label_zh())));
+            rows.push((detail, cover_detail(&s.cover, i)));
+        } else {
+            rows.push((label, lengths));
+        }
+    }
+    if !show_lengths { return rows; }
+    let center = if d.travel_center == 0.0 {
+        "與底座中心重合".into()
+    } else {
+        let side = if d.travel_center < 0.0 { "左" } else { "右" };
+        format!("相對底座中心向{side}偏移 {} mm", plain(d.travel_center.abs(), 2))
+    };
+    rows.push(("可用行程中心", center));
+    rows
+}
+
 /// Something that must not go beyond a limit.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Check {
@@ -84,7 +230,8 @@ pub fn checks(m: &Model) -> Vec<Check> {
         add("聯軸器扭矩", nm(t), format!("≤ {}", nm(d.coupler[2])), d.coupler[2] / t, t <= d.coupler[2]);
     }
     if c.block_load > 0.0 {
-        add("滑塊壽命", km(c.block_life), format!("≥ {LIFE:.0} km"), c.block_life / LIFE, c.block_life >= LIFE);
+        let life = if s.low_load() { "滑塊壽命（僅直接負荷）" } else { "滑塊壽命" };
+        add(life, km(c.block_life), format!("≥ {LIFE:.0} km"), c.block_life / LIFE, c.block_life >= LIFE);
     }
     if c.deflection > 0.0 {
         add("光軸下垂", format!("{} mm", plain(c.deflection, 3)), format!("≤ {BENDING} mm"), BENDING / c.deflection, c.deflection <= BENDING);
@@ -170,19 +317,24 @@ pub fn blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bloc
     out.extend(summary(&checks(m), "，見下表與第 10 節"));
     out.push(Block::Heading("2. 設計條件".into()));
     out.push(pairs(vec![
-        ("有效行程 S", format!("{} mm", p(s.travel, 1))),
+        ("行程輸入", format!("{} {} mm", s.travel_mode.label_zh(), p(s.travel, 2))),
         ("安裝方向", s.load.mounting.label_zh().into()),
+        ("單端預留", format!("{} mm（不含護罩）", p(s.room(), 2))),
+        ("護罩預留", format!("底座內兩端合計 {} mm", p(d.cover_extra, 2))),
         ("負載質量", format!("{} kg", p(s.load.mass, 2))),
         ("額外推力 Fe", format!("{} N", p(s.load.force, 1))),
         ("最高速度 v", format!("{} mm/s", p(s.load.speed, 1))),
         ("加速度 a", format!("{} mm/s²", p(s.load.acceleration, 1))),
     ]));
+    let usable = p(d.usable_travel, 2);
+    let mechanical = p(d.mechanical_travel, 2);
+    out.push(formulas(vec![
+        row("機械行程", "兩端板內距 − 滑台長度", format!("{} − {}", p(d.base_length, 2), p(d.carriage[0], 2)), format!("{mechanical} mm")),
+        row("可用行程 S", "機械行程 − 2 × 單端預留 − 護罩預留", format!("{mechanical} − 2 × {} − {}", p(s.room(), 2), p(d.cover_extra, 2)), format!("{usable} mm")),
+    ]));
 
     out.push(Block::Heading("3. 機構規格".into()));
-    let guide = match s.guide.kind {
-        GuideKind::Rail => format!("{} × 2 支，每軌 {} 個滑塊", s.guide.rail.label_zh(), s.guide.blocks),
-        GuideKind::Shaft => format!("光軸 Ø{} × 2 支（{}），每軌 {} 個滑塊", s.guide.shaft_diameter, s.guide.shaft_mount.label_zh(), s.guide.blocks),
-    };
+    let guide = format!("{} × {} 支，每軌 {} 個滑塊", s.guide.label_zh(), s.guide_count(), s.guide.blocks);
     let drive = match &screw_model {
         Some(k) => format!("{}（{}），導程 {} mm", k.name, k.code, p(k.lead, 2)),
         None => format!("{}，帶輪 {} 齒，皮帶{}", main.name, d.pulley_teeth, s.drive.belt_plane.label_zh()),
@@ -205,8 +357,31 @@ pub fn blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bloc
         (if k.stepper() { "保持扭矩" } else { "額定／峰值扭矩" }, if k.stepper() { format!("{} N·m", p(k.torque, 3)) } else { format!("{}／{} N·m", p(k.torque, 3), p(k.peak, 3)) }),
         ("馬達電流", format!("{} A", p(k.current, 2))),
     ];
+    if s.low_load() {
+        let placement = if s.split_guide() {
+            format!("分置兩側，螺桿偏{} {} mm", if d.screw_y < 0.0 { "前" } else { "後" }, p(d.screw_y.abs(), 2))
+        } else {
+            "螺桿置中".into()
+        };
+        list.push(("低負載模式", format!("單軌配單螺桿（{placement}），軌心至螺桿中心 {} mm", p(d.spacing, 2))));
+    }
+    if d.coupler[0] > 0.0 {
+        list.push(("馬達座", s.motor.mount.label_zh().into()));
+        if let Some(b) = d.bracket {
+            list.push(("馬達座尺寸", format!("{} mm", b.description())));
+        }
+        list.push(("馬達座鎖固螺絲", format!("M5×{}（4 顆）", p(d.mount_bolt, 1))));
+    }
     if d.belt_length > 0.0 {
         list.push(("主皮帶節線長", format!("{} mm", p(d.belt_length, 1))));
+    }
+    if let Some([kind, lengths, envelope]) = cover_summary(s, d) {
+        list.push(("伸縮護罩", kind));
+        if let Some(detail) = shared_cover_detail(&s.cover) {
+            list.push(("護罩規格", detail));
+        }
+        list.extend([("護罩長度", lengths), ("護罩外形", envelope)]);
+        list.extend(cover_mounts(s, d));
     }
     list.push(("總重（不含負載）", format!("{} kg", p(m.mass(), 2))));
     out.push(pairs(list));
@@ -224,16 +399,16 @@ pub fn blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bloc
         rows.push(row("每 mm 脈波數", "200 × 16 / L", format!("3200 / {}", p(c.per_turn, 4)), format!("{} 脈波/mm", p(c.steps_per_mm, 3))));
     }
     // a short way ends before the full speed is reached
-    let short = c.steady_time == 0.0 && s.load.speed * s.load.speed / s.load.acceleration > s.travel;
-    let ramp = if short { ("ta = √(S / a)", format!("√({} / {})", p(s.travel, 1), p(s.load.acceleration, 1))) } else { ("ta = v / a", format!("{} / {}", p(s.load.speed, 1), p(s.load.acceleration, 1))) };
+    let short = c.steady_time == 0.0 && s.load.speed * s.load.speed / s.load.acceleration > d.usable_travel;
+    let ramp = if short { ("ta = √(S / a)", format!("√({usable} / {})", p(s.load.acceleration, 1))) } else { ("ta = v / a", format!("{} / {}", p(s.load.speed, 1), p(s.load.acceleration, 1))) };
     rows.push(row("加速時間 ta", ramp.0, ramp.1, format!("{} s", p(c.ramp_time, 3))));
-    rows.push(row("等速時間 tc", "tc = S / v − v / a（不小於 0）", format!("{0} / {1} − {1} / {2}", p(s.travel, 1), p(s.load.speed, 1), p(s.load.acceleration, 1)), format!("{} s", p(c.steady_time, 3))));
+    rows.push(row("等速時間 tc", "tc = S / v − v / a（不小於 0）", format!("{usable} / {0} − {0} / {1}", p(s.load.speed, 1), p(s.load.acceleration, 1)), format!("{} s", p(c.steady_time, 3))));
     rows.push(row("單程時間 T", "T = 2 · ta + tc", format!("2 × {} + {}", p(c.ramp_time, 3), p(c.steady_time, 3)), format!("{} s", p(c.travel_time, 3))));
     out.push(formulas(rows));
 
     out.push(Block::Heading("5. 推力".into()));
     let mass = p(c.moving_mass, 3);
-    let seals = 2.0 * s.guide.blocks as f64;
+    let seals = s.block_count() as f64;
     let mut rows: Rows = vec![
         row("移動質量 M", "M = 滑台組件 + 負載", format!("{} + {}", p(c.own_mass, 3), p(s.load.mass, 2)), format!("{mass} kg")),
         row("加速力 Fa", "Fa = M · a", format!("{mass} × {}", p(1e-3 * s.load.acceleration, 4)), format!("{:.2} N", c.force_inertia)),
@@ -349,10 +524,15 @@ pub fn blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bloc
         ];
         if c.deflection > 0.0 {
             let dia = s.guide.shaft_diameter;
-            rows.push(row("光軸中央下垂 δ", "δ = (W / 2) · Lf³ / (48 · E · I)，I = π · D⁴ / 64", format!("W = {press:.1} N，D = {dia}，Lf = {free}"), format!("{} mm", p(c.deflection, 4))));
+            rows.push(row("光軸中央下垂 δ", "δ = (W / n) · Lf³ / (48 · E · I)，I = π · D⁴ / 64", format!("W = {press:.1} N，n = {} 支，D = {dia}，Lf = {free}", s.guide_count()), format!("{} mm", p(c.deflection, 4))));
         }
         out.push(formulas(rows));
-        out.push(Block::Text("負載視為壓在滑台正中央；負載偏心或懸臂時，要另外加上力矩造成的滑塊負荷。".into()));
+        let note = if s.low_load() {
+            "單軌偏離滑台中心，即使負載置中也可能產生滾轉力矩。上列壽命只計直接負荷，請另核對滑塊容許力矩及防轉設計。"
+        } else {
+            "負載視為壓在滑台正中央。負載偏心或懸臂時，要另外加上力矩造成的滑塊負荷。"
+        };
+        out.push(Block::Text(note.into()));
     } else {
         out.push(Block::Text("垂直安裝而且沒有額外推力：滑塊只承受負載偏心造成的力矩，要依實際重心位置另外計算。".into()));
     }
@@ -368,9 +548,34 @@ pub fn blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bloc
     let mut list = vec![
         "本計算書由 cnc-gen 依輸入參數自動產生，用於選型概算；不含疲勞、焊接、地震等強度證明，正式製作前請由設計者覆核。".to_string(),
         format!("摩擦係數 μ = {FRICTION}，每個滑塊的密封阻力 fs = {SEAL} N，衝擊係數 fw = {SHOCK}，傳動效率 η = {}。", p(c.efficiency, 3)),
-        "螺桿以一端固定、一端支撐計算；光軸以兩端簡支、負載在中央計算。".into(),
         format!("馬達尺寸與規格：{}。", source(k.series)),
     ];
+    if screw_model.is_some() {
+        list.push("螺桿以一端固定、一端支撐計算。".into());
+    }
+    if d.cover.is_some() {
+        list.push("伸縮護罩為外購件。各端收合長為該端護罩完全收合的尺寸。所需展開長包含過衝及擋塊容許壓縮量。護罩依各節移動比例估算移動質量，風琴罩取一半。固定件與導引機構的細節請向供應商核對。推力計算未計入護罩的摩擦阻力。".into());
+        list.push("底部間隙是護罩裙邊下緣至基準底座頂面的垂直距離。調整底部間隙時，自動外高會隨之改變，保持上緣位置。手動外高維持指定高度，整組護罩隨裙邊升降。".into());
+        if (0..2).any(|i| s.cover.steel(i)) {
+            list.push("硬式護罩的節間間隙是相鄰兩節在側邊水平方向與頂部垂直方向各自的預留量。調整間隙會改變所需外寬與外高，軸向搭接長度維持原設定。".into());
+        }
+        if s.cover.has(CoverKind::Bellows) {
+            list.push("風琴罩各端的褶數乘以每褶最大展開節距，須達到該端所需展開長度。".into());
+            list.push("風琴罩的膜厚與褶深用於建立外形，不改變收合長度或行程。自動褶深取該端每褶最大展開節距的 40%，下限 4 mm，上限 12 mm。".into());
+            if (0..2).any(|i| s.cover.uses_packed_pitch(i)) {
+                list.push("自動計算風琴罩收合長度時，若手動指定褶數，收合長度按褶數乘以該端每褶收合厚度估算。若褶數也由程式自動計算，則預留褶數進位的空間。".into());
+            }
+        }
+        if s.cover.economy {
+            list.push("節省模式從端板內面量至護罩固定面。自動外移量已扣除擋塊壓縮後占用的長度。外移不足時，底座內須補回差額。固定可用行程時，機械行程增加兩端差額合計。固定機械行程時，可用行程減少同樣長度。".into());
+            list.push("外移量為零的端部不裝延伸支架。其餘支架全長為外移量加 8 mm 端耳，至少等於端板厚度。請依模型確認支架和護罩的外側空間。".into());
+        }
+    }
+    match s.guide.active_mount() {
+        Some(ShaftMount::Ends) => list.push("光軸以兩端簡支、負載在中央計算。".into()),
+        Some(ShaftMount::Supported) => list.push("SBR 導軌由鋁座全長支撐，未另計光軸下垂。".into()),
+        None => {}
+    }
     if !k.curve.is_empty() {
         list.push("馬達轉速－扭矩曲線由型錄圖面讀取，誤差約 5 %；步進馬達的曲線與驅動器電壓有關。".into());
     }

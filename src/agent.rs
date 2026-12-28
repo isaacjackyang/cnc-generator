@@ -161,20 +161,150 @@ fn table_report(t: &crate::table::Table) -> Value {
     })
 }
 
+/// Aggregate an input only when every installed cover using it agrees.
+fn shared_cover_field<T: PartialEq>(applies: impl Fn(usize) -> bool, get: impl Fn(usize) -> T) -> Option<T> {
+    let mut values = (0..2).filter(|&i| applies(i)).map(get);
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
+}
+
 fn axis_report(m: &Model) -> Value {
     let (d, c) = (&m.layout.dims, &m.calc);
+    let cover = d.cover.as_ref().map(|k| {
+        let spec = &m.spec.cover;
+        let kind = if spec.mixed() {
+            json!("mixed")
+        } else {
+            json!(spec.installed_kind(if spec.enabled(0) { 0 } else { 1 }))
+        };
+        let both = spec.enabled(0) && spec.enabled(1);
+        let steel = |i| spec.steel(i);
+        let scissors = |i| steel(i) && spec.scissors_at(i);
+        let roof = |i| spec.installed_kind(i) == CoverKind::Roof;
+        let bellows = |i| spec.installed_kind(i) == CoverKind::Bellows;
+        let installed = |i| spec.enabled(i);
+        let width_mode = |i| if spec.width_at(i) == 0.0 { "auto" } else { "manual" };
+        let height_mode = |i| if spec.height_at(i) == 0.0 { "auto" } else { "manual" };
+        let mode = |i| if spec.closed_at(i) > 0.0 { "manual" } else { "auto" };
+        let sections_mode = |i| if spec.sections_at(i) > 0 { "manual" } else { "auto" };
+        let folds_mode = |i| if spec.folds_at(i) > 0 { "manual" } else { "auto" };
+        let depth_mode = |i| if spec.depth_at(i) > 0.0 { "manual" } else { "auto" };
+        let end = |i: usize, input: Option<f64>| {
+            let enabled = spec.enabled(i);
+            let kind = spec.installed_kind(i);
+            json!({
+                "enabled": enabled,
+                "kind": kind,
+                "count": k.counts[i],
+                "count_unit": enabled.then_some(if steel(i) { "section" } else { "fold" }),
+                "sections_mode": steel(i).then(|| sections_mode(i)),
+                "sections_input": steel(i).then(|| spec.sections_at(i)),
+                "folds_mode": bellows(i).then(|| folds_mode(i)),
+                "folds_input": bellows(i).then(|| spec.folds_at(i)),
+                "closed_mode": enabled.then(|| mode(i)),
+                "closed_input_mm": enabled.then(|| r(spec.closed_at(i))),
+                "closed_mm": r(k.closed_lengths[i]),
+                "extension_input_mm": input.filter(|_| enabled).map(r),
+                "extension_mm": r(k.extension[i]),
+                "extra_mm": r(k.extra[i]),
+                "open_mm": r(k.openings[i]),
+                "width_mode": enabled.then(|| width_mode(i)),
+                "width_input_mm": enabled.then(|| spec.width_at(i)),
+                "width_mm": r(k.widths[i]),
+                "height_mode": enabled.then(|| height_mode(i)),
+                "height_input_mm": enabled.then(|| spec.height_at(i)),
+                "height_mm": r(k.heights[i]),
+                "side_clearance_mm": enabled.then(|| spec.side_clearance_at(i)),
+                "top_clearance_mm": enabled.then(|| spec.top_clearance_at(i)),
+                "bottom_clearance_mm": enabled.then(|| spec.bottom_clearance_at(i)),
+                "thickness_mm": steel(i).then(|| spec.thickness_at(i)),
+                "overlap_mm": steel(i).then(|| spec.overlap_at(i)),
+                "section_clearance_mm": steel(i).then(|| spec.section_clearance_at(i)),
+                "scissors": steel(i).then(|| spec.scissors_at(i)),
+                "scissors_link_mm": scissors(i).then(|| r(k.scissors_length[i])),
+                "rise_mm": roof(i).then(|| spec.rise_at(i)),
+                "pitch_mm": bellows(i).then(|| spec.pitch_at(i)),
+                "packed_pitch_mm": spec.uses_packed_pitch(i).then(|| spec.packed_pitch_at(i)),
+                "skin_mm": bellows(i).then(|| spec.skin_at(i)),
+                "depth_mode": bellows(i).then(|| depth_mode(i)),
+                "depth_input_mm": bellows(i).then(|| spec.depth_at(i)),
+                "depth_mm": bellows(i).then(|| spec.resolved_depth(i)),
+            })
+        };
+        json!({
+            "kind": kind,
+            "sides": spec.active_sides(),
+            "economy": spec.economy,
+            "extension_mm": (both && k.extension[0] == k.extension[1]).then(|| r(k.extension[0])),
+            "tail": end(0, spec.extension_tail),
+            "motor": end(1, spec.extension_motor),
+            "count_per_side": (both && !spec.mixed() && k.counts[0] == k.counts[1]).then_some(k.count),
+            "max_count": k.count,
+            "sections_mode": shared_cover_field(steel, sections_mode),
+            "sections_input": shared_cover_field(steel, |i| spec.sections_at(i)),
+            "folds_mode": shared_cover_field(bellows, folds_mode),
+            "folds_input": shared_cover_field(bellows, |i| spec.folds_at(i)),
+            "closed_mode": (both && mode(0) == mode(1)).then(|| mode(0)),
+            "closed_input_mm": (both && spec.closed_at(0) == spec.closed_at(1)).then(|| r(spec.closed_at(0))),
+            "closed_mm": r(k.closed),
+            "open_mm": r(k.open),
+            "width_mode": shared_cover_field(installed, width_mode),
+            "width_input_mm": shared_cover_field(installed, |i| spec.width_at(i)),
+            "width_mm": r(k.width),
+            "height_mode": shared_cover_field(installed, height_mode),
+            "height_input_mm": shared_cover_field(installed, |i| spec.height_at(i)),
+            "height_mm": r(k.height),
+            "side_clearance_mm": shared_cover_field(installed, |i| spec.side_clearance_at(i)),
+            "top_clearance_mm": shared_cover_field(installed, |i| spec.top_clearance_at(i)),
+            "bottom_clearance_mm": shared_cover_field(installed, |i| spec.bottom_clearance_at(i)),
+            "thickness_mm": shared_cover_field(steel, |i| spec.thickness_at(i)),
+            "overlap_mm": shared_cover_field(steel, |i| spec.overlap_at(i)),
+            "section_clearance_mm": shared_cover_field(steel, |i| spec.section_clearance_at(i)),
+            "scissors": shared_cover_field(steel, |i| spec.scissors_at(i)),
+            "scissors_link_mm": shared_cover_field(scissors, |i| k.scissors_length[i]).map(r),
+            "rise_mm": shared_cover_field(roof, |i| spec.rise_at(i)),
+            "pitch_mm": shared_cover_field(bellows, |i| spec.pitch_at(i)),
+            "packed_pitch_mm": shared_cover_field(|i| spec.uses_packed_pitch(i), |i| spec.packed_pitch_at(i)),
+            "skin_mm": shared_cover_field(bellows, |i| spec.skin_at(i)),
+            "depth_mode": shared_cover_field(bellows, depth_mode),
+            "depth_input_mm": shared_cover_field(bellows, |i| spec.depth_at(i)),
+            "depth_mm": shared_cover_field(bellows, |i| spec.resolved_depth(i)),
+        })
+    });
     json!({
+        "guide": {
+            "low_load": m.spec.low_load(),
+            "split": m.spec.split_guide(),
+            "count": m.spec.guide_count(),
+            "blocks_total": m.spec.block_count(),
+        },
+        "cover": cover,
+        "travel_mode": m.spec.travel_mode,
         "size_mm": {
+            // These lengths are also inputs when switching travel modes. Rounding
+            // a fractional stack here can push the other cover over a section boundary.
+            "travel_input": m.spec.travel,
+            "travel": d.usable_travel,
+            "usable_travel": d.usable_travel,
+            "mechanical_travel": d.mechanical_travel,
+            "travel_center": r(d.travel_center),
+            "end_allowance_per_side": r(m.spec.room()),
+            "cover_extra": r(d.cover_extra),
             "base": list(&[d.base_length, d.base_width, d.base_height]),
             "carriage": list(&d.carriage),
             "top_of_carriage_above_floor": r(d.base_height + d.carriage_z + d.carriage[2]),
-            "guide_spacing": r(d.spacing),
+            "guide_spacing": (!m.spec.low_load()).then(|| r(d.spacing)),
+            "guide_to_screw": m.spec.low_load().then(|| r(d.spacing)),
+            "screw_center_y": (m.spec.drive.kind == DriveKind::Screw).then(|| r(d.screw_y)),
             "end_plate_thickness": r(d.end_thickness),
         },
         "drive": {
             "ratio": r(d.ratio),
             "offset_teeth_motor_driven": d.offset_teeth,
             "offset_shaft_distance_mm": r(d.offset_distance),
+            "motor_mount": (d.coupler[0] > 0.0).then_some(m.spec.motor.mount),
+            "motor_bracket_mm": d.bracket,
+            "mount_bolt_length_mm": (d.mount_bolt > 0.0).then(|| r(d.mount_bolt)),
             "coupler_diameter_length_mm": list(&d.coupler[..2]),
             "coupler_rated_torque_Nm": r(d.coupler[2]),
             "belt_length_mm": r(d.belt_length),
@@ -263,11 +393,11 @@ struct RenderArgs<S> {
     spec: S,
     /// Direction to look from; iso if it is missing.
     view: Option<View>,
-    /// Place of the carriage from the left end of the travel [mm]; for a machine with several axes that of the X axis. The middle if it is missing.
+    /// Position from the left end of usable travel [mm], on X for a multi-axis machine. Defaults to the midpoint.
     position: Option<f64>,
-    /// Not for a single axis: place of the Y carriage from the front end of its travel [mm].
+    /// Position of the Y carriage from the front end of its usable travel [mm].
     position_y: Option<f64>,
-    /// Only with a Z axis: height of its carriage above the lower end of its travel [mm].
+    /// Height of the Z carriage above the lower end of its usable travel [mm].
     position_z: Option<f64>,
 }
 
@@ -282,8 +412,42 @@ struct ExportArgs<S> {
 }
 
 const INSTRUCTIONS: &str = "Generator for CNC linear axes, for tables with two of them and for machines with three. Workflow for one axis: 1) axis_example returns a valid spec. Change what the user wants: base.kind plate/extrusion, \
-guide.kind rail/shaft, drive.kind screw/belt, drive.ends plates/units (units: bought FK/FF support units for the screw, not for t8 and tr10), drive.belt_plane vertical/horizontal (then motor.level above/below), motor.model (steppers mk…/so…/cs…, servos \
+travel_mode usable (default) sets travel to the working stroke (20–3000 mm). Use travel_mode mechanical to fix the distance between the inner faces of the end plates minus the carriage length (travel 20–10000 mm). \
+Mechanical travel equals usable travel plus both end allowances and any extra cover space inside the end plates. In mechanical mode those allowances reduce usable travel, which must still be 20–3000 mm. \
+Read size_mm.usable_travel (also size_mm.travel), mechanical_travel and cover_extra for each axis. Render positions use usable travel. \
+guide.kind rail/shaft (for SBR use the plate_sbr_screw example or set base.kind plate, guide.kind shaft, guide.shaft_mount supported, guide.shaft_diameter 16/20/25/30), \
+guide.low_load true for one guide beside one screw (example plate_single_screw, guide.spacing is then the center distance to the screw, 0 automatic). Belts use two guides. \
+With guide.low_load true, use guide.split true (example plate_split_screw) to place the guide and screw on opposite sides for a narrower automatic base and carriage. \
+drive.kind screw/belt, drive.ends plates/units (units: bought FK/FF support units for the screw, not for t8 and tr10), drive.belt_plane vertical/horizontal (then motor.level above/below), motor.model (steppers mk…/so…/cs…, servos \
 ecma…/sgm7j…, motor.brake for servos), motor.side left/right, motor.coupling direct/belt/gear with motor.ratio, motor.coupler.kind rigid/beam/jaw/disc, \
+motor.mount spacers (plate and four spacers) or one_piece (machined U bracket) for direct drives with a coupler (screw or belt with motor.pulley coupler), \
+motor.bracket.wall/web/window_width/window_height (mm, 0 automatic), motor.bracket.flange true for short M5 screws at the driven end, \
+cover.kind defaults to none. Set cover.kind_tail and cover.kind_motor independently to none, u_shape, roof or bellows. Omit or use null to inherit cover.kind. For example, kind_tail roof with kind_motor bellows works without cover.kind. \
+cover.sides selects both (default), tail (opposite the motor) or motor. An end set to none or excluded by sides is uninstalled. For u_shape and roof set cover.sections (0 automatic or 2–12 per side), thickness (0.5–2 mm) and overlap (3–50 mm). \
+For every cover type, set outer width and height independently with cover.width and cover.height (0 automatic by default, 1–5000 mm manual). Override with width_tail, width_motor, height_tail or height_motor. Omit or use null to inherit each setting. Use 0 to restore automatic sizing on that end. If a dimension is too small, use the minimum in the error or automatic sizing. \
+Read cover.tail and cover.motor for width_mode and height_mode (auto/manual), width_input_mm and height_input_mm (0 automatic) and actual width_mm and height_mm. Inactive ends have null modes and inputs and zero dimensions. The top level returns the largest actual width and height and reports each mode or input only when all installed ends agree on it. \
+Set minimum clearances with cover.side_clearance (on each of the left and right sides) and cover.top_clearance (above), both 0–500 mm and defaulting to 1.5 mm. Override with side_clearance_tail, side_clearance_motor, top_clearance_tail or top_clearance_motor. Omit or use null to inherit. A zero requests zero minimum clearance. \
+Read side_clearance_mm and top_clearance_mm on cover.tail and cover.motor as requested minima, including with manual outer dimensions. Actual gaps can be larger. An uninstalled end returns null. Each top-level clearance is null if installed ends disagree on that value. \
+Set cover.bottom_clearance to the vertical distance from the reference base's top surface to the lower edge of the cover skirt (default 1 mm, range 0–500 mm). Override with bottom_clearance_tail and bottom_clearance_motor. Omit or use null to inherit. Zero places the skirt at the base surface. The available skirt height limits the setting. \
+Changing bottom clearance keeps the upper edge at the same elevation for automatic height. With manual height the whole cover moves vertically. Read bottom_clearance_mm on each installed end. It is null on an unused end or at the top level when the two installed ends differ. \
+Override each steel cover independently with cover.sections_tail, sections_motor, thickness_tail, thickness_motor, overlap_tail or overlap_motor. Omit or use null to inherit the corresponding shared setting. A section override of 0 forces automatic sizing even if the shared count is manual. \
+For u_shape and roof, cover.section_clearance (0–50 mm, default 0.6) sets the gap between adjacent sections horizontally at the sides and vertically at the top. This affects required outside width and height independently of axial overlap. Override with section_clearance_tail or section_clearance_motor. Omit or use null to inherit. Zero means no gap. Read section_clearance_mm on each steel end and at the top level when all installed steel ends agree. \
+Set cover.scissors true for an internal scissor mechanism on steel covers (default false). Override with scissors_tail or scissors_motor. Omit or use null to inherit, false to disable. Automatic sizing reserves room in the compressed length and outer dimensions. Read scissors on each steel end and scissors_link_mm for the hole center distance of one link on each enabled end. The top-level flag compares installed steel ends and the link dimension compares enabled mechanisms only. \
+For roof covers use cover.rise (2–40 mm), rise_tail and rise_motor. For bellows use cover.pitch (8–40 mm maximum per fold) and cover.folds (0 automatic or 2–1000 manual). Override them with pitch_tail, pitch_motor, folds_tail and folds_motor. Missing or null overrides inherit the shared value. Set a fold override to 0 to force automatic sizing. \
+cover.closed sets the default fully compressed length in mm (0 automatic by default, 1–3400 manual). Each of cover.closed_tail and cover.closed_motor overrides it independently. Omit or use null to inherit, 0 for automatic sizing, or 1–3400 for a supplier length. Uninstalled ends take no space. \
+Only bellows with automatic closed length use cover.packed_pitch (compressed thickness per fold, default 2 mm). Override it with packed_pitch_tail or packed_pitch_motor. Omit or use null to inherit. Each active value must be at least 0.5 mm and strictly below that end's maximum pitch. Manual closed lengths retain the setting without applying it. \
+Manual fold counts give an estimated stack of count times packed_pitch. Automatic counts include an allowance for rounding up to whole folds. On each end count times maximum pitch must reach the required opening. Read packed_pitch_mm for the applied thickness. It is null on unused ends and at the top level if neither end uses it or the applied values differ. \
+For bellows geometry set cover.skin (membrane thickness 0.1–3 mm, default 0.6) and cover.depth (fold depth 1–50 mm, or 0 for automatic by default). Override them with skin_tail, skin_motor, depth_tail and depth_motor. Omit or use null to inherit. A depth of 0 selects 40% of that end's maximum pitch, clamped to 4–12 mm. \
+Skin and fold depth apply even with a manual closed length. They do not change packed pitch, closed length or travel. For each bellows read skin_mm, depth_mode (auto/manual), depth_input_mm (0 for automatic) and resolved depth_mm. \
+With cover.economy false (default) and no stops, size_mm.cover_extra is the sum of installed compressed lengths. With cover.economy true, set cover.extension_tail and cover.extension_motor in mm from each inner plate face outward to the cover mount. \
+Omit or use null for automatic offset (allowing for compressed stops), 0 for no bracket, or a positive value up to 3400. Bracket length is the larger of plate thickness and offset plus 8 mm for the end lug. Check external clearance. \
+The result is cover null if neither end is installed. Otherwise cover.sides reports actual installations. cover.kind is the installed type or mixed for two different types (output only). \
+Read cover.tail and cover.motor for enabled, kind, count, count_unit (section/fold), width_mm, height_mm and applicable thickness_mm, overlap_mm, rise_mm or pitch_mm. Each end also reports closed_mode (manual/auto), effective closed_input_mm, resolved closed_mm, extension_input_mm, actual extension_mm, internal extra_mm and required open_mm. \
+Read sections_mode and sections_input for steel, folds_mode and folds_input for bellows. The mode is auto (input 0) or manual (input is the requested count). count gives the actual number. Type-specific fields are null on inapplicable ends and at the top level when no end uses the field or the applicable ends disagree. \
+cover.max_count, closed_mm, open_mm, width_mm and height_mm are maxima. Use each end's count and unit for mixed types. cover.count_per_side requires matching types and counts. closed_mode, closed_input_mm and extension_mm are null unless both covers are installed and share that value. \
+The two internal shortfalls add up to size_mm.cover_extra. This increases mechanical travel for fixed usable travel or reduces usable travel for fixed mechanical travel. size_mm.travel_center is the usable midpoint relative to base center (+X right). \
+Automatic steel section counts may increase to maintain overlap. If a fixed count or the 12-section limit prevents this, check the minimum length in the error. \
+Cover lengths are per side at the extreme positions including overrun and stop compression. Verify mounting and guide details with the supplier. Cover friction is omitted. \
 limits.left/right.face front/back, stops.kind none/urethane/nylon and stops.shape round/square for blocks at both ends of the travel. 0 means automatic for most sizes. 2) axis_calculate checks it: read warnings, notes and clashes and correct the spec. \
 3) axis_render shows a picture. 4) axis_export writes STEP, STL, DXF, \
 parts list (Excel, CSV), design calculation (Word) and pictures into a folder. Lengths are in mm. Front is -Y, right is +X. \
