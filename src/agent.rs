@@ -120,6 +120,8 @@ pub fn report(m: &Machine) -> Value {
     };
     let more = json!({
         "checks": m.checks().iter().map(|c| json!({ "name": c.name, "value": c.value, "limit": c.limit, "ok": c.ok })).collect::<Vec<_>>(),
+        "failure_ranking": m.failures().iter().map(|w| json!({ "place": w.name, "failure": w.mode, "safety": r(w.safety.min(1e4)), "wanted_safety": w.wanted, "detail": w.detail, "ok": w.ok() })).collect::<Vec<_>>(),
+        "recommended_load": m.capacity().iter().map(|c| json!({ "place": c.name, "meaning": c.hint, "now_kg": c.now.map(r), "recommended_kg": c.advised.map(r), "largest_kg": r(c.most), "limited_by": c.limit, "note": c.note, "ok": c.ok() })).collect::<Vec<_>>(),
         "mass_kg_without_load": r(m.mass()),
         "warnings": m.warnings(),
         "notes": m.notes(),
@@ -329,6 +331,13 @@ fn axis_report(m: &Model) -> Value {
             "life_of_ball_screw_km": r(c.screw_life),
             "pressure_in_trapezoidal_nut_N_mm2": r(c.thread_pressure),
             "shaft_deflection_mm": r(c.deflection),
+            "thrust_of_motor_N": r(c.thrust_motor),
+            "thrust_allowed_by_drive_N": r(c.thrust_drive),
+            "weakest_part_of_drive": c.thrust_part,
+            "thrust_left_for_work_N": r(c.thrust_free),
+            "screw_stretch_mm": r(c.screw_stretch),
+            "screw_twist_lag_mm": r(c.screw_twist),
+            "screw_stiffness_N_per_um": r(c.screw_stiffness),
             "time_for_travel_s": r(c.travel_time),
         },
     })

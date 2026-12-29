@@ -81,7 +81,7 @@ pub fn step(m: &Machine, out: &mut dyn Write) -> std::io::Result<()> {
 }
 
 const HEAD: [(&str, f64); 10] =
-    [("項次", 6.0), ("類別", 10.0), ("名稱", 22.0), ("規格／型號", 38.0), ("材料", 9.0), ("數量", 7.0), ("單重 (kg)", 10.0), ("總重 (kg)", 10.0), ("圖檔", 26.0), ("備註", 34.0)];
+    [("項次", 6.0), ("類別", 10.0), ("名稱", 22.0), ("規格／型號（尺寸 mm）", 38.0), ("材料", 9.0), ("數量 (件)", 9.0), ("單重 (kg)", 10.0), ("總重 (kg)", 10.0), ("圖檔", 26.0), ("備註", 34.0)];
 
 /// Name of the file and a remark for a line of the parts list.
 fn remarks(m: &Machine, r: &Row) -> (String, String) {
@@ -135,7 +135,7 @@ fn sheet(m: &Machine) -> Sheet {
     let mut about = Vec::new();
     if let Some(t) = m.xyz() {
         let (s, d) = (&t.spec, &t.dims);
-        let stand = d.stand.as_ref().map_or(String::new(), |k| if s.on_floor() { format!("（{}）", s.stand_zh()) } else { format!("（{}，{} {}×{}，立柱 {} mm）", s.stand_zh(), s.stand.series.label_zh(), mm(k.section[0]), mm(k.section[1]), mm(k.post)) });
+        let stand = d.stand.as_ref().map_or(String::new(), |k| if s.on_floor() { format!("（{}）", s.stand_zh()) } else { format!("（{}，{} {}×{} mm，立柱 {} mm）", s.stand_zh(), s.stand.series.label_zh(), mm(k.section[0]), mm(k.section[1]), mm(k.post)) });
         about.push(("機台".into(), format!("{}{stand}，外形 {} mm", s.mount.label_zh(), d.size.map(|v| plain(v, 0)).join(" × "))));
     }
     if let Some(t) = m.table().or(m.xyz().and_then(|t| t.table.as_ref())) {
@@ -294,7 +294,7 @@ mod tests {
             }
             let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
             assert!(doc.contains(&format!("{label} {input} mm")));
-            for field in ["625 − 105", "520 − 2 × 10 − 200", "300 / 50 − 50 / 500"] {
+            for field in ["625 mm − 105 mm", "520 mm − 2 × 10 mm − 200 mm", "300 mm / (50 mm/s) − 50 mm/s / (500 mm/s²)"] {
                 assert!(doc.contains(field), "{mode} {field}");
             }
         }

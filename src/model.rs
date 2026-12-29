@@ -2,19 +2,24 @@
 
 use crate::asm::{Item, Material, Part, Source, Spot};
 use crate::calc::{Calc, Twin, calc};
+use crate::capacity::Capacity;
+use crate::failure::Weak;
 use crate::clash::{Clash, clashes};
 use crate::layout::{Layout, layout};
 use crate::params::AxisSpec;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Chord tolerance of the meshes [mm].
 pub const TOLERANCE: f64 = 0.05;
 
 pub struct Model {
     pub spec: AxisSpec,
-    pub layout: Layout,
+    pub layout: Arc<Layout>,
     pub calc: Calc,
+    twin: Option<Twin>,
     clashes: OnceLock<Vec<Clash>>,
+    pub(crate) capacity: OnceLock<Vec<Capacity>>,
+    pub(crate) failures: OnceLock<Vec<Weak>>,
 }
 
 /// Line of the parts list.
@@ -37,13 +42,19 @@ impl Model {
     }
 
     /// An axis that is laid out already.
-    pub fn of(spec: AxisSpec, layout: Layout) -> Model {
-        Model { calc: calc(&spec, &layout, None), spec, layout, clashes: OnceLock::new() }
+    pub fn of(spec: AxisSpec, layout: impl Into<Arc<Layout>>) -> Model {
+        Model::with_twin(spec, layout, None)
     }
 
     /// The same if its motor moves a second axis as well.
-    pub fn with_twin(spec: AxisSpec, layout: Layout, twin: Option<&Twin>) -> Model {
-        Model { calc: calc(&spec, &layout, twin), spec, layout, clashes: OnceLock::new() }
+    pub fn with_twin(spec: AxisSpec, layout: impl Into<Arc<Layout>>, twin: Option<&Twin>) -> Model {
+        let layout = layout.into();
+        Model { calc: calc(&spec, &layout, twin), spec, layout, twin: twin.cloned(), clashes: OnceLock::new(), capacity: OnceLock::new(), failures: OnceLock::new() }
+    }
+
+    /// The same parts with another load.
+    pub(crate) fn loaded(&self, spec: AxisSpec) -> Model {
+        Model::with_twin(spec, self.layout.clone(), self.twin.as_ref())
     }
 
     /// Parts that take up the same space. The first call has to look for them.

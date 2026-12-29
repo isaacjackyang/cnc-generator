@@ -12,6 +12,20 @@ use crate::xyz::XyzDims;
 use eframe::egui::{self, Align2, Color32, DragValue, FontId, Grid, Response, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType, vec2};
 use std::ops::RangeInclusive;
 
+/// Forces of the tool for the ranking of what fails first.
+fn cutting(ui: &mut Ui, c: &mut Cutting, tool: bool) {
+    section(ui, "", "失效排行的切削力");
+    grid(ui, "cutting", |ui| {
+        for (name, v, hint) in [("X 切削力", &mut c.x, "左右"), ("Y 切削力", &mut c.y, "前後"), ("Z 切削力", &mut c.z, "上下")] {
+            number_row(ui, name, v, " N", limits::CUTTING, 1.0, &format!("{hint}方向的切削力。正反兩個方向都會算；三個方向同時作用，取最壞的組合"));
+        }
+        number_row(ui, "切削點高度", &mut c.height, " mm", limits::CUT_AT, 1.0, "切削點離工作台面多高，力臂越長力矩越大");
+        if tool {
+            number_row(ui, "刀尖伸出", &mut c.tool, " mm", limits::CUT_AT, 1.0, "刀尖比 Z 滑台下緣低多少。刀具離 Z 滑台面多遠用「Z 負載重心」");
+        }
+    });
+}
+
 fn section(ui: &mut Ui, num: &str, title: &str) {
     section_with(ui, num, title, |_| {});
 }
@@ -704,7 +718,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
         if r.kind == DriveKind::Screw {
             list(ui, "screw", "螺桿", &mut r.screw, ScrewModel::ALL, |x| {
                 let k = catalog::screw(x);
-                if k.ball { format!("{}　Ø{}×{} 滾珠 Ca {} kN", k.name, k.d, k.lead, plain(1e-3 * k.rating, 1)) } else { format!("{}　Ø{}×{} 梯形{}", k.name, k.d, k.lead, if k.holds { " 自鎖" } else { "" }) }
+                if k.ball { format!("{}　Ø{}×{} mm 滾珠 Ca {} kN", k.name, k.d, k.lead, plain(1e-3 * k.rating, 1)) } else { format!("{}　Ø{}×{} mm 梯形{}", k.name, k.d, k.lead, if k.holds { " 自鎖" } else { "" }) }
             });
         } else {
             list(ui, "belt", "皮帶", &mut r.belt, BeltModel::ALL, |x| format!("{}　容許 {} N", x.label_zh(), catalog::belt(x).pull));
@@ -758,8 +772,8 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
         list(ui, "model", "型號", &mut m.model, &models(chosen).collect::<Vec<_>>(), motor_label);
         let k = catalog::motor(m.model);
         ui.label("尺寸");
-        let holes = if k.stepper() { format!("孔距 {}", plain(k.holes, 2)) } else { format!("孔 PCD {}", plain(k.holes * std::f64::consts::SQRT_2, 1)) };
-        ui.weak(format!("□{} 軸 Ø{}×{} 止口 Ø{} {holes}", k.size, k.shaft[0], k.shaft[1], k.pilot[0]));
+        let holes = if k.stepper() { format!("孔距 {} mm", plain(k.holes, 2)) } else { format!("孔 PCD {} mm", plain(k.holes * std::f64::consts::SQRT_2, 1)) };
+        ui.weak(format!("□{} 軸 Ø{}×{} 止口 Ø{} {holes}", k.size, k.shaft[0], k.shaft[1], k.pilot[0])).on_hover_text(format!("單位都是 mm。\n□ 法蘭邊長 {} mm\n軸 直徑 {} × 長 {} mm\n止口（定位凸緣）直徑 {} mm\n{holes}（固定螺絲孔）", k.size, k.shaft[0], k.shaft[1], k.pilot[0]));
         ui.end_row();
         if k.brake[0] > 0.0 {
             switch_row(ui, "煞車", &mut m.brake, &[(false, "無", "一般型"), (true, "附煞車", "斷電時夾住馬達軸；垂直安裝要選這個。馬達會變長")]);
@@ -787,7 +801,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
                 ui.add(DragValue::new(&mut m.ratio).range(limits::RATIO).clamp_existing_to_range(false).speed(0.01).max_decimals(3).suffix(" : 1"))
                     .on_hover_text("馬達轉幾圈，螺桿或帶輪轉一圈。大於 1 是減速");
                 for r in [1.0, 1.5, 2.0, 3.0] {
-                    if ui.small_button(format!("{r}")).clicked() {
+                    if ui.small_button(format!("{r}")).on_hover_text(format!("減速比 {r} : 1")).clicked() {
                         m.ratio = r;
                     }
                 }
@@ -797,7 +811,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             auto_count(ui, "馬達端齒數", &mut m.motor_teeth, " 齒", limits::TEETH, z.map(|z| z[0]), "自動時依減速比和軸距決定");
             auto_count(ui, "從動端齒數", &mut m.driven_teeth, " 齒", limits::TEETH, z.map(|z| z[1]), "兩端都指定時，減速比由齒數決定");
             if m.coupling == Coupling::Gear {
-                auto_row(ui, "模數", &mut m.module, "", limits::MODULE, d.as_ref().map(|d| d.module).filter(|v| *v > 0.0), "齒輪模數");
+                auto_row(ui, "模數", &mut m.module, " mm", limits::MODULE, d.as_ref().map(|d| d.module).filter(|v| *v > 0.0), "齒輪模數：節圓直徑 ÷ 齒數。兩個齒輪要相同");
             }
         }
         auto_row(ui, "馬達長度", &mut m.length, " mm", limits::MOTOR_LENGTH, Some(if m.brake && catalog::motor(m.model).brake[0] > 0.0 { catalog::motor(m.model).brake[0] } else { catalog::motor(m.model).length }), "馬達本體長度，依型錄填寫");
@@ -898,6 +912,9 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             ui.end_row();
         }
     });
+    if role == Role::Alone {
+        cutting(ui, &mut s.cutting, false);
+    }
     section(ui, "⑨", "滑台");
     grid(ui, "carriage", |ui| {
         let size = d.as_ref().map(|d| d.carriage);
@@ -1069,6 +1086,7 @@ fn xyz_editor(ui: &mut Ui, s: &mut XyzSpec, d: Option<&XyzDims>) {
         auto_row(ui, "Z 連接板厚度", &mut s.plate, " mm", limits::PLATE, d.map(|d| d.plate), "安裝板、連接板、直立板與肋板共用的板厚");
         stock_row(ui, "xyz_stock", "Z 連接件材質", &mut s.material);
     });
+    cutting(ui, &mut s.cutting, true);
     if s.mount == ZMount::OnY {
         return;
     }
@@ -1121,7 +1139,7 @@ fn xyz_editor(ui: &mut Ui, s: &mut XyzSpec, d: Option<&XyzDims>) {
             ui.label(if floor { "三角架" } else { "立柱長度" });
             let frame = d.frame.as_ref().map(|f| {
                 let post = if floor { String::new() } else { format!("{} mm；三角架", plain(d.post, 1)) };
-                format!("{post}直樑 {}、橫樑 {} mm", plain(f.upright[0], 0), plain(f.beam[0], 0))
+                format!("{post}直樑 {} mm、橫樑 {} mm", plain(f.upright[0], 0), plain(f.beam[0], 0))
             });
             ui.weak(frame.unwrap_or_else(|| format!("{} mm，{} {} mm", plain(d.post, 1), if k.kind == StandKind::Portal { "柱間淨寬" } else { "中心到立柱" }, plain(d.throat, 1))));
             ui.end_row();
@@ -1230,7 +1248,7 @@ fn table_editor(ui: &mut Ui, t: &mut TableSpec, d: Option<&TableDims>) {
                 auto_row(ui, "長軸直徑", &mut t.link_shaft, " mm", limits::LINK_SHAFT, k.map(|k| k.shaft), "自動時選不會甩動、扭轉也夠小的最小直徑");
                 if let Some(k) = k {
                     ui.label("長軸長度");
-                    ui.weak(format!("{} mm，兩端各一個 Ø{} 聯軸器", plain(k.length, 1), plain(k.coupler[0], 1)));
+                    ui.weak(format!("{} mm，兩端各一個 Ø{} mm 聯軸器", plain(k.length, 1), plain(k.coupler[0], 1)));
                     ui.end_row();
                 }
             });
@@ -1276,4 +1294,5 @@ fn table_editor(ui: &mut Ui, t: &mut TableSpec, d: Option<&TableDims>) {
         stock_row(ui, "table_stock", "連接件材質", &mut t.material);
         number_row(ui, "負載重心", &mut t.load_height, " mm", limits::LOAD_HEIGHT, 1.0, "負載的重心離 Y 滑台面多遠，用來計算滑塊的偏心負荷");
     });
+    cutting(ui, &mut t.cutting, false);
 }

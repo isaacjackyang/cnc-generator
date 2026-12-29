@@ -2,7 +2,7 @@
 //! the upper axis. Also the calculation as a document.
 
 use crate::asm::{Item, Of, Motion, Part, Source};
-use crate::book::{Check, Rows, blocks, checks, formulas, km, pairs, row, summary};
+use crate::book::{Check, Rows, axis_blocks, checks, formulas, km, pairs, row, summary};
 use crate::calc::*;
 use crate::geom::*;
 use crate::layout::{Dims, Layout};
@@ -22,8 +22,6 @@ pub(crate) fn young(s: &AxisSpec) -> f64 {
 /// A single block bears a moment as if it had this share of its length as a lever. From the static ratings C0 and M0 of common blocks.
 const SINGLE: f64 = 0.1;
 
-/// Shear modulus of steel [N/mm²].
-pub const G_STEEL: f64 = 79_300.0;
 /// Largest lag of the second axis from the twist of the long shaft [mm].
 pub const LAG: f64 = 0.1;
 /// Belts that are joined to a ring carry this share of what a belt without a joint does.
@@ -403,6 +401,11 @@ fn steps(t: &Table) -> Vec<String> {
 }
 
 pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Block> {
+    part_blocks(t, picture, true)
+}
+
+/// `alone`: there is no Z axis.
+pub(crate) fn part_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>, alone: bool) -> Vec<Block> {
     let (s, d, l) = (&t.spec, &t.dims, &t.loads);
     let p = plain;
     let h = s.kind == TableKind::H;
@@ -414,6 +417,9 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
     }
     out.push(Block::Heading("1. 檢核總表".into()));
     out.extend(summary(&table_checks(t), "，見下表與第 5 節"));
+    if alone {
+        out.extend(crate::capacity::capacity_blocks(t.capacity.get_or_init(|| crate::capacity::of_table(t))));
+    }
 
     out.push(Block::Heading("2. 平台配置".into()));
     let mut list = vec![
@@ -434,9 +440,9 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
     }
     if let Some(k) = &d.link {
         let how = if k.kind == Link::Belt {
-            format!("長皮帶 {} {}T（{}），帶輪 {} 齒", link_belt(s).name, k.belt_teeth, if k.stock { "現成長度" } else { "訂製接合" }, k.teeth)
+            format!("長皮帶 {} {} 齒（{}），帶輪 {} 齒", link_belt(s).name, k.belt_teeth, if k.stock { "現成長度" } else { "訂製接合" }, k.teeth)
         } else {
-            format!("長軸 Ø{} × {}，{}聯軸器 Ø{} × {} 兩個", k.shaft, p(k.length, 1), s.x.motor.coupler.kind.label_zh(), p(k.coupler[0], 1), p(k.coupler[1], 1))
+            format!("長軸 Ø{} × {} mm，{}聯軸器 Ø{} × {} mm 兩個", k.shaft, p(k.length, 1), s.x.motor.coupler.kind.label_zh(), p(k.coupler[0], 1), p(k.coupler[1], 1))
         };
         list.push(("X 軸連動", how));
     }
@@ -448,11 +454,11 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
 
     out.push(Block::Heading("3. X 軸承載的質量".into()));
     let total = l.upper + l.joint + l.load;
-    let mut rows: Rows = vec![row("Y 軸、連接件與負載 Mt", "Mt = MY + M連接 + M負載", format!("{} + {} + {}", p(l.upper, 2), p(l.joint, 2), p(l.load, 2)), format!("{} kg", p(total, 2)))];
+    let mut rows: Rows = vec![row("Y 軸、連接件與負載 Mt", "Mt = MY + M連接 + M負載", format!("{} kg + {} kg + {} kg", p(l.upper, 2), p(l.joint, 2), p(l.load, 2)), format!("{} kg", p(total, 2)))];
     if h {
-        rows.push(row("最重一腳的比例 k", "k = 1/2 + yG / D（Y 滑台在行程端點）", format!("D = {}", p(d.legs, 1)), format!("{} %", p(100.0 * l.share, 1))));
+        rows.push(row("最重一腳的比例 k", "k = 1/2 + yG / D（Y 滑台在行程端點）", format!("D = {} mm", p(d.legs, 1)), format!("{} %", p(100.0 * l.share, 1))));
     }
-    rows.push(row("一支 X 軸承載 MX", if h { "MX = k · Mt + X 軸另加負載" } else { "MX = Mt + X 軸另加負載" }, format!("{} + {}", p(l.carried, 2), p(s.x.load.mass, 2)), format!("{} kg", p(l.carried + s.x.load.mass, 2))));
+    rows.push(row("一支 X 軸承載 MX", if h { "MX = k · Mt + X 軸另加負載" } else { "MX = Mt + X 軸另加負載" }, format!("{} kg + {} kg", p(l.carried, 2), p(s.x.load.mass, 2)), format!("{} kg", p(l.carried + s.x.load.mass, 2))));
     out.push(formulas(rows));
     let how = if s.linked() { "MX 是比較重的那支 X 軸的負載。馬達要推動兩支 X 軸，見後面 X 軸部分的馬達總推力。" } else { "X 軸的推力、扭矩與慣量以 MX 當作負載計算，見後面的 X 軸部分。" };
     out.push(Block::Text(how.into()));
@@ -460,16 +466,16 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
         let x = &t.axes[0];
         let what = "由沒有馬達的那支軸最重時的推力與旋轉零件算出";
         let mut rows: Rows = vec![
-            row("連動件轉速 nL", "nL = 60 · v / Lx", format!("60 × {} / {}", p(s.x.load.speed, 1), p(c.per_turn, 3)), format!("{:.0} rpm", c.rpm)),
+            row("連動件轉速 nL", "nL = 60 · v / Lx", format!("60 s/min × {} mm/s / {} mm", p(s.x.load.speed, 1), p(c.per_turn, 3)), format!("{:.0} rpm", c.rpm)),
             row("連動件傳遞扭矩 TL", "TL = (F / η + Fr) · Lx / 2π", format!("F = {:.1} N；{what}", x.calc.force), format!("{} N·m", p(c.torque, 3))),
         ];
         if k.kind == Link::Belt {
-            rows.push(row("長皮帶節線長", "Lb = 2 · D + z · p", format!("2 × {} + {} × {}", p(k.distance, 2), k.teeth, link_belt(s).pitch), format!("{} mm", p(k.length, 1))));
+            rows.push(row("長皮帶節線長", "Lb = 2 · D + z · p", format!("2 × {} mm + {} 齒 × {} mm", p(k.distance, 2), k.teeth, link_belt(s).pitch), format!("{} mm", p(k.length, 1))));
             let share = if k.stock { String::new() } else { format!("，接合皮帶以 {JOINT} 倍計") };
-            rows.push(row("長皮帶拉力", "TL / r", format!("1000 × {} / {}；容許 {:.0} N{share}", p(c.torque, 3), p(parts::pulley_radii(&link_belt(s), k.teeth)[0], 2), c.pull_allowed), format!("{:.1} N", c.pull)));
+            rows.push(row("長皮帶拉力", "TL / r", format!("1000 mm/m × {} N·m / {} mm；容許 {:.0} N{share}", p(c.torque, 3), p(parts::pulley_radii(&link_belt(s), k.teeth)[0], 2), c.pull_allowed), format!("{:.1} N", c.pull)));
         } else {
-            rows.push(row("長軸臨界轉速", "nc = 9.7×10⁷ · d / Lf²（兩端支持，已含 0.8）", format!("9.7×10⁷ × {} / {}²", k.shaft, p(c.free, 1)), format!("{:.0} rpm", c.critical_rpm)));
-            rows.push(row("長軸扭轉造成的落後", "δ = TL · Lf / (G · Ip) · Lx / 2π", format!("G = {G_STEEL:.0} N/mm²，Ip = π · {}⁴ / 32", k.shaft), format!("{} mm", p(c.lag, 4))));
+            rows.push(row("長軸臨界轉速", "nc = 9.7×10⁷ · d / Lf²（兩端支持，已含 0.8）", format!("9.7×10⁷ mm·rpm × {} mm / ({} mm)²", k.shaft, p(c.free, 1)), format!("{:.0} rpm", c.critical_rpm)));
+            rows.push(row("長軸扭轉造成的落後", "δ = TL · Lf / (G · Ip) · Lx / 2π", format!("G = {G_STEEL:.0} N/mm²，Ip = π · ({} mm)⁴ / 32", k.shaft), format!("{} mm", p(c.lag, 4))));
         }
         out.push(formulas(rows));
     }
@@ -481,29 +487,30 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
         let n = a.guide.blocks;
         rows.push(row(
             &format!("{name} 軸力矩 M"),
-            "M = r × F，F = 重力 + 加速慣性力",
+            "M = r × F，F = 重力 + 加速慣性力；結果依序是滾轉 Mr／俯仰 Mp／偏擺 My",
             format!("r = ({}) mm，{} kg（含滑台）", b.lever.map(|v| p(v, 1)).join(", "), p(b.mass, 2)),
             format!("{} N·m", b.moment.map(|v| p(v.abs(), 2)).join(" / ")),
         ));
         let rails = a.guide_count();
-        let arm = if n > 1 { format!("(Mp + My) / {}（= {rails}·Σx²／xmax，xmax = {}）", p(arm(n, rails, dims), 1), p(dims.block_shift, 1)) } else { format!("(Mp + My) / ({rails} · {SINGLE} · {})", p(dims.block_length, 1)) };
-        let tilting = if a.low_load() { format!("{arm}（未計滾轉 Mr）") } else { format!("Mr / ({n} · {}) + {arm}", p(dims.spacing, 1)) };
+        let arm = if n > 1 { format!("(Mp + My) / {} mm（= {rails}·Σx²／xmax，xmax = {} mm）", p(arm(n, rails, dims), 1), p(dims.block_shift, 1)) } else { format!("(Mp + My) / ({rails} · {SINGLE} · {} mm)", p(dims.block_length, 1)) };
+        let tilting = if a.low_load() { format!("{arm}（未計滾轉 Mr）") } else { format!("Mr / ({n} · {} mm) + {arm}", p(dims.spacing, 1)) };
         rows.push(row(
             &format!("{name} 軸單一滑塊負荷 P"),
             "P = fw · (F / 滑塊數 + 力矩分量)",
-            format!("{SHOCK} × ({:.1} + {:.1})；力矩分量 = {tilting}", b.direct, b.tilting),
+            format!("{SHOCK} × ({:.1} N + {:.1} N)；力矩分量 = {tilting}", b.direct, b.tilting),
             format!("{:.1} N", b.load),
         ));
-        rows.push(row(&format!("{name} 軸滑塊壽命"), "Lh = 50 · (C / P)³", format!("50 × ({:.0} / {:.1})³", 1e3 * rating(a), b.load), km(b.life)));
+        rows.push(row(&format!("{name} 軸滑塊壽命"), "Lh = 50 · (C / P)³", format!("50 km × ({:.0} N / {:.1} N)³", 1e3 * rating(a), b.load), km(b.life)));
     }
     let i = format!("I = {:.0} mm⁴", l.section);
     if h {
-        rows.push(row("橫樑中央下垂 δ", "δ = P·D³ / (48·E·I) + 5·q·D⁴ / (384·E·I)", format!("P = {:.1} N，q = {} N/mm，D = {}，{i}", l.point * G, p(l.line * G, 4), p(l.span, 1)), format!("{} mm", p(l.bending, 4))));
+        rows.push(row("橫樑中央下垂 δ", "δ = P·D³ / (48·E·I) + 5·q·D⁴ / (384·E·I)", format!("P = {:.1} N，q = {} N/mm，D = {} mm，{i}", l.point * G, p(l.line * G, 4), p(l.span, 1)), format!("{} mm", p(l.bending, 4))));
     } else {
-        rows.push(row("Y 軸端點下垂 δ", "δ = P·a³ / (3·E·I) + q·b⁴ / (8·E·I)", format!("P = {:.1} N，a = {}，q = {} N/mm，{i}", l.point * G, p(l.span, 1), p(l.line * G, 4)), format!("{} mm", p(l.bending, 4))));
+        rows.push(row("Y 軸端點下垂 δ", "δ = P·a³ / (3·E·I) + q·b⁴ / (8·E·I)", format!("P = {:.1} N，a = {} mm，q = {} N/mm，{i}", l.point * G, p(l.span, 1), p(l.line * G, 4)), format!("{} mm", p(l.bending, 4))));
     }
     out.push(formulas(rows));
     let (flat, side) = if s.y_pose == Pose::Flat { (l.section, l.section_other) } else { (l.section_other, l.section) };
+    out.push(Block::Text(format!("Y 軸底座上下振動的自然頻率約 {:.0} Hz（f ≈ √(g / δ) / 2π，只算底座彎曲；加工時的激振頻率要避開它）。", crate::capacity::hertz(l.bending))));
     out.push(Block::Text(format!("Y 軸底座斷面的慣性矩：橫著 {flat:.0} mm⁴，立著 {side:.0} mm⁴（立著是橫著的 {} 倍）。", p(side / flat, 1))));
 
     out.push(Block::Heading("5. 警告與注意事項".into()));
@@ -518,11 +525,11 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
 
     out.push(Block::Heading("7. 平台部分的假設".into()));
     let mut list = vec![
-        "本計算書由 cnc-gen 依輸入參數自動產生，用於選型概算；連接板、直立板、肋板、腳座與螺絲的強度沒有計算，正式製作前請由設計者覆核。".to_string(),
+        "本計算書由 cnc-gen 依輸入參數自動產生，用於選型概算；連接板、直立板、肋板、腳座與螺絲只在失效排行裡用手算公式概算，不是強度證明，正式製作前請由設計者覆核。".to_string(),
         format!("下垂只算 Y 軸底座本身（E = {:.0} N/mm²），不計滑軌的補強，也不計連接處與滑塊的變形；兩支鋁擠型視為各自受力。", young(&s.y)),
         format!("每軌只有一個滑塊時，俯仰力矩由滑塊本身承受，力臂以滑塊長度的 {SINGLE} 倍估計。"),
         "每軌有多個滑塊時，假設滑台是剛體、各滑塊等距，力矩依離中心的距離分配。滑台越長越容易撓曲，實際上靠近負載的滑塊會多受力。".into(),
-        "切削力只算入各軸的推力，沒有算入力矩。".into(),
+        "各軸設定的切削力只算入推力；要連力矩一起算，請填「失效排行的切削力」，結果在第 1 節的失效排行。".into(),
     ];
     if h {
         list.push("H 型把橫樑當作兩端簡支。".to_string() + match s.link {
@@ -535,10 +542,10 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
 
     for (name, m) in t.named() {
         out.push(Block::Title(format!("{name} 軸 計算")));
-        for b in blocks(m, None).into_iter().skip(2) {
+        for b in axis_blocks(m, None, false).into_iter().skip(2) {
             out.push(match b {
                 Block::Heading(t) => Block::Heading(format!("{name}{t}")),
-                Block::Text(t) => Block::Text(t.replace("第 10 節", &format!("第 {name}10 節"))),
+                Block::Text(t) => Block::Text(t.replace("第 11 節", &format!("第 {name}11 節"))),
                 Block::Bullet(t) if t.starts_with("本計算書由") => continue,
                 b => b,
             });
@@ -548,11 +555,11 @@ pub fn table_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>) -> Ve
 }
 
 /// The whole document as a Word file.
-pub fn table_book(t: &Table) -> Result<Vec<u8>, String> {
+pub fn table_book(t: &Table, ranking: Vec<Block>) -> Result<Vec<u8>, String> {
     let size = (1600, 1000);
     let png = crate::render::render_png(&t.parts, &t.items, t.reach(), crate::render::View::Iso, size, [0.0; 3])?;
     t.clashes();
-    Ok(document(&table_blocks(t, Some((png, size))), "雙軸平台 設計計算書"))
+    Ok(document(&crate::book::after_first(table_blocks(t, Some((png, size))), ranking), "雙軸平台 設計計算書"))
 }
 
 #[cfg(test)]

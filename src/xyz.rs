@@ -7,6 +7,8 @@
 
 use crate::asm::*;
 use crate::catalog::*;
+use crate::capacity::Capacity;
+use crate::failure::Weak;
 use crate::clash::{Clash, clashes};
 use crate::geom::*;
 use crate::layout::{Dims, Layout, Pad, layout_on, up_to};
@@ -18,7 +20,7 @@ use crate::table::{Corner, GAP, RIB, SOLID, Table, Top, clear_of, cloud, down, e
 use crate::tablecalc::Bearing;
 use crate::xyzcalc::{ZLoads, split_loads, z_loads};
 use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Between the columns and what moves beside them.
 const BESIDE: f64 = 10.0;
@@ -109,12 +111,29 @@ pub struct Xyz {
     /// X and Y, if one of them is independent; the load of the other one contains the Z axis.
     pub apart: Option<[Model; 2]>,
     pub z: Model,
-    pub parts: Vec<Part>,
-    pub items: Vec<Item>,
+    pub parts: Arc<Vec<Part>>,
+    pub items: Arc<Vec<Item>>,
     pub dims: XyzDims,
     pub loads: ZLoads,
     pub notes: Vec<String>,
+    halves: Option<Halves>,
     clashes: OnceLock<Vec<Clash>>,
+    pub(crate) capacity: OnceLock<Vec<Capacity>>,
+    pub(crate) failures: OnceLock<Vec<Weak>>,
+}
+
+/// What `split_loads` needs, for calculating a machine with an independent axis again: see `Bed`.
+#[derive(Clone)]
+struct Halves {
+    at: Frame,
+    stand: StandDims,
+    pads: Vec<f64>,
+    /// The Z axis with its load and its connection.
+    top: Top,
+    beam: AxisSpec,
+    /// Y is the independent one.
+    other: bool,
+    turn: Frame,
 }
 
 /// What has to be known of the Z axis before its place is chosen, in its own frame: X is up, Z the way its carriage looks.
@@ -1310,13 +1329,13 @@ impl Xyz {
                     }
                 }
                 b.hung.at = within(&turn, &b.hung.at);
-                two = Some((all, sag, axes));
+                two = Some((all, sag, axes, Halves { at: b.at, stand: b.stand.clone(), pads: b.pads, top, beam: b.beam, other, turn }));
                 (b.hung, Some(b.stand), b.level, b.ground)
             }
             ZMount::Apart => {
                 let xy = Table::build(&s.table, tol)?;
                 let (hung, stand, level) = apart(s, tol, t, &p, &xy)?;
-                (parts, items) = (xy.parts.clone(), xy.items.clone());
+                (parts, items) = (xy.parts.to_vec(), xy.items.to_vec());
                 hung.join(&mut parts, &mut items, [Of::Z, Of::Z], &world);
                 let ground = xy.dims.ground;
                 table = Some(xy);
@@ -1324,7 +1343,7 @@ impl Xyz {
             }
             ZMount::OnY => {
                 let (xy, hung) = Xyz::on_table(s, tol, t, &p)?;
-                (parts, items) = (xy.parts.clone(), xy.items.clone());
+                (parts, items) = (xy.parts.to_vec(), xy.items.to_vec());
                 hung.join(&mut parts, &mut items, [Of::ZOnY, Of::Y], &world);
                 let ground = xy.dims.ground;
                 table = Some(xy);
@@ -1362,12 +1381,53 @@ impl Xyz {
         notes.extend(hung.l.notes.iter().filter(below).map(|n| format!("Z 軸：{n}")));
         let total = hung.top(s).mass;
         let mut loads = z_loads(s, &hung.l, &hung.at, dims.stand.as_ref(), total);
-        let apart = two.map(|(all, sag, axes)| {
+        let (apart, halves) = two.map(|(all, sag, axes, halves)| {
             (loads.below, loads.sag) = (Some(all), Some(sag));
+            (axes, halves)
+        }).unzip();
+        let z = Model::of(s.z.clone(), hung.l);
+        Ok(Xyz { spec: s.clone(), table, apart, z, parts: Arc::new(parts), items: Arc::new(items), dims, loads, notes, halves, clashes: OnceLock::new(), capacity: OnceLock::new(), failures: OnceLock::new() })
+    }
+
+    /// The same parts with other loads. `s` may differ only in them.
+    pub(crate) fn loaded(&self, s: XyzSpec) -> Xyz {
+        let more = s.z.load.mass - self.spec.z.load.mass;
+        let d = &self.z.layout.dims;
+        // the load of Z in the lowest and in the highest place, like `Hung::top`
+        let places = |at: &Frame| [-0.5, 0.5].map(|k| at.point(V3::Z * (d.carriage_z + d.carriage[2] + s.load_height)) + V3::Z * (k * d.usable_travel));
+        let mut dims = self.dims.clone();
+        let mut below = None;
+        let mut halves = self.halves.clone();
+        let apart = self.apart.as_ref().zip(halves.as_mut()).map(|(axes, h)| {
+            // the place of Z before the machine is turned
+            let own = |v: V3| v3(v.dot(h.turn.x), v.dot(h.turn.y), v.dot(h.turn.z));
+            h.top = h.top.plus(more, &places(&dims.at).map(|p| own(p - h.turn.o)));
+            if let Some(f) = &mut h.stand.frame {
+                // the load itself is at Y = 0
+                let mass = f.z[0] + more;
+                (f.z[1], f.z[0]) = (f.z[1] * f.z[0] / mass, mass);
+            }
+            dims.stand = Some(h.stand.clone());
+            let [low, high] = if h.other { [&axes[1], &axes[0]] } else { [&axes[0], &axes[1]] };
+            let (mut all, sag) = split_loads(&s, &low.layout, &high.layout, &h.at, &h.top, &h.stand, &h.pads);
+            h.beam.load = s.beam().0.load.clone();
+            let mut beam = h.beam.clone();
+            beam.load.mass += h.top.mass;
+            let mut axes = [low.loaded(s.bed().clone()), high.loaded(beam)];
+            if h.other {
+                axes.reverse();
+                all.bearings.reverse();
+            }
+            below = Some((all, sag));
             axes
         });
-        let z = Model::of(s.z.clone(), hung.l);
-        Ok(Xyz { spec: s.clone(), table, apart, z, parts, items, dims, loads, notes, clashes: OnceLock::new() })
+        let table = self.table.as_ref().map(|t| t.loaded(s.table.clone(), t.fixed.top.as_ref().map(|q| q.plus(more, &places(&dims.at)))));
+        let mut loads = z_loads(&s, &self.z.layout, &dims.at, dims.stand.as_ref(), self.loads.total + more);
+        if let Some((all, sag)) = below {
+            (loads.below, loads.sag) = (Some(all), Some(sag));
+        }
+        let z = self.z.loaded(s.z.clone());
+        Xyz { spec: s, table, apart, z, parts: self.parts.clone(), items: self.items.clone(), dims, loads, notes: self.notes.clone(), halves, clashes: OnceLock::new(), capacity: OnceLock::new(), failures: OnceLock::new() }
     }
 
     /// Z on the Y axis of a table. A Y axis on its side is raised until Z passes over what is below.

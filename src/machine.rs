@@ -149,10 +149,11 @@ impl Machine {
     }
     /// The design calculation as a Word file.
     pub fn book(&self) -> Result<Vec<u8>, String> {
+        let ranking = crate::failure::failure_blocks(self);
         match self {
-            Machine::Axis(m) => book::book(m),
-            Machine::Table(t) => tablecalc::table_book(t),
-            Machine::Xyz(t) => xyzcalc::xyz_book(t),
+            Machine::Axis(m) => book::book(m, ranking),
+            Machine::Table(t) => tablecalc::table_book(t, ranking),
+            Machine::Xyz(t) => xyzcalc::xyz_book(t, ranking),
         }
     }
     /// The axis with this number: 0 is X or the only axis, 1 is Y, 2 is the second X axis of a table if it is calculated on its own, 3 is Z.

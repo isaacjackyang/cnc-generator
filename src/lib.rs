@@ -7,6 +7,8 @@ pub mod asm;
 pub mod book;
 pub mod bspline;
 pub mod calc;
+pub mod capacity;
+pub mod failure;
 pub mod catalog;
 pub mod clash;
 mod cover;

@@ -6,6 +6,8 @@
 
 use crate::asm::*;
 use crate::catalog::*;
+use crate::capacity::Capacity;
+use crate::failure::Weak;
 use crate::clash::{Clash, clashes};
 use crate::geom::*;
 use crate::calc::{Twin, turning};
@@ -16,7 +18,7 @@ use crate::parts;
 use crate::solids::*;
 use crate::tablecalc::{LinkCalc, Loads, link_calc, link_needs, loads};
 use std::f64::consts::TAU;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Free space between parts that pass each other.
 pub(crate) const GAP: f64 = 2.0;
@@ -99,13 +101,36 @@ pub struct Table {
     pub axes: [Model; 2],
     /// The second lower axis of the H type, if its motor is at another place than that of the first one.
     pub second: Option<Model>,
-    pub parts: Vec<Part>,
-    pub items: Vec<Item>,
+    pub parts: Arc<Vec<Part>>,
+    pub items: Arc<Vec<Item>>,
     pub dims: TableDims,
     pub loads: Loads,
     pub link: Option<LinkCalc>,
     pub notes: Vec<String>,
+    pub(crate) fixed: Fixed,
     clashes: OnceLock<Vec<Clash>>,
+    pub(crate) capacity: OnceLock<Vec<Capacity>>,
+    pub(crate) failures: OnceLock<Vec<Weak>>,
+}
+
+/// What does not change with the loads, for calculating again without making the parts.
+#[derive(Clone)]
+pub(crate) struct Fixed {
+    first_joint: usize,
+    lower: Vec<Dims>,
+    /// What a link adds to the motor: moving parts of the second axis, turning parts, and efficiency.
+    twin: Option<Twin>,
+    /// Turning parts of the second lower axis.
+    second: f64,
+    pub top: Option<Top>,
+}
+
+impl Top {
+    /// With another mass at `places`, one for each center.
+    pub fn plus(&self, more: f64, places: &[V3]) -> Top {
+        let mass = self.mass + more;
+        Top { mass, centers: self.centers.iter().zip(places).map(|(c, p)| (*c * self.mass + *p * more) * (1.0 / mass)).collect() }
+    }
 }
 
 /// One of the lower axes.
@@ -1082,29 +1107,44 @@ impl Table {
             notes.push("兩支 X 軸的馬達位置或擺法不同，兩顆馬達的轉向可能相反；接線後先低速試轉，方向不對就在控制器反向".into());
         }
         notes.extend(upper.notes.iter().filter(|n| !below(n)).map(|n| format!("Y 軸：{n}")));
-        let loads = loads(s, &parts, &items, first_joint, &dims, &(0..legs.len()).map(|k| &under(k).l.dims).collect::<Vec<_>>(), &upper, top.as_ref());
-        let mut x = axis.clone();
+        let lower = (0..legs.len()).map(|k| under(k).l.dims.clone()).collect();
         // the motor of a linked axis moves the other leg as well
         let twin = link_parts.as_ref().map(|l| {
             let other = &lowers[1].l;
-            let own: f64 = other.items.iter().map(|i| other.parts[i.part].mass() * i.motion.follow()).sum();
-            let rest = loads.upper + loads.joint + loads.load - loads.carried;
-            Twin { mass: own + rest + x.load.mass, turning: turning(&other.parts, &other.items) + turning(&l.parts, &l.items), efficiency: if s.link == Link::Belt { 0.95 } else { 1.0 } }
+            let own = other.items.iter().map(|i| other.parts[i.part].mass() * i.motion.follow()).sum();
+            Twin { mass: own, turning: turning(&other.parts, &other.items) + turning(&l.parts, &l.items), efficiency: if s.link == Link::Belt { 0.95 } else { 1.0 } }
         });
         let second = lowers.get(1).map_or(0.0, |u| turning(&u.l.parts, &u.l.items));
-        x.load.mass += loads.carried;
         // an axis with its motor at another place is calculated on its own
-        let apart = (!linked && lowers.len() > 1 && other != axis).then(|| {
-            let mut x = other;
+        let apart = (!linked && lowers.len() > 1 && other != axis).then(|| Arc::new(lowers.remove(1).l));
+        let layouts = [Arc::new(lowers.swap_remove(0).l), Arc::new(upper)];
+        Ok(Table::settled(s.clone(), layouts, apart, Arc::new(parts), Arc::new(items), dims, notes, Fixed { first_joint, lower, twin, second, top }))
+    }
+
+    /// Everything that depends on the loads.
+    #[allow(clippy::too_many_arguments)]
+    fn settled(s: TableSpec, [lower, upper]: [Arc<Layout>; 2], apart: Option<Arc<Layout>>, parts: Arc<Vec<Part>>, items: Arc<Vec<Item>>, dims: TableDims, notes: Vec<String>, fixed: Fixed) -> Table {
+        let loads = loads(&s, &parts, &items, fixed.first_joint, &dims, &fixed.lower.iter().collect::<Vec<_>>(), &upper, fixed.top.as_ref());
+        let mut x = s.lower();
+        let twin = fixed.twin.as_ref().map(|t| Twin { mass: t.mass + loads.upper + loads.joint + loads.load - loads.carried + x.load.mass, ..t.clone() });
+        x.load.mass += loads.carried;
+        let second = apart.map(|l| {
+            let mut x = s.second().0;
             x.load.mass += loads.carried;
-            Model::of(x, lowers.remove(1).l)
+            Model::of(x, l)
         });
-        let lower = lowers.swap_remove(0).l;
         let x = Model::with_twin(x, lower, twin.as_ref());
         let mut y = s.y.clone();
         y.load.mass = loads.load;
-        let link = dims.link.as_ref().map(|d| link_calc(s, d, &x, second));
-        Ok(Table { spec: s.clone(), axes: [x, Model::of(y, upper)], second: apart, parts, items, dims, loads, link, notes, clashes: OnceLock::new() })
+        let link = dims.link.as_ref().map(|d| link_calc(&s, d, &x, fixed.second));
+        Table { axes: [x, Model::of(y, upper)], spec: s, second, parts, items, dims, loads, link, notes, fixed, clashes: OnceLock::new(), capacity: OnceLock::new(), failures: OnceLock::new() }
+    }
+
+    /// The same parts with other loads. `s` may differ only in them; `top`: what the Y carriage carries besides.
+    pub(crate) fn loaded(&self, s: TableSpec, top: Option<Top>) -> Table {
+        let layouts = [&self.axes[0], &self.axes[1]].map(|m| m.layout.clone());
+        let apart = self.second.as_ref().map(|m| m.layout.clone());
+        Table::settled(s, layouts, apart, self.parts.clone(), self.items.clone(), self.dims.clone(), self.notes.clone(), Fixed { top, ..self.fixed.clone() })
     }
 
     /// How far the carriages move from the middle to both sides.
@@ -1191,7 +1231,7 @@ mod tests {
                     continue;
                 }
             };
-            for p in &t.parts {
+            for p in t.parts.iter() {
                 if p.mesh.open_edges() != 0 || p.mesh.volume() <= 0.0 {
                     bad.push(format!("{name}: {} {} is not closed", p.name, p.spec));
                 }

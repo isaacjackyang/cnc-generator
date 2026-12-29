@@ -91,9 +91,22 @@ pub struct Calc {
     pub stop_way: f64,
     pub stop_strain: f64,
     pub stop_force: f64,
+    /// Pushing force at the carriage at the working speed [N]: what the motor gives with its safety factor, what the weakest part of the drive
+    /// allows and which one that is, and what is left for work after friction and weight.
+    pub thrust_motor: f64,
+    pub thrust_drive: f64,
+    pub thrust_part: &'static str,
+    pub thrust_free: f64,
+    /// Screw under `force` with the carriage at its far end: how much its length changes, and how far the carriage lags because it is twisted
+    /// [mm]; stiffness of both together [N/µm]. 0 without a screw.
+    pub screw_stretch: f64,
+    pub screw_twist: f64,
+    pub screw_stiffness: f64,
     pub warnings: Vec<String>,
 }
 
+/// Shear modulus of steel [N/mm²].
+pub const G_STEEL: f64 = 79_300.0;
 /// Diameter of a rolled ball screw [mm] times its speed [rpm].
 pub const BALL_SPEED: f64 = 50_000.0;
 /// Least safety factor of the torque.
@@ -345,6 +358,30 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
         if c.deflection > BENDING {
             warn(format!("光軸在行程中央下垂約 {} mm，請加粗光軸、縮短行程，或改用 SBR 導軌或線性滑軌", plain(c.deflection, 2)));
         }
+    }
+    // pushing force that the motor and every part of the drive allow
+    let per_torque = c.efficiency / way;
+    let torque = if m.stepper() { c.torque_available } else { c.torque_available.min(c.torque_lasting) };
+    c.thrust_motor = (torque / SAFETY * per_torque - (c.motor_force - c.motor_inertia_force - (c.force - c.force_inertia))).max(0.0);
+    let mut parts = Vec::new();
+    if let Some(k) = &screw_model {
+        parts.push((c.buckling, "螺桿挫曲"));
+        parts.extend(s.drive.units().map(|(u, _)| (u.load, "支撐座軸向負荷")));
+        parts.push(if k.ball { (k.rating / SHOCK * (k.lead / LIFE).cbrt(), "滾珠螺桿壽命") } else { (k.rating, "螺帽牙面壓力") });
+    } else {
+        parts.push((b.pull, "主皮帶拉力"));
+    }
+    if c.offset_pull > 0.0 {
+        parts.push((c.offset_pull * 1e-3 * parts::pulley_radii(&belt(m.belt), d.offset_teeth[0].max(1))[0] * per_torque, "偏置皮帶拉力"));
+    }
+    (c.thrust_drive, c.thrust_part) = parts.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default();
+    c.thrust_free = (c.thrust_motor.min(c.thrust_drive) - c.force_friction - c.force_weight).max(0.0);
+    if let Some(k) = &screw_model {
+        // one end holds the screw along its axis; the torque comes from the other force and the lead
+        let per_newton = d.free_length / (E_STEEL * PI / 4.0 * k.root.powi(2));
+        let twist = k.lead * k.lead / (TAU * TAU * k.efficiency) * d.free_length / (G_STEEL * PI / 32.0 * k.root.powi(4));
+        (c.screw_stretch, c.screw_twist) = (c.force * per_newton, c.force * twist);
+        c.screw_stiffness = 1e-3 / (per_newton + twist);
     }
     if vertical && !holding(s, &m).1 {
         warn("垂直安裝而且傳動不會自鎖：斷電時滑台會掉下來，馬達要有煞車".into());
