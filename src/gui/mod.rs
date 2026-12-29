@@ -5,6 +5,8 @@ mod icons;
 mod view3d;
 mod window;
 
+use crate::capacity::{Capacity, hertz};
+use crate::failure::Weak;
 use crate::agent;
 use crate::export::{What, export};
 use crate::geom::plain;
@@ -114,6 +116,9 @@ pub struct App {
     tx: mpsc::Sender<Built>,
     rx: mpsc::Receiver<Built>,
     view: View3D,
+    /// Whether what fails first is red, and the entry of the ranking that is red instead.
+    show_weak: bool,
+    chosen_weak: Option<String>,
     /// What decides how large the machine is that the camera looks at.
     looked_at: Option<String>,
     /// Places of the carriages from -1 (left, front, below) to 1 (right, back, above), and where they go.
@@ -195,6 +200,8 @@ impl App {
             tx,
             rx,
             view: View3D::default(),
+            show_weak: true,
+            chosen_weak: None,
             looked_at: None,
             pos: [0.0; 3],
             forward: [true; 3],
@@ -378,6 +385,16 @@ impl App {
             // this takes longer and is only worth it for the last change
             std::thread::sleep(Duration::from_millis(300));
             if let Some(m) = model.filter(|_| latest.load(Ordering::Relaxed) == version) {
+                let _ = timed(|| Ok(m.failures().len()));
+                ctx.request_repaint();
+                if latest.load(Ordering::Relaxed) != version {
+                    return;
+                }
+                let _ = timed(|| Ok(m.capacity().len()));
+                ctx.request_repaint();
+                if latest.load(Ordering::Relaxed) != version {
+                    return;
+                }
                 let _ = timed(|| Ok(m.clashes().len()));
                 ctx.request_repaint();
             }
@@ -626,6 +643,7 @@ impl App {
             }
         });
         let half = self.model.as_ref().map_or([0.0; 3], |m| m.reach());
+        self.view.marked = self.weak_items();
         let size = vec2(width, ui.available_height() - 4.0 - 28.0 * half.iter().filter(|h| **h > 0.0).count().max(1) as f32);
         let rect = self.view.ui(ui, size, std::array::from_fn(|k| self.pos[k] * half[k]), self.playing).rect;
         self.play_bar(ui, half);
@@ -694,16 +712,81 @@ impl App {
         }
     }
 
+    /// What fails first; a click makes it red in the picture.
+    fn ranking(&mut self, ui: &mut egui::Ui, all: Option<&[Weak]>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("失效排行").size(15.0).strong()).on_hover_text("最先失效的排在最上面。手算公式概算，用來找弱點，不能當強度證明");
+            ui.checkbox(&mut self.show_weak, "標紅").on_hover_text("在 3D 預覽把最弱（或點選）的零件標成紅色，會透過前面的零件看到");
+        });
+        let Some(all) = all else {
+            ui.weak("失效排行計算中…");
+            return;
+        };
+        ui.weak("安全係數：負荷再放大幾倍才會失效").on_hover_text("轉速類的項目是轉速再提高幾倍。\n紅色：低於需要值，會失效\n橘色：夠，但比需要值多不到一半\n綠色：夠");
+        let head = |ui: &mut egui::Ui| {
+            for (t, hint) in [("名次", "依「安全係數 ÷ 需要值」由小到大"), ("安全係數", "負荷再放大幾倍才會失效"), ("需要", "至少要有的安全係數。壽命、轉速等檢核的容許值已含餘裕，所以只要 1 倍"), ("位置", "點一下，3D 預覽會把它標成紅色")] {
+                ui.weak(t).on_hover_text(hint);
+            }
+            ui.end_row();
+        };
+        let row = |ui: &mut egui::Ui, n: usize, w: &Weak, chosen: &mut Option<String>| {
+            let color = if !w.ok() { ERR } else if w.rank() < 1.5 { WARN } else { OK };
+            ui.weak(format!("{}", n + 1));
+            ui.label(RichText::new(format!("{} 倍", w.times())).strong().color(color)).on_hover_text(format!("安全係數 {} 倍，需要 {} 倍以上", w.times(), plain(w.wanted, 2)));
+            ui.weak(format!("≥ {} 倍", plain(w.wanted, 2)));
+            let on = chosen.as_ref().map_or(n == 0, |c| *c == w.name);
+            let text = format!("{}\n{}\n{}", w.name, w.mode, w.detail);
+            if ui.add(egui::Button::selectable(on, &w.name).truncate()).on_hover_text(text).clicked() {
+                *chosen = Some(w.name.clone());
+            }
+            ui.end_row();
+        };
+        if self.chosen_weak.as_ref().is_some_and(|c| !all.iter().any(|w| w.name == *c)) {
+            self.chosen_weak = None;
+        }
+        let chosen = &mut self.chosen_weak;
+        egui::Grid::new("ranking").num_columns(4).spacing([8.0, 2.0]).show(ui, |ui| {
+            head(ui);
+            all.iter().take(SHOWN).enumerate().for_each(|(n, w)| row(ui, n, w, chosen));
+        });
+        if let Some(w) = chosen.as_ref().map_or(all.first(), |c| all.iter().find(|w| w.name == *c)) {
+            ui.label(RichText::new(format!("會怎麼壞：{}", w.mode)).color(if w.ok() { WARN } else { ERR }));
+            ui.weak(&w.detail);
+        }
+        if all.len() > SHOWN {
+            ui.collapsing(format!("其餘 {} 項", all.len() - SHOWN), |ui| {
+                egui::Grid::new("ranking_rest").num_columns(4).spacing([8.0, 2.0]).show(ui, |ui| all.iter().enumerate().skip(SHOWN).for_each(|(n, w)| row(ui, n, w, chosen)));
+            });
+        }
+    }
+
+    /// The items that are red in the picture that is shown.
+    pub fn marked(&self) -> &[usize] {
+        &self.view.marked
+    }
+
+    /// Those of the chosen entry of the ranking, or of the weakest.
+    fn weak_items(&self) -> Vec<usize> {
+        let all = self.shown().filter(|_| self.show_weak).and_then(|m| m.known_failures()).unwrap_or_default();
+        let one = self.chosen_weak.as_ref().and_then(|c| all.iter().find(|w| w.name == *c)).or(all.first());
+        one.map(|w| w.items.clone()).unwrap_or_default()
+    }
+
     fn results_panel(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(ui.available_width());
         let Some(m) = self.shown().cloned() else { return };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("主要尺寸").size(15.0).strong());
+            ui.label(RichText::new("建議負載").size(15.0).strong());
             if self.error.is_some() {
                 ui.colored_label(WARN, "上一個有效的設計");
             }
         });
         let alone = m.axis().is_some();
+        capacities(ui, m.known_capacity());
+        ui.separator();
+        self.ranking(ui, m.known_failures());
+        ui.separator();
+        ui.label(RichText::new("主要尺寸").size(15.0).strong());
         if let Some(t) = m.table() {
             pairs(ui, "table", table_sizes(t));
         }
@@ -730,6 +813,9 @@ impl App {
         }
         let Some(one) = m.nth(if alone { 0 } else { self.chosen }).or_else(|| m.nth(0)) else { return };
         let mut sizes = axis_sizes(one);
+        if alone && let Some(b) = crate::capacity::bridge(one) {
+            sizes.push(("只鎖兩端時下垂", format!("{} mm（自然頻率約 {:.0} Hz）", plain(b.sag, 3), b.hertz)));
+        }
         if alone {
             sizes.push(("總重（不含負載）", format!("{:.2} kg", m.mass())));
         }
@@ -757,7 +843,8 @@ impl App {
             }
         };
         ui.separator();
-        ui.label(RichText::new("零件表").size(15.0).strong());
+        ui.label(RichText::new("零件表").size(15.0).strong()).on_hover_text("規格裡沒有寫單位的尺寸都是 mm：板材是長×寬×厚，螺絲是牙徑×長度");
+        ui.weak("規格的尺寸單位：mm");
         egui::ScrollArea::vertical().id_salt("parts").auto_shrink([false, false]).show(ui, |ui| {
             let mut group = None;
             let width = (ui.available_width() - 175.0).max(100.0);
@@ -773,7 +860,7 @@ impl App {
                         ui.set_width(width);
                         ui.add(egui::Label::new(&r.spec).truncate()).on_hover_text(&r.spec);
                     });
-                    ui.label(format!("×{}", r.count));
+                    ui.label(format!("{} 件", r.count));
                     ui.end_row();
                 }
             });
@@ -817,13 +904,132 @@ impl App {
     }
 }
 
+/// Entries of the ranking that are always in sight.
+const SHOWN: usize = 6;
+
 type Pairs = Vec<(&'static str, String)>;
+
+/// How much may be put on the machine, and what comes to its limit first.
+fn capacities(ui: &mut egui::Ui, all: Option<&[Capacity]>) {
+    let Some(all) = all else {
+        ui.weak("建議負載計算中…");
+        return;
+    };
+    egui::Grid::new("capacity").num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+        for (t, hint) in [
+            ("放在哪裡", "負載放在哪個滑台上"),
+            ("建議", "平常使用的最大負載（kg）：所有檢核都通過，而且步進馬達的負載慣量比在 10 倍以內"),
+            ("上限", "所有檢核都還通過的最大負載（kg），再重就有一項不通過"),
+            ("先到上限的檢核", "負載超過上限時，最先不通過的那一項"),
+        ] {
+            ui.label(RichText::new(t).weak()).on_hover_text(hint);
+        }
+        ui.end_row();
+        for c in all {
+            ui.label(c.name).on_hover_text(c.hint);
+            let [advised, most] = c.texts();
+            let now = c.now.map_or(String::new(), |v| format!("目前 {} kg。", plain(v, 2)));
+            let color = if c.easy() { OK } else if c.ok() { WARN } else { ERR };
+            ui.label(RichText::new(advised).strong().color(color)).on_hover_text(format!("{now}以目前的速度、加速度與其他負載計算；步進馬達的負載慣量比在 10 倍以內"));
+            ui.label(most).on_hover_text(format!("{now}所有檢核都還通過的最大負載；容許值已含安全係數"));
+            let limit = if c.limit.is_empty() { "—" } else { &c.limit };
+            let full = if c.note.is_empty() { limit.to_string() } else { format!("{limit}\n{}", c.note) };
+            ui.add(egui::Label::new(RichText::new(limit).weak()).truncate()).on_hover_text(full);
+            ui.end_row();
+        }
+    });
+}
+
+/// What a value in the lists of results tells.
+fn meaning(name: &str) -> &'static str {
+    // the ends of a cover have the same values
+    let name = name.strip_prefix("馬達端").or(name.strip_prefix("尾端")).unwrap_or(name);
+    match name {
+        "外形 X×Y×Z" => "整台機器的外形：左右 × 前後 × 上下，滑台在中央",
+        "Y 滑台面高度" => "放工件的面離機台面多高",
+        "兩腳間距" => "Y 軸兩個連接板中心的距離",
+        "長皮帶" => "連動兩支 X 軸的皮帶：齒數與一圈的長度",
+        "長皮帶拉力" => "加速時長皮帶受的拉力，要小於容許值",
+        "長軸" => "連動兩支 X 軸的軸：直徑 × 長度",
+        "長軸扭轉落後" => "加速時長軸扭轉，讓遠的那支 X 軸落後多少",
+        "連接板厚度" => "軸與軸之間的連接板、直立板與肋板的板厚",
+        "滑台上的墊高" => "滑台與連接板之間墊高塊的高度",
+        "一支 X 軸最多承載" => "Y 滑台走到端點時，比較重的那支 X 軸要承載的質量",
+        "X 軸承載" => "X 滑台上所有東西的質量：Y 軸、連接件與負載",
+        "滑塊壽命 X／Y" | "滑塊壽命 X／Y／Z" => "各軸滑塊的額定壽命，以走過的距離計，已算入偏心力矩；至少要 10000 km。10⁶ 是一百萬",
+        "橫樑下垂" | "Y 軸橫樑下垂" => "負載在橫樑中央時往下彎多少。Hz 是只由這個彎曲算出的上下振動自然頻率，越高越不容易晃",
+        "Y 軸懸臂下垂" | "懸臂下垂" => "負載在懸臂最遠處時往下彎多少。Hz 是只由這個彎曲算出的上下振動自然頻率，越高越不容易晃",
+        "Z 刀具下垂" => "刀具因機架彎曲而下沉多少，取行程中最差的位置。Hz 是只由這個彎曲算出的上下振動自然頻率，越高越不容易晃",
+        "只鎖兩端時下垂" => "底座只有兩端鎖住、中間懸空時，中央往下彎多少。Hz 是上下振動的自然頻率，越高越不容易晃",
+        "總重（不含負載）" => "所有零件加起來的重量",
+        "Z 滑台下緣離機台面" | "Z 滑台下緣離 X 滑台" | "Z 滑台下緣離 Y 滑台" => "Z 走到最低與最高時，Z 滑台下緣離放工件的面多高",
+        "Z 軸固定部分最低點" => "Z 軸不會上下動的部分離放工件的面多高，更高的工件會撞到",
+        "Z 滑台面伸出量" => "Z 滑台面離機架或 Y 滑台中心多遠",
+        "立柱（X 後面）" | "龍門立柱" | "單柱" => "立柱鋁擠型的斷面與長度",
+        "Z 三角架 直樑／橫樑" => "三角架直樑與橫樑的長度",
+        "Z 斜撐" => "三角架兩側斜撐的中心線長度",
+        "三角架離 X 滑台" => "三角架下緣離 X 滑台面多高",
+        "柱間淨寬" => "兩支立柱內側的距離，工件要比這個窄",
+        "中心到立柱" => "工件中心到立柱的距離",
+        "Z 軸總重（含負載）" => "搭在另一支軸上的 Z 軸總質量，那支軸要推動它",
+        "可用／機械行程" => "可用行程是平常能走的距離；機械行程是撞到端板前的總距離",
+        "兩端實際預留" => "可用行程的每一端到機械極限保留的距離",
+        "底座 長×寬×高" => "底座外形，長度沿著行程方向",
+        "滑台 長×寬×厚" => "滑台板外形，長度沿著行程方向",
+        "滑台頂面高度" => "滑台頂面離底座底面多高",
+        "導軌配置" => "導軌與螺桿的數量，以及滑塊總數",
+        "螺桿至底座中心" => "螺桿中心偏離底座中心線多少",
+        "軌心至螺桿" => "滑軌中心到螺桿中心的距離",
+        "導軌間距" => "兩支導軌中心的距離，越寬越能抗翻轉",
+        "端板厚度" => "底座兩端端板的厚度",
+        "伸縮護罩" => "護罩的種類與裝在哪一端",
+        "收合／展開" => "護罩完全收合與完全展開的長度，以及節數或褶數",
+        "板厚／搭接" => "每節護罩的板厚，以及展開時相鄰兩節重疊的長度",
+        "節間間隙" => "相鄰兩節護罩之間的間隙",
+        "內部機構" => "讓各節護罩一起動的機構",
+        "屋脊高" => "屋脊比兩側簷口高多少",
+        "褶距上限" => "風琴罩展開時，每一褶最長多少",
+        "膜厚／褶深" => "風琴罩膜材的厚度，以及褶谷到褶峰的深度",
+        "收合依據" => "收合長度是由每褶厚度或廠商長度決定",
+        "護罩外寬" => "護罩最外側的總寬度",
+        "護罩外高" => "護罩底緣到最高點的高度",
+        "最小間隙" => "護罩內側與零件之間保留的距離",
+        "底部間隙" => "底座頂面到護罩下緣的距離",
+        "外移／補回" => "護罩固定面外移到端板外多少，以及底座內仍要補回多少",
+        "護罩補回總長" | "護罩額外預留" => "為了收納護罩，底座內兩端合計多留的長度",
+        "減速比" => "馬達轉幾圈，螺桿或帶輪轉一圈；括號內是馬達端與從動端的齒數",
+        "偏置軸距" => "馬達軸與從動軸中心的距離",
+        "馬達座" => "固定馬達的方式",
+        "馬達座鎖固螺絲" => "螺絲規格 × 長度，以及顆數",
+        "聯軸器" => "外徑 × 長度；額定扭矩是能長時間傳遞的扭矩",
+        "主皮帶一圈" => "主皮帶的節線長，訂購皮帶用",
+        "馬達每轉移動" => "馬達轉一圈，滑台移動多遠",
+        "每 mm 脈波數" => "滑台移動 1 mm，控制器要送出多少脈波（步進馬達每轉 200 步，1/16 微步）",
+        "馬達轉速" => "以設定的最高速度移動時，馬達每分鐘轉幾圈",
+        "需要扭矩" => "加速時馬達要出的扭矩，也就是整個行程裡最大的",
+        "可用扭矩（估計）" => "馬達在這個轉速還能出的扭矩。型錄沒有轉速－扭矩曲線，由保持扭矩估計",
+        "可用扭矩（型錄）" => "馬達在這個轉速還能出的扭矩，取自型錄曲線",
+        "均方根／連續扭矩" => "整個循環的平均發熱扭矩，以及馬達能長時間輸出的扭矩；前者要比較小",
+        "負載慣量比" => "負載慣量是馬達轉子慣量的幾倍，越小越容易控制",
+        "扭矩餘裕" => "可用扭矩是需要扭矩的幾倍，至少要 1.5 倍",
+        "螺桿轉速／上限" => "螺桿實際轉速，以及開始甩動或超出型錄的轉速",
+        "皮帶拉力／容許" => "加速時皮帶受的拉力，以及型錄的容許值",
+        "馬達可推的力" => "可用扭矩換算到滑台上的推力，已除以 1.5 倍餘裕",
+        "傳動件容許的力" => "螺桿、螺帽、皮帶或聯軸器裡最弱的一個容許的推力",
+        "可用加工推力" => "等速移動時，扣掉摩擦與重力後還能用來加工的推力",
+        "螺桿伸縮＋扭轉" => "加速時螺桿變形讓滑台落後多少；N/µm 是剛性：推多少牛頓才會移動千分之一 mm",
+        "光軸下垂" => "負載在行程中央時，光軸往下彎多少",
+        "走完行程" => "從可用行程一端走到另一端的時間，含加減速",
+        _ => "",
+    }
+}
 
 fn pairs(ui: &mut egui::Ui, id: &str, rows: Pairs) {
     egui::Grid::new(id).num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
         for (name, value) in rows {
-            ui.label(name);
-            ui.label(RichText::new(value).strong());
+            let hint = meaning(name);
+            ui.label(name).on_hover_text(hint);
+            ui.label(RichText::new(value).strong()).on_hover_text(hint);
             ui.end_row();
         }
     });
@@ -841,10 +1047,10 @@ fn table_sizes(t: &Table) -> Pairs {
     }
     if let (Some(k), Some(c)) = (&d.link, &t.link) {
         if k.kind == Link::Belt {
-            rows.push(("長皮帶", format!("{} 齒 {}（{}）", k.belt_teeth, mm(k.length), if k.stock { "現成長度" } else { "訂製接合" })));
+            rows.push(("長皮帶", format!("{} 齒，長 {}（{}）", k.belt_teeth, mm(k.length), if k.stock { "現成長度" } else { "訂製接合" })));
             rows.push(("長皮帶拉力", format!("{:.0} N（容許 {:.0} N）", c.pull, c.pull_allowed)));
         } else {
-            rows.push(("長軸", format!("Ø{} × {}", k.shaft, mm(k.length))));
+            rows.push(("長軸", format!("Ø{} mm × {}", k.shaft, mm(k.length))));
             rows.push(("長軸扭轉落後", if c.lag < 0.001 { "< 0.001 mm".into() } else { format!("{} mm", plain(c.lag, 3)) }));
         }
     }
@@ -855,7 +1061,7 @@ fn table_sizes(t: &Table) -> Pairs {
     rows.push((if d.legs > 0.0 { "一支 X 軸最多承載" } else { "X 軸承載" }, format!("{} kg", plain(l.carried + t.spec.x.load.mass, 2))));
     let life = |v: f64| if v > 1e6 { "> 1000000 km".to_string() } else { format!("{v:.0} km") };
     rows.push(("滑塊壽命 X／Y", format!("{}／{}", life(l.bearings[0].life), life(l.bearings[1].life))));
-    rows.push((if d.legs > 0.0 { "橫樑下垂" } else { "Y 軸懸臂下垂" }, if l.bending < 0.001 { "< 0.001 mm".into() } else { format!("{} mm", plain(l.bending, 3)) }));
+    rows.push((if d.legs > 0.0 { "橫樑下垂" } else { "Y 軸懸臂下垂" }, if l.bending < 0.001 { "< 0.001 mm".into() } else { format!("{} mm（自然頻率約 {:.0} Hz）", plain(l.bending, 3), hertz(l.bending)) }));
     rows.push(("總重（不含負載）", format!("{:.2} kg", t.mass())));
     rows
 }
@@ -880,11 +1086,11 @@ fn xyz_sizes(t: &Xyz) -> Pairs {
     if let Some(k) = &d.stand {
         let portal = s.stand.kind == StandKind::Portal;
         if !s.on_floor() {
-            rows.push((if k.frame.is_some() { "立柱（X 後面）" } else if portal { "龍門立柱" } else { "單柱" }, format!("{}×{} 長 {}", plain(k.section[0], 0), plain(k.section[1], 0), mm(k.post))));
+            rows.push((if k.frame.is_some() { "立柱（X 後面）" } else if portal { "龍門立柱" } else { "單柱" }, format!("{}×{} mm，長 {}", plain(k.section[0], 0), plain(k.section[1], 0), mm(k.post))));
         }
         match &k.frame {
             Some(f) => {
-                rows.push(("Z 三角架 直樑／橫樑", format!("{} / {}", plain(f.upright[0], 0), mm(f.beam[0]))));
+                rows.push(("Z 三角架 直樑／橫樑", format!("{} ／ {}", mm(f.upright[0]), mm(f.beam[0]))));
                 rows.push(("Z 斜撐", f.brace.map_or("沒有".into(), |b| format!("兩支，長 {}", mm(b.long())))));
                 rows.push(("三角架離 X 滑台", mm(f.under)));
             }
@@ -892,7 +1098,7 @@ fn xyz_sizes(t: &Xyz) -> Pairs {
         }
     }
     if let Some(k) = &l.sag {
-        rows.push((if s.mount == ZMount::YzApart { "Z 刀具下垂" } else if s.stand.kind == StandKind::Portal { "橫樑下垂" } else { "懸臂下垂" }, if k.total() < 0.001 { "< 0.001 mm".into() } else { format!("{} mm", plain(k.total(), 3)) }));
+        rows.push((if s.mount == ZMount::YzApart { "Z 刀具下垂" } else if s.stand.kind == StandKind::Portal { "橫樑下垂" } else { "懸臂下垂" }, if k.total() < 0.001 { "< 0.001 mm".into() } else { format!("{} mm（自然頻率約 {:.0} Hz）", plain(k.total(), 3), hertz(k.total())) }));
     }
     if let Some(k) = &t.table {
         let v = k.loads.bending;
@@ -972,7 +1178,7 @@ fn axis_sizes(m: &Model) -> Pairs {
         rows.push((if cover.economy { "護罩補回總長" } else { "護罩額外預留" }, format!("{} mm", plain(d.cover_extra, 3))));
     }
     if d.offset_teeth[0] > 0 {
-        rows.push(("減速比", format!("{} : 1（{}T → {}T）", plain(d.ratio, 3), d.offset_teeth[0], d.offset_teeth[1])));
+        rows.push(("減速比", format!("{} : 1（{} 齒 → {} 齒）", plain(d.ratio, 3), d.offset_teeth[0], d.offset_teeth[1])));
         rows.push(("偏置軸距", mm(d.offset_distance)));
     }
     if d.coupler[0] > 0.0 {
@@ -982,7 +1188,7 @@ fn axis_sizes(m: &Model) -> Pairs {
             None => name.into(),
         };
         rows.push(("馬達座", mount));
-        rows.push(("馬達座鎖固螺絲", format!("M5×{}（4 顆）", plain(d.mount_bolt, 1))));
+        rows.push(("馬達座鎖固螺絲", format!("M5×{} mm（4 顆）", plain(d.mount_bolt, 1))));
         rows.push(("聯軸器", format!("Ø{} × {} mm（額定 {} N·m）", plain(d.coupler[0], 1), plain(d.coupler[1], 1), plain(d.coupler[2], 2))));
     }
     if d.belt_length > 0.0 {
@@ -995,7 +1201,7 @@ fn axis_numbers(m: &Model) -> Pairs {
     let c = &m.calc;
     let mut rows = vec![("馬達每轉移動", format!("{} mm", plain(c.per_turn, 3)))];
     if c.steps_per_mm > 0.0 {
-        rows.push(("每 mm 脈波數", format!("{}（1/16 微步）", plain(c.steps_per_mm, 3))));
+        rows.push(("每 mm 脈波數", format!("{} 脈波/mm（1/16 微步）", plain(c.steps_per_mm, 3))));
     }
     rows.push(("馬達轉速", format!("{:.0} rpm", c.motor_rpm)));
     rows.push(("需要扭矩", format!("{} N·m", plain(c.torque, 3))));
@@ -1012,6 +1218,12 @@ fn axis_numbers(m: &Model) -> Pairs {
     }
     if c.belt_pull > 0.0 {
         rows.push(("皮帶拉力／容許", format!("{:.0}／{:.0} N", c.force, c.belt_pull)));
+    }
+    rows.push(("馬達可推的力", format!("{:.0} N", c.thrust_motor)));
+    rows.push(("傳動件容許的力", format!("{:.0} N（{}）", c.thrust_drive, c.thrust_part)));
+    rows.push(("可用加工推力", format!("{:.0} N", c.thrust_free)));
+    if c.screw_stiffness > 0.0 {
+        rows.push(("螺桿伸縮＋扭轉", format!("{} mm（{} N/µm）", plain(c.screw_stretch + c.screw_twist, 4), plain(c.screw_stiffness, 1))));
     }
     if c.deflection > 0.0 {
         rows.push(("光軸下垂", format!("{} mm", plain(c.deflection, 3))));
@@ -1048,5 +1260,38 @@ impl eframe::App for App {
         self.question(&ctx);
         self.schedule();
         self.self_portrait(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{CoverKind, Example, TableExample, XyzExample};
+
+    /// Every value has a unit, and people can look up what it means.
+    #[test]
+    fn values_are_explained() {
+        let mut specs: Vec<Spec> = Example::ALL.iter().map(|e| e.spec().into()).collect();
+        for kind in [CoverKind::Roof, CoverKind::Bellows] {
+            let mut s = Example::PlateRailScrew.spec();
+            s.cover.kind = kind;
+            specs.push(s.clone().into());
+            s.cover.economy = true;
+            specs.push(s.into());
+        }
+        specs.extend(TableExample::ALL.iter().map(|e| Spec::from(e.spec())));
+        specs.extend(XyzExample::ALL.iter().map(|e| Spec::from(e.spec())));
+        for s in specs {
+            let m = Machine::build(&s, 0.5).unwrap();
+            let mut all: Pairs = m.axes().iter().flat_map(|a| axis_sizes(a).into_iter().chain(axis_numbers(a))).collect();
+            all.extend(m.table().map(table_sizes).unwrap_or_default());
+            all.extend(m.xyz().map(xyz_sizes).unwrap_or_default());
+            for (name, value) in all {
+                assert!(!meaning(name).is_empty(), "{name}");
+                let unit = ["mm", "kg", "km", "N", "rpm", " s", "倍", " : 1", "個"].iter().any(|u| value.contains(u));
+                assert!(unit || !value.contains(|c: char| c.is_ascii_digit()), "{name}: {value}");
+            }
+        }
+        assert!(!meaning("只鎖兩端時下垂").is_empty() && !meaning("總重（不含負載）").is_empty());
     }
 }

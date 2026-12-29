@@ -13,6 +13,9 @@ struct Tri {
     n: [[f32; 3]; 3],
 }
 
+/// Colour of what fails first.
+const MARKED: [f32; 3] = [0.92, 0.10, 0.08];
+
 /// Triangles and visible edges of a part in its own frame.
 struct Body {
     tris: Vec<Tri>,
@@ -270,11 +273,12 @@ impl Proj {
 
 /// Renders the scene with the carriages at `pos` into an RGB image (row-major, `w * h` pixels).
 pub fn render(scene: &Scene, pos: Spot, cam: &Camera, w: usize, h: usize, ss: f32, edges: bool, dark: bool) -> Vec<[u8; 3]> {
-    render_preview(scene, pos, cam, [w, h], ss, edges, dark, false)
+    render_preview(scene, pos, cam, [w, h], ss, edges, dark, false, &[])
 }
 
+/// `marked` items are red and show through everything in front of them.
 /// Omit steel panels from both faces and edges without changing the scene or the camera fit.
-pub(crate) fn render_preview(scene: &Scene, pos: Spot, cam: &Camera, [w, h]: [usize; 2], ss: f32, edges: bool, dark: bool, hide_cover_panels: bool) -> Vec<[u8; 3]> {
+pub(crate) fn render_preview(scene: &Scene, pos: Spot, cam: &Camera, [w, h]: [usize; 2], ss: f32, edges: bool, dark: bool, hide_cover_panels: bool, marked: &[usize]) -> Vec<[u8; 3]> {
     let (right, up, d) = cam.basis();
     let s = cam.zoom * (w.min(h) as f32) / (2.2 * scene.radius);
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
@@ -297,12 +301,13 @@ pub(crate) fn render_preview(scene: &Scene, pos: Spot, cam: &Camera, [w, h]: [us
     };
     let w_i = w as i32;
     let h_i = h as i32;
-    let bodies: Vec<(&Body, Mover)> = scene.items.iter()
-        .filter(|i| !hide_cover_panels || !scene.bodies[i.part].cover_panel)
-        .map(|i| (&scene.bodies[i.part], Mover::new(&i.placed(pos), i.stretch(pos) as f32)))
+    let bodies: Vec<(&Body, Mover, bool)> = scene.items.iter().enumerate()
+        .filter(|(_, i)| !hide_cover_panels || !scene.bodies[i.part].cover_panel)
+        .map(|(n, i)| (&scene.bodies[i.part], Mover::new(&i.placed(pos), i.stretch(pos) as f32), marked.contains(&n)))
         .collect();
     let mut projs: Vec<Proj> = Vec::with_capacity(scene.triangle_count() / 2);
-    for (t, body, mover) in bodies.iter().flat_map(|(b, m)| b.tris.iter().map(move |t| (t, b, m))) {
+    let front = 4.0 * scene.radius;
+    for (t, body, mover, mark) in bodies.iter().flat_map(|(b, m, k)| b.tris.iter().map(move |t| (t, b, m, *k))) {
         let [a, b, cc] = t.p.map(|p| proj(mover.point(p)));
         // screen y points down: front faces have negative signed area
         let area = (b.0 - a.0) * (cc.1 - a.1) - (cc.0 - a.0) * (b.1 - a.1);
@@ -321,8 +326,8 @@ pub(crate) fn render_preview(scene: &Scene, pos: Spot, cam: &Camera, [w, h]: [us
         projs.push(Proj {
             x: xs,
             y: ys,
-            z: [a.2, b.2, cc.2],
-            c: t.n.map(|n| shade(mover.normal(n), body.color)),
+            z: [a.2, b.2, cc.2].map(|z| if mark { z + front } else { z }),
+            c: t.n.map(|n| shade(mover.normal(n), if mark { MARKED } else { body.color })),
             area,
             y0: (miny.floor() as i32).max(0),
             y1: (maxy.ceil() as i32).min(h_i - 1),
@@ -388,8 +393,8 @@ pub(crate) fn render_preview(scene: &Scene, pos: Spot, cam: &Camera, [w, h]: [us
         let alpha = 0.75;
         let bias = 2.5 * ss / s + scene.radius * 2e-4;
         let width = if ss >= 2.0 { 2 } else { 1 };
-        for (e, mover) in bodies.iter().flat_map(|(b, m)| b.edges.iter().map(move |e| (e, m))) {
-            let [a, b] = e.map(|p| proj(mover.point(p)));
+        for (e, mover, mark) in bodies.iter().flat_map(|(b, m, k)| b.edges.iter().map(move |e| (e, m, *k))) {
+            let [a, b] = e.map(|p| proj(mover.point(p))).map(|p| (p.0, p.1, if mark { p.2 + front } else { p.2 }));
             let n = ((b.0 - a.0).abs().max((b.1 - a.1).abs()).ceil() as usize).clamp(1, 4096);
             let steep = (b.1 - a.1).abs() > (b.0 - a.0).abs();
             for k in 0..=n {

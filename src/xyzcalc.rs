@@ -1,6 +1,6 @@
 //! Loads on the axes of a machine with three of them, bending of its stand, checks, and the calculation as a document.
 
-use crate::book::{Check, Rows, blocks, checks, formulas, km, pairs, row, summary};
+use crate::book::{Check, Rows, axis_blocks, checks, formulas, km, pairs, row, summary};
 use crate::calc::*;
 use crate::catalog::E_PROFILE;
 use crate::geom::*;
@@ -9,7 +9,7 @@ use crate::office::{Block, Tone, document};
 use crate::params::*;
 use crate::solids::Frame;
 use crate::table::{Top, most, section};
-use crate::tablecalc::{Bearing, bearing, table_blocks, table_checks, table_warnings, young};
+use crate::tablecalc::{Bearing, bearing, part_blocks, table_checks, table_warnings, young};
 use crate::xyz::{FrameDims, StandDims, Xyz};
 
 /// Bending of a stand under the weight that it carries.
@@ -298,8 +298,8 @@ fn sag_name(m: &Xyz) -> String {
 /// How far the triangular frame of Z bends.
 fn frame_row(k: &Sag) -> Vec<(String, crate::office::Tone)> {
     let f = k.frame.clone().unwrap_or_default();
-    let brace = if f.area > 0.0 { format!("；兩支斜撐 A = {:.0} mm²，長 {}，合計拉力 {:.0} N", f.area, plain(f.long, 1), f.pull) } else { "；沒有斜撐".into() };
-    let of = format!("P = {:.1} N，q = {} N/mm，L = {}，I橫 = {:.0} mm⁴，I直 = {:.0} mm⁴，E = {:.0}{brace}", k.mass * G, plain(k.line * G, 4), plain(k.span, 1), k.section, f.upright, k.young);
+    let brace = if f.area > 0.0 { format!("；兩支斜撐 A = {:.0} mm²，長 {} mm，合計拉力 {:.0} N", f.area, plain(f.long, 1), f.pull) } else { "；沒有斜撐".into() };
+    let of = format!("P = {:.1} N，q = {} N/mm，L = {} mm，I橫 = {:.0} mm⁴，I直 = {:.0} mm⁴，E = {:.0} N/mm²{brace}", k.mass * G, plain(k.line * G, 4), plain(k.span, 1), k.section, f.upright, k.young);
     row("Z 三角架變形", "δ1：平面剛架，直樑與橫樑受彎、斜撐受拉，在刀具處的下沉", of, format!("{} mm", plain(k.beam, 4)))
 }
 
@@ -412,9 +412,9 @@ fn steps(m: &Xyz) -> Vec<String> {
 fn bearing_rows(name: &str, b: &Bearing, a: &AxisSpec) -> Rows {
     let formula = if a.low_load() { "P = fw · (F / 滑塊數 + 俯仰及偏擺分量)，未計滾轉" } else { "P = fw · (F / 滑塊數 + 力矩分量)" };
     vec![
-        row(&format!("{name} 軸力矩 M"), "M = r × F，F = 重力 + 加速慣性力", format!("r = ({}) mm，{} kg（含滑台）", b.lever.map(|v| plain(v, 1)).join(", "), plain(b.mass, 2)), format!("{} N·m", b.moment.map(|v| plain(v.abs(), 2)).join(" / "))),
-        row(&format!("{name} 軸單一滑塊負荷 P"), formula, format!("{SHOCK} × ({:.1} + {:.1})", b.direct, b.tilting), format!("{:.1} N", b.load)),
-        row(&format!("{name} 軸滑塊壽命"), "Lh = 50 · (C / P)³", format!("50 × ({:.0} / {:.1})³", 1e3 * rating(a), b.load), km(b.life)),
+        row(&format!("{name} 軸力矩 M"), "M = r × F，F = 重力 + 加速慣性力；結果依序是滾轉 Mr／俯仰 Mp／偏擺 My", format!("r = ({}) mm，{} kg（含滑台）", b.lever.map(|v| plain(v, 1)).join(", "), plain(b.mass, 2)), format!("{} N·m", b.moment.map(|v| plain(v.abs(), 2)).join(" / "))),
+        row(&format!("{name} 軸單一滑塊負荷 P"), formula, format!("{SHOCK} × ({:.1} N + {:.1} N)", b.direct, b.tilting), format!("{:.1} N", b.load)),
+        row(&format!("{name} 軸滑塊壽命"), "Lh = 50 · (C / P)³", format!("50 km × ({:.0} N / {:.1} N)³", 1e3 * rating(a), b.load), km(b.life)),
     ]
 }
 
@@ -429,6 +429,7 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
     }
     out.push(Block::Heading("1. 檢核總表".into()));
     out.extend(summary(&xyz_checks(m), "，見下表與第 4 節"));
+    out.extend(crate::capacity::capacity_blocks(m.capacity.get_or_init(|| crate::capacity::of_xyz(m))));
 
     out.push(Block::Heading("2. 配置".into()));
     let from = match s.mount {
@@ -450,16 +451,16 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
         list.push(("Z 滑台面伸出量", format!("{} mm", p(d.reach, 1))));
     }
     if let Some(k) = &d.stand {
-        list.push(("機架", format!("{}，{} {}×{}", s.stand_zh(), s.stand.series.label_zh(), p(k.section[0], 0), p(k.section[1], 0))));
+        list.push(("機架", format!("{}，{} {}×{} mm", s.stand_zh(), s.stand.series.label_zh(), p(k.section[0], 0), p(k.section[1], 0))));
         if let Some(f) = &k.frame {
             let cell = k.section[0] / s.stand.wide as f64;
-            let size = |high: u32| format!("{}×{}", p(cell * f.wide as f64, 0), p(cell * high as f64, 0));
+            let size = |high: u32| format!("{}×{} mm", p(cell * f.wide as f64, 0), p(cell * high as f64, 0));
             if !s.on_floor() {
                 list.push(("立柱長度", format!("{} mm，在 X 軸後面{}", p(k.post, 1), if k.span > 0.0 { format!("，前後中心距 {} mm", p(k.span, 1)) } else { String::new() })));
             }
             list.push(("Z 三角架直樑", format!("{} 長 {} mm，{} kg", size(f.deep), p(f.upright[0], 1), p(f.upright[1], 2))));
             list.push(("Z 三角架橫樑", format!("{} 長 {} mm，{} kg", size(s.stand.high), p(f.beam[0], 1), p(f.beam[1], 2))));
-            list.push(("Z 斜撐", f.brace.map_or("沒有".into(), |b| format!("兩支 {}×{} 板條，中心線長 {} mm", p(b.section[0], 0), p(b.section[1], 0), p(b.long(), 1)))));
+            list.push(("Z 斜撐", f.brace.map_or("沒有".into(), |b| format!("兩支 {}×{} mm 板條，中心線長 {} mm", p(b.section[0], 0), p(b.section[1], 0), p(b.long(), 1)))));
             list.push(("三角架下緣離 X 滑台面", format!("{} mm", p(f.under, 1))));
         } else {
             list.push(("立柱長度／柱間淨寬", format!("{} mm／{} mm", p(k.post, 1), if s.stand.kind == StandKind::Portal { p(k.throat, 1) } else { format!("單側 {}", p(k.throat, 1)) })));
@@ -477,11 +478,11 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
     }
     rows.extend(bearing_rows("Z", bearings[2], &s.z));
     if let Some(k) = &l.sag {
-        let what = format!("P = {:.1} N，q = {} N/mm，L = {}，I = {:.0} mm⁴，E = {:.0}", k.mass * G, p(k.line * G, 4), p(k.span, 1), k.section, k.young);
+        let what = format!("P = {:.1} N，q = {} N/mm，L = {} mm，I = {:.0} mm⁴，E = {:.0} N/mm²", k.mass * G, p(k.line * G, 4), p(k.span, 1), k.section, k.young);
         if let Some(t) = &k.tilt {
             rows.push(frame_row(k));
             let how = if t.span > 0.0 { "θ、w：Y 底座為兩柱間的簡支樑，受 M 與 W" } else { "θ、w：Y 底座與立柱受 M 與 W 彎曲" };
-            let of = format!("W = {:.1} N，M = {:.0} N·mm，θ = {} mrad，D = {}，I = {:.0} mm⁴，E = {:.0}{}", t.force, t.moment, p(1e3 * t.angle, 4), p(t.lever, 1), t.section, t.young, if t.span > 0.0 { format!("，柱距 {}", p(t.span, 1)) } else { format!("，I柱 = {:.0} mm⁴", k.column) });
+            let of = format!("W = {:.1} N，M = {:.0} N·mm，θ = {} mrad，D = {} mm，I = {:.0} mm⁴，E = {:.0} N/mm²{}", t.force, t.moment, p(1e3 * t.angle, 4), p(t.lever, 1), t.section, t.young, if t.span > 0.0 { format!("，柱距 {} mm", p(t.span, 1)) } else { format!("，I柱 = {:.0} mm⁴", k.column) });
             rows.push(row("Y 軸傾斜造成的下垂", &format!("δ2 = w + θ·D（{how}，取行程中最差的位置）"), of, format!("{} mm", p(k.lean, 4))));
         } else if k.frame.is_some() {
             rows.push(frame_row(k));
@@ -489,8 +490,11 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
             rows.push(row(&sag_name(m), "δ = P·L³ / (48·E·I) + 5·q·L⁴ / (384·E·I)", what, format!("{} mm", p(k.beam, 4))));
         } else {
             rows.push(row(&sag_name(m), "δ1 = P·L³ / (3·E·I) + q·L⁴ / (8·E·I)", what, format!("{} mm", p(k.beam, 4))));
-            rows.push(row("立柱傾斜造成的下垂", "δ2 = (P·a + q·a²/2) · H / (E·I柱) · a", format!("H = {}，I柱 = {:.0} mm⁴", p(d.stand.as_ref().map_or(0.0, |d| d.post), 1), k.column), format!("{} mm", p(k.lean, 4))));
+            rows.push(row("立柱傾斜造成的下垂", "δ2 = (P·a + q·a²/2) · H / (E·I柱) · a", format!("H = {} mm，I柱 = {:.0} mm⁴", p(d.stand.as_ref().map_or(0.0, |d| d.post), 1), k.column), format!("{} mm", p(k.lean, 4))));
         }
+    }
+    if let Some(k) = &l.sag {
+        rows.push(row("機架上下振動的自然頻率", "f ≈ √(g / δ) / 2π", format!("δ = {} mm，只算上列的彎曲", p(k.total(), 4)), format!("約 {:.0} Hz", crate::capacity::hertz(k.total()))));
     }
     out.push(formulas(rows));
     out.push(Block::Text(
@@ -514,8 +518,8 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
 
     out.push(Block::Heading("6. 三軸部分的假設".into()));
     let mut list = vec![
-        "本計算書由 cnc-gen 依輸入參數自動產生，用於選型概算；安裝板、直立板、肋板、角板、腳板與螺絲的強度沒有計算，正式製作前請由設計者覆核。",
-        "切削力只算入各軸的推力，沒有算入滑塊力矩、機架變形與振動；要銑削的機台請另外計算剛性。",
+        "本計算書由 cnc-gen 依輸入參數自動產生，用於選型概算；安裝板、直立板、肋板、角板、腳板與螺絲只在失效排行裡用手算公式概算，不是強度證明，正式製作前請由設計者覆核。",
+        "各軸設定的切削力只算入推力；要連滑塊力矩與機架應力一起算，請填「失效排行的切削力」。切削時的變形與振動沒有計算，要銑削的機台請另外計算剛性。",
         "工件與刀具（或夾爪）的外形不在模型裡，它們和機台之間的干涉沒有檢查。",
         "偏心負荷造成的軸扭轉、滑塊與連接處的變形沒有計算。",
     ];
@@ -526,10 +530,10 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
 
     let axis = |out: &mut Vec<Block>, name: &str, a: &crate::model::Model| {
         out.push(Block::Title(format!("{name} 軸 計算")));
-        for b in blocks(a, None).into_iter().skip(2) {
+        for b in axis_blocks(a, None, false).into_iter().skip(2) {
             out.push(match b {
                 Block::Heading(t) => Block::Heading(format!("{name}{t}")),
-                Block::Text(t) => Block::Text(t.replace("第 10 節", &format!("第 {name}10 節"))),
+                Block::Text(t) => Block::Text(t.replace("第 11 節", &format!("第 {name}11 節"))),
                 Block::Bullet(t) if t.starts_with("本計算書由") => continue,
                 b => b,
             });
@@ -540,7 +544,7 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
             out.push(Block::Title("XY 平台 計算".into()));
             // the axes have names of their own already
             let mut axes = false;
-            for b in table_blocks(t, None).into_iter().skip(2) {
+            for b in part_blocks(t, None, false).into_iter().skip(2) {
                 axes |= matches!(b, Block::Title(_));
                 out.push(match b {
                     Block::Heading(t) if !axes => Block::Heading(format!("XY{t}")),
@@ -556,11 +560,11 @@ pub fn xyz_blocks(m: &Xyz, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Bl
 }
 
 /// The whole document as a Word file.
-pub fn xyz_book(m: &Xyz) -> Result<Vec<u8>, String> {
+pub fn xyz_book(m: &Xyz, ranking: Vec<Block>) -> Result<Vec<u8>, String> {
     let size = (1600, 1000);
     let png = crate::render::render_png(&m.parts, &m.items, m.reach(), crate::render::View::Iso, size, [0.0; 3])?;
     m.clashes();
-    Ok(document(&xyz_blocks(m, Some((png, size))), "三軸平台 設計計算書"))
+    Ok(document(&crate::book::after_first(xyz_blocks(m, Some((png, size))), ranking), "三軸平台 設計計算書"))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ struct RenderKey {
     cam: Camera,
     edges: bool,
     hide_cover_panels: bool,
+    marked: Vec<usize>,
     /// Places of the carriages.
     pos: Spot,
     ss: u32,
@@ -24,6 +25,8 @@ pub struct View3D {
     pub show_edges: bool,
     /// Only available when the displayed machine includes a scissor mechanism.
     pub hide_cover_panels: Option<bool>,
+    /// Items that are red.
+    pub marked: Vec<usize>,
     /// Keep the model fitted to the view until the user zooms or pans.
     auto_fit: bool,
     fitted_size: Vec2,
@@ -42,6 +45,7 @@ impl Default for View3D {
             cam: Camera::default(),
             show_edges: true,
             hide_cover_panels: None,
+            marked: Vec::new(),
             auto_fit: true,
             fitted_size: Vec2::ZERO,
             scene: None,
@@ -147,10 +151,10 @@ impl View3D {
             let w = ((rect.width() * scale).floor() as usize).max(8);
             let h = ((rect.height() * scale).floor() as usize).max(8);
             let hide_cover_panels = self.hide_cover_panels.unwrap_or(false);
-            let key = RenderKey { w, h, cam: self.cam, edges: self.show_edges, hide_cover_panels, pos, ss, scene: self.scene_gen, dark };
+            let key = RenderKey { w, h, cam: self.cam, edges: self.show_edges, hide_cover_panels, marked: self.marked.clone(), pos, ss, scene: self.scene_gen, dark };
             if self.rendered.as_ref() != Some(&key) {
                 let t0 = Instant::now();
-                let px = render_preview(scene, pos, &self.cam, [w, h], ss as f32, self.show_edges, dark, hide_cover_panels);
+                let px = render_preview(scene, pos, &self.cam, [w, h], ss as f32, self.show_edges, dark, hide_cover_panels, &self.marked);
                 let img = ColorImage::new([w, h], px.into_iter().map(|p| Color32::from_rgb(p[0], p[1], p[2])).collect());
                 match &mut self.tex {
                     Some(t) => t.set(img, TextureOptions::LINEAR),

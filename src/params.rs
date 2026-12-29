@@ -605,6 +605,45 @@ pub struct AxisSpec {
     pub load: Load,
     /// Material of the end plates, motor plate, brackets and other small plates.
     pub plates: Stock,
+    /// Only for an axis on its own: X along the travel, Y across it, Z away from the base.
+    #[serde(skip_serializing_if = "Cutting::is_default")]
+    pub cutting: Cutting,
+}
+
+/// Cutting force for the ranking of what fails first. It may point either way in every direction.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Cutting {
+    /// [N]
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    /// Where the tool cuts: above the face of the carriage with the workpiece [mm].
+    pub height: f64,
+    /// Three axes: tip of the tool below the lower edge of the Z carriage [mm].
+    pub tool: f64,
+}
+
+impl Default for Cutting {
+    fn default() -> Self {
+        Cutting { x: 0.0, y: 0.0, z: 0.0, height: 30.0, tool: 40.0 }
+    }
+}
+
+impl Cutting {
+    pub fn any(&self) -> bool {
+        self.x != 0.0 || self.y != 0.0 || self.z != 0.0
+    }
+    fn is_default(&self) -> bool {
+        *self == Cutting::default()
+    }
+    fn check(&self) -> Result<(), String> {
+        for (name, v) in [("cutting.x", self.x), ("cutting.y", self.y), ("cutting.z", self.z)] {
+            within("切削力", name, v, &limits::CUTTING)?;
+        }
+        within("切削點高度", "cutting.height", self.height, &limits::CUT_AT)?;
+        within("刀尖伸出", "cutting.tool", self.tool, &limits::CUT_AT)
+    }
 }
 
 choices! {
@@ -735,6 +774,9 @@ pub struct TableSpec {
     pub x: AxisSpec,
     /// Upper axis with the load.
     pub y: AxisSpec,
+    /// On the workpiece of a table without a Z axis.
+    #[serde(skip_serializing_if = "Cutting::is_default")]
+    pub cutting: Cutting,
 }
 
 impl Default for TableSpec {
@@ -743,7 +785,7 @@ impl Default for TableSpec {
         x.load.mass = 0.0;
         let mut y = AxisSpec { travel: 200.0, ..AxisSpec::default() };
         y.load.mass = 2.0;
-        TableSpec { kind: TableKind::Cross, x_pose: Pose::Flat, y_pose: Pose::Flat, leg_distance: 0.0, plate: 0.0, material: Stock::A6061, load_height: 30.0, link: Link::Motors, link_belt: BeltModel::Gt3x15, link_teeth: 0, link_shaft: 0.0, x2: None, raise: Raise::Base, x, y }
+        TableSpec { kind: TableKind::Cross, x_pose: Pose::Flat, y_pose: Pose::Flat, leg_distance: 0.0, plate: 0.0, material: Stock::A6061, load_height: 30.0, link: Link::Motors, link_belt: BeltModel::Gt3x15, link_teeth: 0, link_shaft: 0.0, x2: None, raise: Raise::Base, x, y, cutting: Cutting::default() }
     }
 }
 
@@ -802,6 +844,7 @@ impl TableSpec {
         };
         one("X", &self.x)?;
         one("Y", &self.y)?;
+        self.cutting.check()?;
         within("負載重心高度", "load_height", self.load_height, &limits::LOAD_HEIGHT)?;
         if self.plate != 0.0 {
             within("連接板厚度", "plate", self.plate, &limits::PLATE)?;
@@ -979,6 +1022,9 @@ pub struct XyzSpec {
     pub table: TableSpec,
     /// Its left end is the lower one, so `motor.side` right puts the motor on top. `load.mounting` has to be vertical.
     pub z: AxisSpec,
+    /// On the tool, and the other way on the workpiece if the machine carries it.
+    #[serde(skip_serializing_if = "Cutting::is_default")]
+    pub cutting: Cutting,
 }
 
 impl Default for XyzSpec {
@@ -986,7 +1032,7 @@ impl Default for XyzSpec {
         let mut table = TableSpec::default();
         table.y_pose = Pose::OnSide;
         table.y.load.mass = 0.0;
-        XyzSpec { mount: ZMount::OnY, look: Side::Right, room: 0.0, load_height: 30.0, plate: 0.0, material: Stock::A6061, stand: Stand::default(), table, z: XyzSpec::upright_axis(100.0, 1.0) }
+        XyzSpec { mount: ZMount::OnY, look: Side::Right, room: 0.0, load_height: 30.0, plate: 0.0, material: Stock::A6061, stand: Stand::default(), table, z: XyzSpec::upright_axis(100.0, 1.0), cutting: Cutting::default() }
     }
 }
 
@@ -1061,6 +1107,7 @@ impl XyzSpec {
 
     pub fn check(&self) -> Result<(), String> {
         self.table.check()?;
+        self.cutting.check()?;
         self.z.check().map_err(|e| format!("Z 軸：{e}"))?;
         if self.z.load.mounting != Mounting::Vertical {
             return Err("Z 軸是上下移動，安裝方向必須是垂直 (z.load.mounting must be vertical)".into());
@@ -1271,8 +1318,8 @@ impl MotorBracket {
 
     pub fn description(self) -> String {
         use crate::geom::plain;
-        let feet = if self.flange { format!("法蘭厚 {}", self.foot()[0]) } else { "無法蘭".into() };
-        format!("{feet}，側壁 {}，馬達端厚 {}，雙側窗 {}×{}", plain(self.wall, 2), plain(self.web, 2), plain(self.window_width, 2), plain(self.window_height, 2))
+        let feet = if self.flange { format!("法蘭厚 {} mm", self.foot()[0]) } else { "無法蘭".into() };
+        format!("{feet}，側壁 {} mm，馬達端厚 {} mm，雙側窗 {}×{} mm", plain(self.wall, 2), plain(self.web, 2), plain(self.window_width, 2), plain(self.window_height, 2))
     }
 }
 
@@ -1670,6 +1717,7 @@ impl Default for AxisSpec {
             carriage: Carriage::default(),
             load: Load::default(),
             plates: Stock::A6061,
+            cutting: Cutting::default(),
         }
     }
 }
@@ -1891,6 +1939,8 @@ impl Example {
 pub mod limits {
     use std::ops::RangeInclusive;
     pub const TRAVEL: RangeInclusive<f64> = 20.0..=3000.0;
+    pub const CUTTING: RangeInclusive<f64> = 0.0..=20000.0;
+    pub const CUT_AT: RangeInclusive<f64> = 0.0..=500.0;
     pub const MECHANICAL_TRAVEL: RangeInclusive<f64> = 20.0..=10000.0;
     pub const MARGIN: RangeInclusive<f64> = 5.0..=100.0;
     pub const THICKNESS: RangeInclusive<f64> = 10.0..=50.0;
@@ -1984,6 +2034,7 @@ impl AxisSpec {
             TravelMode::Mechanical => within("機械行程", "travel", self.travel, &MECHANICAL_TRAVEL)?,
         }
         within("行程餘量", "margin", self.margin, &MARGIN)?;
+        self.cutting.check()?;
         let c = self.cover;
         for i in 0..2 {
             if !c.enabled(i) { continue; }

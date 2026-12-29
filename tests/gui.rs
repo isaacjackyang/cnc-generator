@@ -1436,3 +1436,22 @@ fn draw_windows(all: impl IntoIterator<Item = (&'static str, Spec)>, move_slide:
         }
     }
 }
+
+#[test]
+fn the_weakest_part_is_red_and_another_can_be_chosen() {
+    let mut s = small();
+    s.cutting = Cutting { x: 100.0, y: 100.0, z: 100.0, ..Cutting::default() };
+    let mut h = open(s);
+    wait(&mut h, |a| a.machine().is_some_and(|m| m.known_failures().is_some()));
+    let m = h.state().machine().unwrap().clone();
+    let all = m.failures();
+    assert_eq!(h.state().marked(), all[0].items);
+    let (n, other) = all.iter().enumerate().find(|(n, w)| (1..6).contains(n) && !w.items.is_empty() && w.items != all[0].items).unwrap();
+    assert!(n > 0);
+    h.get_by_label(&other.name).click();
+    h.run_steps(4);
+    assert_eq!(h.state().marked(), other.items);
+    h.get_by_label("標紅").click();
+    h.run_steps(4);
+    assert!(h.state().marked().is_empty());
+}

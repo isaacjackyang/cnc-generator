@@ -157,7 +157,7 @@ Weight and deflection use catalog values. Other sizes can also be generated, but
 | S45C (normalized) | 7.84 | 205000 | 343 |
 | SUS304 | 8.03 | 197000 | 206 |
 
-The material affects weight, motor load, deflection of the Y axis base plate, the BOM and the report. **Yield strength is for reference only; the program does not check strength.**
+The material affects weight, motor load, deflection of the Y axis base plate, the BOM and the report. **Yield strength is used for the estimates of the failure ranking below; it is not proof of strength.**
 
 ## Output
 
@@ -167,7 +167,7 @@ The material affects weight, motor load, deflection of the Y axis base plate, th
 - `linear_axis.stl`
 - `加工件\`: a STEP file for each machined part, plus a DXF for plates. Layers: `OUTLINE` for the outline, `THRU` for through features, `BLIND_深度` and `CBORE_深度` with the depth (深度) in the name, and `_BACK` appended for holes on the back. Holes in the side faces are not in the DXF; see the STEP file
 - `零件表.xlsx` (BOM: specification, material, quantity, unit weight, total weight, drawing file name and notes, with formulas for the totals) and the same content in `零件表.csv`
-- `設計計算書.docx`: summary of checks, design conditions, the formula and substituted values for every step, warnings, assumptions and data sources; the designer, checker and date fields are left blank
+- `設計計算書.docx`: summary of checks, design conditions, the formula and substituted values for every step, warnings, assumptions and data sources; the last chapter lists the meaning and unit of every symbol; the designer, checker and date fields are left blank
 - Two images, front and rear, and `linear_axis.json` (which can be reopened)
 
 ## Command line and AI agents
@@ -186,6 +186,8 @@ claude mcp add cnc-gen -- C:\path\to\cnc-gen.exe mcp
 
 - Thrust, inertia, and acceleration, constant-speed, deceleration and RMS torque, compared with the motor's peak and continuous torque
 - Screws: critical speed, buckling, d·n ≤ 50000 and life; for trapezoidal screws, thread surface pressure and self-locking (only the single-start T8×2, Tr10×2, 12×3, 14×3, 16×4, 20×4 and 24×5 count as self-locking). Heating of the nut in continuous high-speed operation is not calculated
+- Thrust in N: what the motor can push at the working speed (already divided by the safety factor 1.5), what the drive allows and its weakest part, and what is left for machining after friction and gravity
+- Stretch, torsional lag and stiffness (N/µm) of the screw; deflection, bending stress and natural frequency of a single-axis base held only at both ends; natural frequency of the beam or frame of two- and three-axis machines, estimated from its deflection. Belt stretch and the deformation of nuts, bearings, blocks and joints are not calculated
 - FK support units: static axial load and speed limit
 - Belts: tension and minimum tooth count. The belt of an offset motor is checked separately
 - End stops: the motor is assumed to be off, with all impact energy absorbed by the stops and shared equally by both. Thrust from a motor that keeps driving, heating from repeated impacts and the strength of the end plate screws are not calculated. When only part of the area is compressed the shape factor is approximate, so actual compression will differ
@@ -193,9 +195,40 @@ claude mcp add cnc-gen -- C:\path\to\cnc-gen.exe mcp
 
 The single-axis page treats the load as pressing on the exact center of the carriage. With several blocks per rail, the carriage is assumed to be rigid: load is shared equally, and moments are distributed by distance from the center. A very long carriage will flex, so the blocks nearest the load actually carry more. These are estimates for selecting components, not proof of strength.
 
-For a two-axis stage, the program also calculates the thrust and torque of the X axis carrying the Y axis and load, block life under offset center of gravity and acceleration moments, and deflection of the Y axis base. When coupled, the motor drives both X axes, and the program also checks the long belt's tension, or the long shaft's critical speed, torsion and coupling torque. Stretch of the long belt is not calculated. The strength of connecting plates, upright plates, feet and screws is not calculated. Cutting force is included in the thrust but not in the moments.
+For a two-axis stage, the program also calculates the thrust and torque of the X axis carrying the Y axis and load, block life under offset center of gravity and acceleration moments, and deflection of the Y axis base. When coupled, the motor drives both X axes, and the program also checks the long belt's tension, or the long shaft's critical speed, torsion and coupling torque. Stretch of the long belt is not calculated. Connecting plates, upright plates, feet and screws are only estimated in the failure ranking. The cutting force of each axis is included in the thrust only; its moments are considered in the failure ranking.
 
-For a three-axis stage, the program further calculates block life for the Z axis; thrust, torque and block life of the axis carrying Z (with Z at both its highest and lowest positions); and deflection of the beam or cantilever (plus column tilt for a single column; with X separate, the deformation of the triangular bracket including braces, plus the tilt caused by bending of the Y base). The strength of mounting plates, corner plates, foot plates and screws, torsion of the axes and deformation of the joints are not calculated. Cutting force is included only in the thrust, so calculate rigidity separately for a machine intended for milling. The workpiece and tool are not part of the model and are not checked for interference.
+For a three-axis stage, the program further calculates block life for the Z axis; thrust, torque and block life of the axis carrying Z (with Z at both its highest and lowest positions); and deflection of the beam or cantilever (plus column tilt for a single column; with X separate, the deformation of the triangular bracket including braces, plus the tilt caused by bending of the Y base). Mounting plates, corner plates, foot plates and screws are only estimated in the failure ranking; torsion of the axes and deformation of the joints are not calculated. The cutting force of each axis is included only in the thrust, so calculate rigidity separately for a machine intended for milling. The workpiece and tool are not part of the model and are not checked for interference.
+
+### Recommended load (建議負載)
+
+The top right of the window, section 1 of the calculation report and `recommended_load` in the JSON list the recommended load (建議) and the load limit (上限) in kg for each place, and the check that reaches its limit first:
+
+- Single axis: one value each for lying flat with the whole base bolted to an even surface, lying flat but held only at both ends (base deflection up to 0.1 mm), and upright (used as a Z axis)
+- Two axes: the table top (Y carriage), and how much more the X carriage could take
+- Three axes: the Z axis (tool, spindle or gripper), the table with the workpiece, and how much more the other carriages could take
+
+The parts stay as they are and only that mass is changed, to find the largest value with which every load-dependent check passes, rounded down: this is the limit. The recommended value also keeps the load inertia ratio of stepper motors within 10; if it is higher even without a load, only the limit is given. Speed, acceleration, extra force and the other loads stay as set, so the values change with them, and the places cannot all be loaded to the maximum at once. Moments from an off-center load on the single-axis page, and everything listed above as not calculated, are not included.
+
+### Failure ranking (失效排行)
+
+Enter the cutting forces along X, Y and Z, and the program lists what fails first and how, and colors the weakest part red in the 3D preview (click another entry to mark that one; red shows through the parts in front). It appears on the right of the window, in section 1 of the calculation report and as `failure_ranking` in the JSON. The parameters are in `cutting`:
+
+| Parameter | Meaning | Default |
+| --- | --- | --- |
+| `x`, `y`, `z` | Cutting force (N); both directions are tried, all three act together | 0 |
+| `height` | Height of the cut above the face of the carriage with the workpiece (mm) | 30 |
+| `tool` | Three axes only: tool tip below the lower edge of the Z carriage (mm); its distance from the face of the Z carriage is `load_height` | 40 |
+
+Without a cutting force only weight and acceleration count. The safety factor tells how many times the load may grow before failure (for speeds, the speed). Entries are sorted by safety factor ÷ wanted value:
+
+- Blocks: static load and moments in three directions (wanted: 3; THK suggests 2–5 with vibration), and life when always cutting with this force
+- Screws: tension, shear and moments shared by position, compared with the preload of class 8.8 screws at a joint friction of 0.1 (wanted: 1.5). For rails only the two screws nearest to a block count
+- Plates, profiles and braces: cut by many planes; the combined stress from area and second moments is compared with the yield strength (wanted: 2)
+- Motor, screw, belt, coupling and deflection: the existing checks, repeated with the cutting force added to the thrust
+
+The middle and both ends of every travel, all directions of the force, and acceleration are tried, and the worst counts.
+
+**These are estimates by hand formulas, not finite element analysis: good for finding weak points, not proof of strength.** Moving parts are taken as rigid. Stress concentration at holes, local deformation of thin walls, resonance, fatigue, and crushing or stripping at screws are not calculated. For small parts such as end plates, motor plates, nut brackets, switch brackets and stops, only the screws are checked, not the plate itself. The slot load of S20 profiles (500 N) and the static load of LM8 bearings (380 N) are estimates without a catalog value; the drawn profile sections are within 20% of the catalog moments of area.
 
 ## Sources of dimensions
 
@@ -214,6 +247,7 @@ Checked against catalogs:
 - Outside diameter and length of LM-UU linear bearings: [THK LM catalog](https://cdn.shopify.com/s/files/1/0541/6638/8905/files/A700000007487608.pdf), page A4-44
 - Jaw couplings: [KTR ROTEX GS 9–24](https://www.almotion.nl/wp-content/uploads/2022/07/Rotex_Almotion.pdf)
 - Weight and moment of inertia of aluminum extrusions: [haluminium 20 series](https://fabacademy.org/2021/labs/agrilab/students/antonio-anaya/files/week10/profile_alum_2020_datasheet.pdf), [Ganter GN 10b](https://assets.berger-tools.co.uk/pdfs/Aluminium_Profile_Information.pdf) (30 slot 8, 40/45 slot 10), RS PRO [1](https://docs.rs-online.com/915c/A700000016255136.pdf), [2](https://docs.rs-online.com/049f/A700000015511948.pdf) (45 slot 8), [Nan Ying NM](https://irp.cdn-website.com/d71cabb9/files/uploaded/%E9%8B%81%E6%93%A0%E5%9E%8B%E6%8A%80%E8%A1%93%E8%B3%87%E6%96%99.pdf) (Japanese); slot opening and lip of the Japanese profiles: [HellermannTyton comparison table](https://www.hellermanntyton.co.jp/library/dr/leaflet/aflm.pdf)
+- Failure ranking: static loads and moments of the blocks from the HIWIN documents above; static loads of LM-UU: [CWL](https://www.cwlbearing.com/linear-motion-bearings/); safety factors: [THK](https://www.thk.com/eu/en/products/lm_guide/selection/0005/); preload of class 8.8 screws: [TR Fastenings](https://www.trfastenings.com/knowledge-base/metric-screws/Pre-load-and-Tightening-Torques-Coarse-Metric-Threads) (M2 and M10 are estimates); slot loads of slots 8 and 10 and the yield strength of 6063 (195 N/mm²): Ganter GN 10b above; other profiles use 145 N/mm² for A6063-T5 (Nan Ying)
 - Material properties: [Miki Pulley table of metal properties](https://www.mikipulley.co.jp/en/resources/selection-calculation-guide-physical-mechanical-properties-metals); the yield strength of A6061-T6 comes from the Nan Ying document above
 - Compression curve, shape factor and allowable compression of 90A polyurethane: [Boedeker polyurethane technical guide](https://www.boedeker.com/Portals/0/Documents/Boedeker%20Plastics%20Polyurethane%20-%20Technical%20Guide.pdf), figure 3 (read from the chart, about 5–10 % error). [Gallagher](https://gallaghercorp.com/?p=135) is stricter for frequent dynamic compression: only 15 % at more than one cycle every 3 seconds
 - Motors: MotionKing MK1301 and 34H2A data sheets, StepperOnline drawing A0842, Leadshine CS catalog, Delta ASDA-A2R catalog, Yaskawa Σ-7 rotary motor manual. Speed–torque curves were read from charts, with about 5 % error

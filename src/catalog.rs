@@ -76,6 +76,27 @@ pub fn rail(m: RailModel) -> Rail {
     }
 }
 
+/// Load ratings of one block: dynamic and static [N], and static moments about the travel, across it, and upright [N·mm]. HIWIN MG and HG
+/// series; static ratings of LM..UU from CWL, that of 8 mm is estimated. For a bearing on a shaft the moments are those of a load at a tenth
+/// of its length, and nothing holds it about the shaft but its neighbours.
+pub fn block_static(s: &AxisSpec) -> (f64, f64, [f64; 3]) {
+    if s.guide.kind == GuideKind::Rail {
+        let (c0, m) = match s.guide.rail {
+            RailModel::Mgn9h => (4020.0, [19.6, 18.6, 18.6]),
+            RailModel::Mgn12h => (5880.0, [38.2, 36.3, 36.3]),
+            RailModel::Mgn15h => (9110.0, [73.5, 57.8, 57.8]),
+            RailModel::Hgh15ca => (16970.0, [120.0, 100.0, 100.0]),
+            RailModel::Hgh20ca => (27760.0, [270.0, 200.0, 200.0]),
+            RailModel::Hgh25ca => (36490.0, [420.0, 330.0, 330.0]),
+        };
+        return (1e3 * rail(s.guide.rail).rating, c0, m.map(|v| 1e3 * v));
+    }
+    let d = s.guide.shaft_diameter;
+    let c0 = match d as u32 { 0..=6 => 265.0, 7..=8 => 380.0, 9..=10 => 549.0, 11..=12 => 598.0, 13 => 774.0, 14..=16 => 1176.0, 17..=20 => 1372.0, 21..=25 => 1568.0, _ => 2744.0 };
+    let (c, long) = shaft_block(d, s.guide.shaft_mount).map_or((c0, 3.0 * d), |b| (1e3 * b.rating, b.l));
+    (c, c0, [0.1 * long * c0; 3])
+}
+
 /// Bearing block on a round shaft: SCS..UU, or SBR..UU for supported shafts. Wangong catalog pages 8 (SC S-UU) and 16 (SBR S-UU);
 /// the ball bearings inside are those of the series LM..UU, THK catalog page A4-44.
 pub struct ShaftBlock {
