@@ -29,6 +29,7 @@ pub const M4: Metric = metric(4.0, 4.5, 3.3, [7.0, 4.0, 3.0], [7.0, 2.8, 2.5], [
 pub const M5: Metric = metric(5.0, 5.5, 4.2, [8.5, 5.0, 4.0], [8.5, 3.5, 3.0], [8.0, 4.7]);
 pub const M6: Metric = metric(6.0, 6.6, 5.0, [10.0, 6.0, 5.0], [10.0, 4.0, 4.0], [10.0, 5.2]);
 pub const M8: Metric = metric(8.0, 9.0, 6.8, [13.0, 8.0, 6.0], [13.0, 5.0, 5.0], [13.0, 6.8]);
+pub const M10: Metric = metric(10.0, 11.0, 8.5, [16.0, 10.0, 8.0], [16.0, 6.0, 7.0], [16.0, 8.4]);
 pub const M12: Metric = metric(12.0, 13.5, 10.2, [18.0, 12.0, 10.0], [18.0, 7.0, 8.0], [18.0, 10.8]);
 
 /// Usual lengths of screws.
@@ -194,6 +195,7 @@ pub struct Screw {
     /// Holds a load without a motor: the lead angle is below the friction angle even if the thread is well greased.
     pub holds: bool,
     pub ball: bool,
+    pub kind: ThreadKind,
     /// Bronze nut, otherwise brass or steel.
     pub bronze: bool,
     /// Flange: diameter, height between its flats, thickness.
@@ -218,6 +220,14 @@ pub struct Screw {
 }
 
 impl Screw {
+    pub fn nut_zh(&self) -> &'static str {
+        match self.kind {
+            ThreadKind::Ball => "滾珠螺帽",
+            ThreadKind::Trapezoidal => "梯形螺帽",
+            ThreadKind::Square => "方形螺帽",
+        }
+    }
+
     /// The ends are turned down for the bearings; otherwise the thread itself runs through them.
     pub fn turned(&self) -> bool {
         self.journal < self.d
@@ -241,23 +251,23 @@ pub const B6001: Bearing = Bearing { name: "6001ZZ", d: 12.0, outer: 28.0, width
 
 pub fn screw(m: ScrewModel) -> Screw {
     use std::f64::consts::PI;
-    // lead angle, holding without a motor and efficiency; dry friction 0.2, greased 0.1
-    let thread = |middle: f64, lead: f64| {
-        let (angle, side) = ((lead / (PI * middle)).atan(), 15f64.to_radians().cos());
+    // lead angle, holding without a motor and efficiency; dry friction 0.2, greased 0.1. `flank`: 15° for Tr, 0° for a square thread
+    let thread = |middle: f64, lead: f64, flank: f64| {
+        let (angle, side) = ((lead / (PI * middle)).atan(), flank.to_radians().cos());
         (angle < (0.1 / side).atan(), angle.tan() / (angle + (0.2 / side).atan()).tan())
     };
     let t8 = |name, lead: f64| {
         // Tr8 with a pitch of 2: middle diameter 7, threads 1 high, bottom 5.5
-        let (holds, efficiency) = thread(7.0, lead);
+        let (holds, efficiency) = thread(7.0, lead, 15.0);
         Screw {
             name, code: "Tr8 黃銅法蘭螺帽", d: 8.0, lead, root: 5.5, rating: THREAD_PRESSURE * PI * 7.0 * 15.0 / 2.0, holds,
-            ball: false, bronze: false, flange: [22.0, 22.0, 3.5], body: 10.2, length: 13.5, boss: 1.5, circle: 16.0, hole: M3.clear, screw: M3,
+            ball: false, kind: ThreadKind::Trapezoidal, bronze: false, flange: [22.0, 22.0, 3.5], body: 10.2, length: 13.5, boss: 1.5, circle: 16.0, hole: M3.clear, screw: M3,
             angles: &[45.0, 135.0, 225.0, 315.0], journal: 8.0, stub: 8.0, bearing: B608, lock: ("軸固定環 8×16×8", 16.0, 8.0), efficiency,
         }
     };
     // diameter, pitch, starts; the maker gives the contact surface of the threads [mm²]
     let tr = |name, code, [d, pitch, starts]: [f64; 3], surface: f64| {
-        let (holds, efficiency) = thread(d - 0.5 * pitch, pitch * starts);
+        let (holds, efficiency) = thread(d - 0.5 * pitch, pitch * starts, 15.0);
         // bottom of the thread after DIN 103: pitch and twice the play at the crest below d
         let root = d - pitch - 0.5;
         let (flange, body, length, circle, hole, screw) = match d {
@@ -275,8 +285,27 @@ pub fn screw(m: ScrewModel) -> Screw {
             _ => (Bearing { name: "7003 角接觸", d: 17.0, outer: 35.0, width: 10.0 }, 15.0, ("鎖緊螺帽 M17×1", 28.0, 5.0)),
         };
         Screw {
-            name, code, d, lead: pitch * starts, root, rating: THREAD_PRESSURE * surface, holds, ball: false, bronze: true, flange: [flange, flange, thick], body,
+            name, code, d, lead: pitch * starts, root, rating: THREAD_PRESSURE * surface, holds, ball: false, kind: ThreadKind::Trapezoidal, bronze: true, flange: [flange, flange, thick], body,
             length, boss: 0.0, circle, hole, screw, angles: &[30.0, 90.0, 150.0, 210.0, 270.0, 330.0], journal: bearing.d, stub, bearing, lock, efficiency,
+        }
+    };
+    // Square threads, IS 4694: diameter, pitch and core diameter. Nobody lists flanged nuts for them, so they are made to order with the
+    // outside of the nut for the trapezoidal screw of that size.
+    let square = |name, [d, pitch, core]: [f64; 3], like: Screw| {
+        let (holds, efficiency) = thread(d - 0.5 * pitch, pitch, 0.0);
+        // the threads touch over their height without the play of 0.25 mm
+        let surface = PI * (d - 0.5 * pitch) * (0.5 * (d - core) - 0.25) * like.length / pitch;
+        // journals below the bottom of the thread
+        let (bearing, stub, lock) = match core {
+            c if c < 9.0 => (like.bearing, like.stub, like.lock),
+            c if c < 11.0 => (B608, 6.0, ("鎖緊螺帽 M8×1", 16.0, 4.0)),
+            c if c < 15.5 => (Bearing { name: "7000 角接觸", ..B6000 }, 8.0, ("鎖緊螺帽 M10×1", 18.0, 4.0)),
+            c if c < 18.5 => (Bearing { name: "7002 角接觸", d: 15.0, outer: 32.0, width: 9.0 }, 12.0, ("鎖緊螺帽 M15×1", 25.0, 5.0)),
+            _ => (Bearing { name: "7003 角接觸", d: 17.0, outer: 35.0, width: 10.0 }, 15.0, ("鎖緊螺帽 M17×1", 28.0, 5.0)),
+        };
+        Screw {
+            name, code: "IS 4694 方牙，青銅法蘭螺帽訂製", d, lead: pitch, root: core, rating: THREAD_PRESSURE * surface, holds, kind: ThreadKind::Square, journal: bearing.d, stub, bearing, lock, efficiency,
+            ..like
         }
     };
     // with its flats above and below the nut needs the least height
@@ -291,7 +320,7 @@ pub fn screw(m: ScrewModel) -> Screw {
             _ => (angular("7003 角接觸", 17.0, 35.0, 10.0), 15.0, ("鎖緊螺帽 M17×1", 28.0, 5.0)),
         };
         Screw {
-            name, code, d, lead, root: d + 0.4 - ball, rating: 9.80665 * ca, holds: false, ball: true, bronze: false, flange, body, length, boss: 0.0, circle, hole: screw.clear, screw, angles: SIX,
+            name, code, d, lead, root: d + 0.4 - ball, rating: 9.80665 * ca, holds: false, ball: true, kind: ThreadKind::Ball, bronze: false, flange, body, length, boss: 0.0, circle, hole: screw.clear, screw, angles: SIX,
             journal: bearing.d, stub, bearing, lock, efficiency: 0.9,
         }
     };
@@ -312,6 +341,14 @@ pub fn screw(m: ScrewModel) -> Screw {
         ScrewModel::Tr20x8 => tr("Tr20×8", "L1331.R20-08", [20.0, 4.0, 2.0], 870.0),
         ScrewModel::Tr24x5 => tr("Tr24×5", "L1331.R24-05", [24.0, 5.0, 1.0], 1040.0),
         ScrewModel::Tr24x10 => tr("Tr24×10", "L1331.R24-10", [24.0, 5.0, 2.0], 1040.0),
+        ScrewModel::Sq10x2 => square("Sq10×2", [10.0, 2.0, 8.0], screw(ScrewModel::Tr10x2)),
+        ScrewModel::Sq12x2 => square("Sq12×2", [12.0, 2.0, 10.0], screw(ScrewModel::Tr12x3)),
+        ScrewModel::Sq14x2 => square("Sq14×2", [14.0, 2.0, 12.0], screw(ScrewModel::Tr14x3)),
+        ScrewModel::Sq16x2 => square("Sq16×2", [16.0, 2.0, 14.0], screw(ScrewModel::Tr16x4)),
+        ScrewModel::Sq20x2 => square("Sq20×2", [20.0, 2.0, 18.0], screw(ScrewModel::Tr20x4)),
+        ScrewModel::Sq22x5 => square("Sq22×5", [22.0, 5.0, 17.0], screw(ScrewModel::Tr24x5)),
+        ScrewModel::Sq24x5 => square("Sq24×5", [24.0, 5.0, 19.0], screw(ScrewModel::Tr24x5)),
+        ScrewModel::Sq24x8 => square("Sq24×8", [24.0, 8.0, 16.0], screw(ScrewModel::Tr24x5)),
         ScrewModel::Sfu1204 => ball("SFU1204", "SFU01204-4", [12.0, 4.0, 2.5, 902.0], f12, 24.0, 40.0, 32.0, M4),
         ScrewModel::Sfu1605 => ball("SFU1605", "SFU01605-4", [16.0, 5.0, 3.175, 1380.0], f16, 28.0, 50.0, 38.0, M5),
         ScrewModel::Sfu1610 => ball("SFU1610", "SFU01610-3", [16.0, 10.0, 3.175, 1103.0], f16, 28.0, 57.0, 38.0, M5),
@@ -423,7 +460,8 @@ pub fn units(m: ScrewModel) -> Option<(FixedUnit, FreeUnit)> {
         d if d < 11.0 => return None,
         d if d < 13.0 && !s.ball => (fk8, ff10),
         d if d < 13.0 => (fk10, ff10),
-        d if d < 17.0 && !s.ball => (fk10, ff10),
+        // a shallow thread leaves enough for the usual size
+        d if d < 17.0 && !s.ball && s.root < 13.0 => (fk10, ff10),
         d if d < 17.0 => (fk12, ff12),
         d if d < 24.5 => (fk15, ff15),
         _ => (fk20, ff20),
@@ -676,3 +714,219 @@ pub fn stock(s: Stock) -> StockData {
 
 /// Modulus of elasticity of the profiles [N/mm²], EN AW-6063 in the data sheet of Ganter GN 10b.
 pub const E_PROFILE: f64 = 70_000.0;
+
+/// Racks with bolt holes of KHK: SRFK1 and SRFD1.5 to 3, S45C, 20°, grade KHK R001-4. "Steel Racks with Bolt Holes", pages 246 and 247 of
+/// their catalog.
+pub struct Rack {
+    pub name: &'static str,
+    pub module: f64,
+    /// Face width, height, and height from the back to the pitch line.
+    pub width: f64,
+    pub height: f64,
+    pub pitch_line: f64,
+    /// Middle of the holes above the back, their screw, the hole itself, and diameter and depth of its counterbore (0 if there is none).
+    pub hole: f64,
+    pub screw: Metric,
+    pub bore: f64,
+    pub sunk: [f64; 2],
+    /// Allowed tangential force [N] for bending of the teeth, and for their surface with a pinion of 30 teeth: JGMA 401-01 and 402-01,
+    /// 100 rpm, more than 10⁷ cycles, load in both directions, safety 1.2 and 1.15, pinion held at one end.
+    pub bending: f64,
+    pub surface: f64,
+    /// With a gear of the same quality [mm].
+    pub backlash: [f64; 2],
+    pub bars: Vec<RackBar>,
+    /// [kg/m]
+    pub mass: f64,
+    pub teeth: RackTeeth,
+    /// Helix angle [°]; 0 for straight teeth.
+    pub helix: f64,
+    /// Made to order: nobody lists it, and the allowed forces are estimates from straight teeth.
+    pub custom: bool,
+}
+
+impl Rack {
+    fn cos(&self) -> f64 {
+        self.helix.to_radians().cos()
+    }
+
+    /// Distance of the teeth along the rack. The module is that of the section across the teeth.
+    pub fn pitch(&self) -> f64 {
+        std::f64::consts::PI * self.module / self.cos()
+    }
+
+    /// Radius of the pitch circle of a pinion.
+    pub fn radius(&self, teeth: u32) -> f64 {
+        0.5 * self.module * teeth as f64 / self.cos()
+    }
+
+    /// Pressure angle along the rack [rad].
+    pub fn pressure(&self) -> f64 {
+        (20f64.to_radians().tan() / self.cos()).atan()
+    }
+
+    /// How far the teeth are shifted at this depth behind the front, to the right for someone who looks at the front.
+    pub fn lean(&self, depth: f64) -> f64 {
+        let way = if self.teeth == RackTeeth::Herringbone { depth.min(self.width - depth) } else { depth };
+        way * self.helix.to_radians().tan()
+    }
+
+    /// The most of it, by which a rack is longer than its teeth.
+    pub fn slant(&self) -> f64 {
+        self.lean(if self.teeth == RackTeeth::Herringbone { 0.5 * self.width } else { self.width })
+    }
+
+    /// Thickness of a plate that holds the screws of the rack in its side.
+    pub fn least_plate(&self) -> f64 {
+        (self.hole + 0.5 * self.screw.tap + 3.0).ceil()
+    }
+}
+
+/// Name behind the module, teeth, and the holes: from the end to the first one, their distance and number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RackBar(pub &'static str, pub u32, pub f64, pub f64, pub u32);
+
+pub fn rack(m: RackModel) -> Rack {
+    let of = |name, module, [width, height, pitch_line, hole]: [f64; 4], screw, [bore, dk, deep]: [f64; 3], [bending, surface, mass]: [f64; 3], backlash: [f64; 2], bars: &[RackBar]| Rack {
+        name, module, width, height, pitch_line, hole, screw, bore, sunk: [dk, deep], bending, surface, backlash, bars: bars.to_vec(), mass, teeth: RackTeeth::Straight, helix: 0.0, custom: false,
+    };
+    const K1: &[RackBar] = &[RackBar("300J", 96, 20.80, 130.0, 3), RackBar("500J", 159, 24.76, 150.0, 4)];
+    const D15: &[RackBar] = &[
+        RackBar("300J", 64, 20.80, 130.0, 3), RackBar("500J", 106, 24.76, 150.0, 4), RackBar("1000", 212, 49.51, 180.0, 6), RackBar("1500", 320, 33.98, 180.0, 9), RackBar("2000", 435, 34.94, 180.0, 12),
+    ];
+    const D2: &[RackBar] = &[
+        RackBar("300J", 48, 20.80, 130.0, 3), RackBar("500J", 80, 26.33, 150.0, 4), RackBar("1000", 160, 52.65, 180.0, 6), RackBar("1500", 240, 33.98, 180.0, 9), RackBar("2000", 326, 34.15, 180.0, 12),
+    ];
+    const D25: &[RackBar] = &[
+        RackBar("300J", 38, 19.23, 130.0, 3), RackBar("500J", 64, 26.33, 150.0, 4), RackBar("1000", 128, 52.65, 180.0, 6), RackBar("1500", 192, 33.98, 180.0, 9), RackBar("2000", 261, 34.94, 180.0, 12),
+    ];
+    const D3: &[RackBar] = &[
+        RackBar("300J", 32, 20.80, 130.0, 3), RackBar("500J", 53, 24.76, 150.0, 4), RackBar("1000", 106, 49.51, 180.0, 6), RackBar("1500", 160, 33.98, 180.0, 9), RackBar("2000", 217, 32.58, 180.0, 12),
+    ];
+    match m {
+        RackModel::Srfk1 => of("SRFK1", 1.0, [10.0, 12.0, 11.0, 5.0], M4, [4.5, 0.0, 0.0], [958.0, 177.0, 0.861], [0.04, 0.21], K1),
+        RackModel::Srfd15 => of("SRFD1.5", 1.5, [15.0, 20.0, 18.5, 8.0], M5, [6.0, 10.0, 6.0], [2160.0, 421.0, 2.146], [0.09, 0.25], D15),
+        RackModel::Srfd2 => of("SRFD2", 2.0, [20.0, 25.0, 23.0, 10.0], M6, [7.0, 11.0, 7.0], [3830.0, 775.0, 3.559], [0.11, 0.28], D2),
+        RackModel::Srfd25 => of("SRFD2.5", 2.5, [25.0, 30.0, 27.5, 12.0], M8, [9.0, 14.0, 8.6], [5990.0, 1240.0, 5.269], [0.13, 0.31], D25),
+        RackModel::Srfd3 => of("SRFD3", 3.0, [30.0, 35.0, 32.0, 14.0], M10, [11.0, 17.5, 10.8], [8620.0, 1820.0, 7.334], [0.14, 0.35], D3),
+    }
+}
+
+/// The rack that a drive has, with its teeth. Helical ones with bolt holes: KHK SRHFD, pages 262 and 263 of the catalog of racks.
+pub fn rack_of(d: &Drive) -> Rack {
+    let mut r = rack(d.rack);
+    if d.rack_teeth == RackTeeth::Straight {
+        return r;
+    }
+    (r.teeth, r.helix) = (d.rack_teeth, if d.helix > 0.0 { d.helix } else { 15.0 });
+    if d.rack_teeth == RackTeeth::Helical && r.helix == 15.0 {
+        let stock = match d.rack {
+            RackModel::Srfd2 => Some(("SRHFD2", 25.0, 153, [4710.0, 1570.0, 4.451], [0.12, 0.31])),
+            RackModel::Srfd3 => Some(("SRHFD3", 35.0, 102, [9910.0, 3520.0, 8.561], [0.15, 0.38])),
+            _ => None,
+        };
+        if let Some((name, width, teeth, [bending, surface, mass], backlash)) = stock {
+            (r.name, r.width, r.bending, r.surface, r.mass, r.backlash) = (name, width, bending, surface, mass, backlash);
+            r.bars = vec![RackBar("1000R", teeth, 47.62, 180.0, 6)];
+            return r;
+        }
+    }
+    // from the same bar as the straight ones, with as many teeth as fit
+    r.custom = true;
+    r.bending *= HELICAL_BENDING;
+    let pitch = r.pitch();
+    for b in &mut r.bars {
+        b.1 = (b.1 as f64 * r.helix.to_radians().cos() + 1e-9).floor() as u32;
+        b.2 = 0.5 * (b.1 as f64 * pitch - b.3 * (b.4 - 1) as f64);
+    }
+    r
+}
+
+/// Bending: what helical teeth bear compared with straight ones of the same width. 4710 N / 25 mm (SRHFD2) to 3830 N / 20 mm (SRFD2). Their
+/// surface bears more, which is not counted for teeth that are made to order.
+const HELICAL_BENDING: f64 = 0.98;
+
+/// Length of the hub and the pinions for a drive. Helical ones in stock: KHK SH, pages 204 and 205 of the catalog of helical gears; the one with 15
+/// teeth is left out because of its undercut.
+pub fn pinions_of(d: &Drive) -> (f64, Vec<Pinion>) {
+    let r = rack_of(d);
+    let of = |hub: f64, rows: [(u32, f64, f64, f64, f64, f64); 3]| (hub, rows.map(|(teeth, hub, bending, surface, hard, bore)| Pinion { teeth, hub, bending, surface, hard, bore, mate: teeth }).to_vec());
+    match (r.teeth, r.custom, d.rack) {
+        (RackTeeth::Straight, ..) => pinions(d.rack),
+        (_, false, RackModel::Srfd2) => of(10.0, [(20, 32.0, 67.1, 5.85, 27.2, 12.0), (30, 50.0, 117.0, 15.3, 69.8, 12.0), (40, 60.0, 169.0, 28.9, 130.0, 18.0)]),
+        (_, false, _) => of(15.0, [(20, 50.0, 211.0, 19.4, 88.7, 15.0), (30, 70.0, 368.0, 50.2, 225.0, 20.0), (40, 80.0, 531.0, 95.5, 418.0, 20.0)]),
+        _ => {
+            // the same force as with straight teeth acts on a larger radius
+            let (hub, mut all) = pinions(d.rack);
+            for p in &mut all {
+                (p.bending, p.surface, p.hard) = (p.bending * HELICAL_BENDING / r.cos(), p.surface / r.cos(), p.hard / r.cos());
+            }
+            (hub, all)
+        }
+    }
+}
+
+/// Spur gears of KHK as pinions for these racks: SS1 to SS3 in S45C, shape S1, pages 110 to 123 of their catalog.
+#[derive(Clone, Copy, Debug)]
+pub struct Pinion {
+    pub teeth: u32,
+    pub hub: f64,
+    /// Allowed torque [N·m] for bending, for the surface, and for the surface of hardened teeth, with a wheel of 30 teeth and otherwise
+    /// under the conditions of the racks.
+    pub bending: f64,
+    pub surface: f64,
+    pub hard: f64,
+    /// Bore of the one in stock.
+    pub bore: f64,
+    /// Teeth of the gear with which the catalog rates the surface: 30 for SS, as many as its own for SH.
+    pub mate: u32,
+}
+
+impl Pinion {
+    /// Largest bore that leaves enough of the hub; the bores that KHK offers (J series) follow this rule.
+    pub fn largest_bore(&self) -> f64 {
+        self.hub - if self.hub > 22.0 { 12.0 } else { 8.0 }
+    }
+
+    /// Allowed tangential force on a rack [N]: bending and surface. The pressure between the teeth grows with (u + 1) / u, which is
+    /// (mate + z) / mate in the table and 1 for a rack.
+    pub fn force(&self, rack: &Rack, hard: bool) -> [f64; 2] {
+        let r = 1e-3 * rack.radius(self.teeth);
+        let surface = if hard { self.hard } else { self.surface };
+        [self.bending / r, surface * (1.0 + self.teeth as f64 / self.mate as f64) / r]
+    }
+}
+
+/// Length of the hub, and the pinions with 17 teeth or more, which have no undercut.
+pub fn pinions(m: RackModel) -> (f64, Vec<Pinion>) {
+    type Row = (u32, f64, f64, f64, f64);
+    let of = |hub: f64, bore: [(u32, f64); 2], rows: &[Row]| {
+        let one = |&(teeth, d, bending, surface, hard): &Row| Pinion { teeth, hub: d, bending, surface, hard, bore: if teeth < bore[1].0 { bore[0].1 } else { bore[1].1 }, mate: 30 };
+        (hub, rows.iter().map(one).collect())
+    };
+    match m {
+        RackModel::Srfk1 => of(10.0, [(20, 8.0), (30, 10.0)], &[
+            (20, 16.0, 5.75, 0.33, 1.59), (21, 17.0, 6.17, 0.36, 1.77), (22, 18.0, 6.6, 0.40, 1.95), (23, 18.0, 7.03, 0.45, 2.15), (24, 20.0, 7.47, 0.49, 2.36), (25, 20.0, 7.91, 0.54, 2.57),
+            (26, 22.0, 8.35, 0.58, 2.79), (27, 22.0, 8.79, 0.63, 3.01), (28, 22.0, 9.24, 0.68, 3.25), (29, 24.0, 9.69, 0.73, 3.49), (30, 25.0, 10.1, 0.79, 3.74),
+        ]),
+        RackModel::Srfd15 => of(10.0, [(17, 8.0), (26, 10.0)], &[
+            (17, 21.0, 15.2, 0.80, 3.84), (18, 22.0, 16.6, 0.91, 4.35), (19, 23.0, 18.0, 1.03, 4.89), (20, 24.0, 19.4, 1.15, 5.47), (21, 25.0, 20.8, 1.29, 6.08), (22, 26.0, 22.3, 1.43, 6.72),
+            (23, 27.0, 23.7, 1.58, 7.40), (24, 28.0, 25.2, 1.73, 8.12), (25, 30.0, 26.7, 1.90, 8.87), (26, 32.0, 28.2, 2.06, 9.62), (27, 34.0, 29.7, 2.23, 10.4), (28, 36.0, 31.2, 2.41, 11.2),
+            (29, 37.0, 32.7, 2.60, 12.1), (30, 38.0, 34.2, 2.79, 12.9),
+        ]),
+        RackModel::Srfd2 => of(10.0, [(17, 12.0), (40, 15.0)], &[
+            (17, 28.0, 36.0, 1.96, 9.23), (18, 30.0, 39.3, 2.23, 10.5), (19, 31.0, 42.6, 2.52, 11.8), (20, 32.0, 46.0, 2.83, 13.2), (21, 34.0, 49.4, 3.15, 14.7), (22, 36.0, 52.8, 3.50, 16.2),
+            (23, 37.0, 56.3, 3.86, 17.9), (24, 38.0, 59.8, 4.24, 19.6), (25, 40.0, 63.3, 4.64, 21.4), (26, 42.0, 66.8, 5.04, 23.2), (27, 45.0, 70.4, 5.45, 25.1), (28, 45.0, 73.9, 5.89, 27.0),
+            (29, 47.0, 77.5, 6.33, 29.1), (30, 50.0, 81.1, 6.80, 31.2),
+        ]),
+        RackModel::Srfd25 => of(12.0, [(17, 15.0), (38, 20.0)], &[
+            (17, 35.0, 70.3, 3.93, 18.3), (18, 38.0, 76.7, 4.47, 20.7), (20, 40.0, 89.8, 5.66, 26.1), (22, 44.0, 103.0, 6.99, 32.1), (23, 46.0, 110.0, 7.71, 35.4), (24, 48.0, 117.0, 8.47, 38.8),
+            (25, 50.0, 124.0, 9.26, 42.3), (26, 55.0, 130.0, 10.1, 45.9), (27, 60.0, 137.0, 10.9, 49.6), (28, 60.0, 144.0, 11.7, 53.4), (30, 65.0, 159.0, 13.6, 61.6),
+        ]),
+        RackModel::Srfd3 => of(15.0, [(17, 15.0), (25, 20.0)], &[
+            (17, 39.0, 122.0, 6.93, 31.9), (18, 40.0, 133.0, 7.87, 36.2), (19, 45.0, 144.0, 8.88, 40.8), (20, 50.0, 155.0, 9.95, 45.6), (21, 52.0, 167.0, 11.1, 50.7), (22, 54.0, 178.0, 12.3, 56.1),
+            (23, 56.0, 190.0, 13.6, 61.7), (24, 58.0, 202.0, 14.9, 67.7), (25, 60.0, 214.0, 16.3, 73.9), (26, 65.0, 226.0, 17.7, 80.1), (27, 65.0, 237.0, 19.2, 86.5), (28, 70.0, 250.0, 20.7, 93.2),
+            (29, 70.0, 262.0, 22.3, 100.0), (30, 75.0, 274.0, 24.0, 107.0),
+        ]),
+    }
+}

@@ -11,7 +11,7 @@ use crate::failure::Weak;
 use crate::clash::{Clash, clashes};
 use crate::geom::*;
 use crate::calc::{Twin, turning};
-use crate::layout::{Dims, Layout, Links, Pad, Port, layout_on, least_teeth, put_coupler, up_to};
+use crate::layout::{Dims, Layout, Links, Pad, Port, layout_on, least_teeth, put_coupler, rack_hint, up_to};
 use crate::model::{Model, Row, mass, rows};
 use crate::params::*;
 use crate::parts;
@@ -216,7 +216,7 @@ pub(crate) fn cloud(l: &Layout, at: &Frame) -> Vec<(bool, V3)> {
     let mut out = Vec::new();
     for i in &l.items {
         let to = i.place.mover();
-        out.extend(l.parts[i.part].mesh.faces.iter().flat_map(|f| &f.pts).map(|p| (i.motion == Motion::Slide, at.point(to(*p)))));
+        out.extend(l.parts[i.part].mesh.faces.iter().flat_map(|f| &f.pts).map(|p| (i.motion.rides(), at.point(to(*p)))));
     }
     out
 }
@@ -228,7 +228,7 @@ pub(crate) fn edges(l: &Layout, at: &Frame) -> Vec<(bool, [V3; 2])> {
         let to = i.place.mover();
         for f in &l.parts[i.part].mesh.faces {
             let pts: Vec<V3> = f.pts.iter().map(|p| at.point(to(*p))).collect();
-            out.extend((0..pts.len()).map(|k| (i.motion == Motion::Slide, [pts[k], pts[(k + 1) % pts.len()]])));
+            out.extend((0..pts.len()).map(|k| (i.motion.rides(), [pts[k], pts[(k + 1) % pts.len()]])));
         }
     }
     out
@@ -368,7 +368,9 @@ pub(crate) fn hanging(l: &Layout) -> Vec<[f64; 2]> {
         let low = l.parts[i.part].mesh.faces.iter().flat_map(|f| &f.pts).map(|p| to(*p)).filter(|p| p.z < -l.dims.base_height - 0.05);
         let r = low.fold([f64::INFINITY, f64::NEG_INFINITY], |r, p| [r[0].min(p.x), r[1].max(p.x)]);
         if r[0] <= r[1] {
-            out.push(r);
+            // the motor of a rack travels with the carriage
+            let way = if i.motion.rides() { l.dims.reach } else { 0.0 };
+            out.push([r[0] - way, r[1] + way]);
         }
     }
     out
@@ -724,7 +726,7 @@ impl Table {
         let widest: Vec<f64> = extent.iter().map(|e| e[0].max(e[1])).collect();
         let halves: Vec<f64> = (0..sides.len()).map(|k| under(k).half).collect();
         let half = most(halves.iter().copied());
-        let in_the_way = "Y 軸底座下方（背面）的馬達擋住連接板的位置；請把 Y 軸行程加長，或把馬達改到旁邊 (the motor below the Y axis is in the way of the connecting plate)";
+        let in_the_way = "Y 軸底座下方（背面）的馬達擋住連接板的位置；請把 Y 軸行程加長，或把馬達改到旁邊 (the motor below the Y axis is in the way of the connecting plate)".to_string() + rack_hint(&s.y);
         let distance = |d: &Dims, things: &[[f64; 2]]| -> Result<f64, String> {
             let far = (d.centered_span() - 2.0 * half - 2.0).floor();
             let least = (under(0).wide + under(1).wide + 10.0).max(extent[0][1] + extent[1][0] + 10.0).ceil();
@@ -1290,6 +1292,17 @@ mod tests {
     fn table_bases_and_guides() {
         problems(both("plate shaft", |s| s.guide.kind = GuideKind::Shaft));
         problems(both("plate belt", |s| s.drive.kind = DriveKind::Belt));
+    }
+
+    #[test]
+    fn racks_on_tables() {
+        for teeth in RackTeeth::ALL {
+            problems(both(&format!("{teeth:?}"), |s| {
+                (s.drive.kind, s.drive.rack, s.drive.rack_teeth) = (DriveKind::Rack, RackModel::Srfk1, *teeth);
+                s.suit_rack();
+                s.support_rack();
+            }));
+        }
         problems(both("supported", |s| (s.guide.kind, s.guide.shaft_mount, s.guide.shaft_diameter) = (GuideKind::Shaft, ShaftMount::Supported, 16.0)));
     }
     #[test]

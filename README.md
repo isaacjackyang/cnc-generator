@@ -88,6 +88,8 @@ H 型的兩支 X 軸設定相同、都立著，且沒有用皮帶連動時，互
 | 滑塊數量 | 每軌 1–8 個，單軌共 1–8 個，雙軌共 2–16 個，等距排列 |
 | 螺桿 | T8 梯形（導程 2／4／8）；Tr 梯形配青銅法蘭螺帽 Tr10×2／4、12×3／6、14×3／6、16×4／8、20×4／8、24×5／10；TBI 滾珠螺桿 SFU1204、1605、1610、2005、2505、2510，SFB1620、2010、2020 |
 | 螺桿兩端 | 端板內裝軸承（預設），或 TBI FK／FF 法蘭支撐座加上照型錄加工的軸端；T8、Tr10 太細，只能用前者，見下方 |
+| 方形螺桿 | Sq10×2、12×2、14×2、16×2、20×2、22×5、24×5、24×8（尺寸依 IS 4694）；青銅法蘭螺帽沒有現貨，標示為訂製 |
+| 齒輪齒條 | KHK 固定孔齒條，模數 1、1.5、2、2.5、3；齒型可選正常（直齒）、斜齒、人字齒，見下方 |
 | 皮帶 | GT2 2M（6／9）、GT3 3M（9／15）、GT3 5M（15／25）、S3M（10／15）、S5M（10／15／25）、HTD 3M（9／15）、HTD 5M（15／25）；皮帶可垂直或水平放 |
 | 伸縮護罩 | 無護罩（預設）、ㄇ型、山形、風琴罩。可選兩端、僅尾端或僅馬達端。每端可獨立設定型式、側邊、上方及底部間隙、外寬、外高、收合長度、外移量和適用的護罩規格，寬高、收合長度與節數或褶數可選自動或手動 |
 | 步進馬達 | MotionKing 17H2A／23H2A／34H2A、StepperOnline 17HS、Leadshine CS-M 閉迴路 |
@@ -114,7 +116,7 @@ H 型的兩支 X 軸設定相同、都立著，且沒有用皮帶連動時，互
 
 ### 低負載模式
 
-在「④ 傳動」選螺桿，於「③ 導軌」切換到「[單軌（低負載）](docs/window_single.png)」，或開啟「低負載｜單滑軌＋單螺桿」範例。雙軸和三軸平台可逐軸設定。皮帶傳動使用雙軌，切回螺桿會還原選擇。
+在「④ 傳動」選螺桿，於「③ 導軌」切換到「[單軌（低負載）](docs/window_single.png)」，或開啟「低負載｜單滑軌＋單螺桿」範例。雙軸和三軸平台可逐軸設定。皮帶與齒輪齒條使用雙軌，切回螺桿會還原選擇。
 
 在「螺桿配置」選擇「螺桿置中」（預設），或選「[分置兩側](docs/window_split.png)」縮小板寬。使用分置時，馬達在右端，滑軌在前側、螺桿在後側。馬達改到左端，整軸旋轉，兩者位置對調。螺帽座、軸承和馬達座的孔位都會跟著螺桿移動。
 
@@ -407,6 +409,24 @@ H 型的兩支 X 軸設定相同、都立著，且沒有用皮帶連動時，互
 
 Tr16 和 Tr24 的牙比較深，照型錄建議的那一級會車到牙底，所以用小一級的支撐座。偏置馬達的板子會用間隔柱墊高，讓開法蘭和鎖緊螺帽。BK／BF 立座式沒有做，因為這個機構的端板已經可以直接鎖法蘭式。
 
+### 齒輪與齒條
+
+![齒型](docs/rack_teeth.png)
+
+在「④ 傳動」選「齒輪齒條」，再選齒型、齒條與小齒輪齒數（[畫面](docs/window_rack.png)）。齒條鎖在底座側面，馬達與小齒輪跟著滑台移動。
+
+| 齒型 | 現貨 | 訂製 | 軸向力 |
+|---|---|---|---|
+| 正常（直齒） | KHK SRFK1、SRFD1.5／2／2.5／3 配 SS 小齒輪 | — | 無 |
+| 斜齒 | 模數 2、3，螺旋角 15°：KHK SRHFD2／3（右旋）配 SH 小齒輪（左旋） | 其他模數或角度（8–30°） | 沿馬達軸，切線力 × tan β |
+| 人字齒 | 查不到帶固定孔的現貨 | 全部 | 兩半互相抵消 |
+
+- 小齒輪齒數可選自動或型錄有的齒數，齒面可選未淬硬或淬硬。需要的長度超過一支齒條時會自動接續，並裁成整數齒。
+- 訂製齒型沿用同模數直齒型錄品的寬度、高度與孔徑，**容許力是估計值**，下單前請由齒輪廠核算。
+- 小齒輪直接裝在馬達軸上，沒有減速，也不會自鎖；背隙約 0.1–0.4 mm，計算書會列出。垂直安裝要用附煞車的馬達。
+- 只支援雙軌與直結。極限開關要裝在馬達的對面。平台要連動兩支 X 軸時，齒條只能用兩顆同步的馬達。
+- 馬達軸承受的徑向負荷與軸向負荷會列在結果裡，請對照馬達型錄的容許值。
+
 ### 行程兩端擋塊
 
 ![擋塊](docs/stops.png)
@@ -582,10 +602,11 @@ SBR 沿用現有 JSON 格式。例如 SBR20 可使用 `{"base":{"kind":"plate"},
 ## 計算的範圍
 
 - 推力、慣量、加速／等速／減速與均方根扭矩，和馬達的瞬間、連續扭矩比較
-- 螺桿：臨界轉速、挫曲、d·n ≤ 50000、壽命；梯形螺桿為牙面壓力與是否自鎖（只有單線的 T8×2、Tr10×2、12×3、14×3、16×4、20×4、24×5 算自鎖）；螺帽高速連續運轉的發熱沒有計算
+- 螺桿：臨界轉速、挫曲、d·n ≤ 50000、壽命；梯形與方形螺桿為牙面壓力與是否自鎖（梯形只有單線的 T8×2、Tr10×2、12×3、14×3、16×4、20×4、24×5 算自鎖）；螺帽高速連續運轉的發熱沒有計算
 - 推力（N）：馬達在工作速度下可推的力（已除以安全係數 1.5）、傳動件容許的力與最弱的零件、扣掉摩擦與重力後可用於加工的推力
 - 螺桿的伸縮、扭轉落後與剛性（N/µm）；單軸底座只固定兩端時的下垂、彎曲應力與自然頻率；雙軸與三軸的橫樑或機架由下垂估計自然頻率。皮帶的伸長，螺帽、軸承、滑塊與接合處的變形沒有計算
 - FK 支撐座：靜軸向負荷與轉速上限
+- 齒輪齒條：齒條與小齒輪的齒根彎曲、齒面容許力，馬達軸端的徑向與軸向負荷，以及齒條在側面推所增加的滑塊負荷；高速動載荷、磨耗與潤滑沒有計算
 - 皮帶：拉力、最少齒數。偏置馬達的皮帶另外檢查
 - 擋塊：假設馬達已斷電、撞擊能量全由擋塊吸收、兩顆平均受力；沒有算馬達持續出力的推力、反覆撞擊的發熱與端板螺絲的強度。只有部分面積受壓時形狀係數是近似值，實際壓縮量會有出入
 - 滑塊壽命、光軸下垂、聯軸器扭矩、垂直軸斷電防墜、零件干涉
@@ -635,6 +656,7 @@ SBR 沿用現有 JSON 格式。例如 SBR20 可使用 `{"base":{"kind":"plate"},
 - 螺桿支撐座與軸端尺寸：TBI Motion [FK](https://anaheimautomation.com/media/anaheim/files/manuals/linearcomponents/L011176_-_TBI_Support_Unit_FK_Series.pdf)（負荷與轉速在[產品頁](https://anaheimautomation.com/linear-components/linear-component-accessories/ball-screw-support-units/tbi-bsc-su-fk/)）、[FF](https://anaheimautomation.com/linear-components/linear-component-accessories/ball-screw-support-units/tbi-bsc-su-ff/)
 - T8 螺帽：[Handson MCH1178](https://handsontec.com/dataspecs/linear%20motion/T8-Copper-Nut.pdf)，含法蘭外側 1.5 mm 凸緣
 - Tr 青銅法蘭螺帽：[Automotion L1331](https://www.automotioncomponents.co.uk/media/files/datasheet/l1331-flanged-bronze-nuts.pdf)，與 [TransDev FFR](https://www.transdev.co.uk/hardware/trapezoidal-lead-screws-nuts/trapezoidal-nut-specifications/trapezoidal-nut-type-ffr/) 相同（TransDev 的 Tr20／24 法蘭孔為 6.5，Automotion 為 7）；牙底徑：[DIN 103 螺紋表](https://amesweb.info/Screws/trapezoidal-thread-chart.aspx)
+- 齒條 SRFK、SRFD（直齒）與 SRHFD（斜齒）：[KHK 齒條型錄 2025](https://khkgears.us/media/yzroimcg/catalog-2025-racks.pdf)；斜齒小齒輪 SH：[KHK 斜齒輪型錄 2025](https://khkgears.us/media/3brezdia/catalog-2025-helical-gears.pdf)；直齒小齒輪 SS：KHK 正齒輪型錄 2025
 - GT2 2M 皮帶：[Handson HT-GT2-06](https://www.handsontec.com/dataspecs/gt2-belt-B.pdf)；張力、節線與最少齒數：[SDP/SI 手冊](https://sdp-si.com/D820/PDFS/Technical-Section.pdf)表 3、4、8
 - GT3、HTD 皮帶斷面與標準長度：[Gates 型錄](https://docs.rs-online.com/426e/A700000007255720.pdf)；各寬度容許張力：[Gates 設計手冊](https://docs.rs-online.com/5016/0900766b8002d3b7.pdf) 90–91 頁（玻纖芯）
 - S3M、S5M 皮帶斷面：[ZZR S3M](https://www.zzr-parts.com/timing-belt/open/s3m-pu-open/)、[S5M](https://www.zzr-parts.com/timing-belt/open/s5m-pu-open/)
@@ -652,6 +674,9 @@ SBR 沿用現有 JSON 格式。例如 SBR20 可使用 `{"base":{"kind":"plate"},
 **下單或加工前請核對實物：**
 
 - S3M／S5M 的節線與容許張力來自 MISUMI 型錄的搜尋摘要（網站不允許程式讀取原頁），已依其說明乘 1/2、2/3
+- 方形螺桿的外徑、螺距與牙底徑取自 [Dajin Precision 的 IS 4694 尺寸表](https://www.dajinprecision.com/news/140--square-thread-dimensions-chart-mm--inches-profile-angle-calculation--standard)，沒有對照標準原文；螺帽外形沿用同級梯形螺帽
+- 斜齒的非現貨規格與所有人字齒：外形與容許力是由直齒型錄品推算的，不是型錄值
+- 直齒輪與斜齒輪的齒面容許扭矩在型錄中分別以配 30 齒齒輪（SS）與配同齒數齒輪（SH）計算，程式換算成配齒條
 - 滾珠螺桿牙底徑是估算
 - FK／FF 支撐座：鎖緊螺帽的外徑是估計值；FF 內的軸承依孔徑與寬度推定為 608、6000、6002、6204；C 形扣環採 DIN 471。FK 內部的軸承沒有畫出來，軸承壽命也沒有計算
 - 選「端板內裝軸承」時，螺桿兩端的軸頸、軸承與鎖緊螺帽是程式選的配置，不是型錄上的套件；Tr10 不車軸頸，螺桿直接穿過 6000ZZ 軸承並用固定環夾住

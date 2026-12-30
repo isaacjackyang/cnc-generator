@@ -454,6 +454,87 @@ impl BSplineSurface {
     }
 }
 
+/// B-spline approximation of a rotation about Z that varies linearly from
+/// `th0` to `th1` while z goes linearly from `z0` to `z1`, over v in [0, 1].
+///
+/// Returned as (degree, knots, per-control (cos, sin, z)).  A point q swept by
+/// this motion has control points (rot(c_j, s_j) q, z_j).
+#[derive(Clone, Debug)]
+pub struct TwistSpline {
+    pub degree: usize,
+    pub knots: Vec<f64>,
+    pub cs: Vec<(f64, f64)>,
+    pub z: Vec<f64>,
+}
+
+impl TwistSpline {
+    /// The rotation is exact at the parameters `at`.
+    pub fn new(th0: f64, th1: f64, z0: f64, z1: f64, at: &[f64], tol_rel: f64) -> TwistSpline {
+        if (th1 - th0).abs() < 1e-15 {
+            let (s, c) = th0.sin_cos();
+            return TwistSpline {
+                degree: 1,
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                cs: vec![(c, s), (c, s)],
+                z: vec![z0, z1],
+            };
+        }
+        let sp = BSpline::fit_exact_at(
+            |v| {
+                let th = th0 + (th1 - th0) * v;
+                v2(th.cos(), th.sin())
+            },
+            at,
+            tol_rel,
+        );
+        let mut cs: Vec<(f64, f64)> = sp.ctrl.iter().map(|p| (p.x, p.y)).collect();
+        // exact end rotations
+        let (s0, c0) = th0.sin_cos();
+        let (s1, c1) = th1.sin_cos();
+        cs[0] = (c0, s0);
+        let last = cs.len() - 1;
+        cs[last] = (c1, s1);
+        let z = sp.greville().iter().map(|g| z0 + (z1 - z0) * g).collect();
+        TwistSpline { degree: sp.degree, knots: sp.knots, cs, z }
+    }
+
+    /// Helix-like curve swept by point q.
+    pub fn sweep_point(&self, q: V3) -> BSpline {
+        BSpline {
+            degree: self.degree,
+            knots: self.knots.clone(),
+            ctrl: self
+                .cs
+                .iter()
+                .zip(&self.z)
+                .map(|(&(c, s), &z)| q.rot_cs(c, s).with_z(z))
+                .collect(),
+        }
+    }
+
+    /// Surface swept by a planar curve (z of its control points ignored).
+    pub fn sweep_curve(&self, c: &BSpline) -> BSplineSurface {
+        let ctrl = c
+            .ctrl
+            .iter()
+            .map(|&q| {
+                self.cs
+                    .iter()
+                    .zip(&self.z)
+                    .map(|(&(cc, ss), &z)| q.rot_cs(cc, ss).with_z(z))
+                    .collect()
+            })
+            .collect();
+        BSplineSurface {
+            du: c.degree,
+            dv: self.degree,
+            ku: c.knots.clone(),
+            kv: self.knots.clone(),
+            ctrl,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

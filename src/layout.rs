@@ -19,6 +19,8 @@ pub struct Dims {
     /// Travel available to the user and the full end plate gap minus the carriage.
     pub usable_travel: f64,
     pub mechanical_travel: f64,
+    /// From the middle of the travel to where the stops are compressed or the carriage touches an end plate.
+    pub reach: f64,
     /// Total travel reserved for the covers in addition to the two end allowances.
     pub cover_extra: f64,
     /// Working midpoint relative to the base center on the assembled axis (+X right).
@@ -63,6 +65,33 @@ pub struct Dims {
     /// Grid cells across one profile of the base, and number of profiles; 0 for a plate.
     pub cells: u32,
     pub profiles: usize,
+    pub rack: Option<RackDims>,
+}
+
+/// Rack on the side of the base and its pinion.
+#[derive(Clone, Debug)]
+pub struct RackDims {
+    pub module: f64,
+    pub tooth: RackTeeth,
+    /// Helix angle [°], and pressure angle in the section along the travel [rad].
+    pub helix: f64,
+    pub pressure: f64,
+    /// Pinion: name of the one in the catalog, teeth and radius of its pitch circle.
+    pub pinion: String,
+    pub teeth: u32,
+    pub radius: f64,
+    /// Length of the rack with all of its pieces, and what they are.
+    pub length: f64,
+    pub bars: Vec<String>,
+    /// From the middle of the carriage to the middle of the teeth, across the travel.
+    pub offset: f64,
+}
+
+impl RackDims {
+    /// Push along the motor shaft [N]. Both halves of herringbone teeth balance each other.
+    pub fn axial(&self, force: f64) -> f64 {
+        if self.tooth == RackTeeth::Helical { force * self.helix.to_radians().tan() } else { 0.0 }
+    }
 }
 
 impl Dims {
@@ -173,6 +202,9 @@ struct Lay<'a> {
     payload: Vec<V3>,
     port: Option<&'a Port>,
     port_at: Option<PortAt>,
+    /// Bar between the base and a rack; 0 without one. Radius of the pitch circle of the pinion.
+    shim: f64,
+    pinion: Option<Pinion>,
     /// For the idler of a long belt: the plate it sits on with the middle of the pulley on it, the way out, and the side of the idler.
     tighten: Option<Tighten>,
 }
@@ -541,7 +573,7 @@ impl Lay<'_> {
                 .iter()
                 .filter(|(m, a, b)| {
                     let (near, far) = if side > 0.0 { (a.x, b.x) } else { (-b.x, -a.x) };
-                    if *m == Motion::Slide { far > 0.5 * lc + 0.05 } else { near < self.xe - 0.01 && far > self.xe - extra - long - 0.5 }
+                    if m.rides() { far > 0.5 * lc + 0.05 } else { near < self.xe - 0.01 && far > self.xe - extra - long - 0.5 }
                 })
                 .collect();
             let free = |y: f64, z: f64| in_the_way.iter().all(|(_, a, b)| y + r + 0.5 <= a.y || y - r - 0.5 >= b.y || z + r + 0.5 <= a.z || z - r - 0.5 >= b.z);
@@ -918,7 +950,7 @@ impl Lay<'_> {
         let housing = self.a.block("螺帽座", PLATE, V3::X, v3(x0, yc - hm, low), v3(x0 + lh, yc + hm, under), 0.0)?;
         self.a.drill(housing, v3(x0 + lh, yc, zc), -V3::X, &[(round(0.5 * s.body + 0.1), 0.0)], true)?;
         let at = Frame::new(v3(x0 + lh + thick, yc, zc), -V3::X, V3::Y);
-        self.a.bought(if s.ball { "滾珠螺帽" } else { "梯形螺帽" }, s.name, if s.ball { STEEL } else if s.bronze { BRONZE } else { BRASS }, &at, || parts::screw_nut(&s, tol))?;
+        self.a.bought(s.nut_zh(), s.name, if s.ball { STEEL } else if s.bronze { BRONZE } else { BRASS }, &at, || parts::screw_nut(&s, tol))?;
         for a in s.angles {
             let p = at.point(V3::X.rot_z(a.to_radians()) * (0.5 * s.circle));
             self.a.bolt(s.screw, p, -V3::X, &[Layer::Own(thick), Layer::Tap(housing, 2.5 * s.screw.d)], Head::Proud)?;
@@ -983,7 +1015,7 @@ impl Lay<'_> {
             self.a.bought("軸固定環", lock, BLACK_STEEL, &inner, || parts::ring(b.d, lock_d, lock_w, tol))?;
             vec![(s.d, end - start)]
         };
-        let name = if s.ball { "滾珠螺桿" } else { "梯形螺桿" };
+        let name = s.kind.label_zh();
         let spec = format!("{} L={}{}", s.name, plain(end - start, 1), if s.turned() { " 兩端加工" } else { "" });
         self.a.bought(name, &spec, BRIGHT, &Frame::new(v3(start, yc, zc), V3::X, V3::Y), || parts::turned(&steps, [None, None], tol))?;
         self.a.motion = Motion::Fixed;
@@ -1066,7 +1098,7 @@ impl Lay<'_> {
             free.bearing[1]
         );
         self.a.motion = Motion::Spin(per_mm);
-        let name = if s.ball { "滾珠螺桿" } else { "梯形螺桿" };
+        let name = s.kind.label_zh();
         self.a.bought(name, &spec, BRIGHT, &Frame::new(v3(start, yc, zc), V3::X, V3::Y), || parts::turned(&steps, [None, None], tol))?;
         self.a.motion = Motion::Fixed;
         self.d.free_length = x1 - front - 0.5 * free.bearing[1];
@@ -1405,6 +1437,10 @@ impl Lay<'_> {
                 top = self.d.carriage_z - b.up + 0.5 * self.s.guide.shaft_diameter + 7.0;
             }
         }
+        if self.s.drive.kind == DriveKind::Rack {
+            // the edge of the carriage meets the end plates
+            return top.max(self.d.carriage_z + 0.5 * self.d.carriage[2]);
+        }
         if self.s.drive.kind == DriveKind::Screw {
             top = top.max(match self.s.drive.units() {
                 Some((u, _)) => zc + 0.5 * u.flange.square + 1.0,
@@ -1657,6 +1693,168 @@ impl Lay<'_> {
         self.a.motion = Motion::Slide;
         self.belt_clamp(&b, rp)?;
         self.a.motion = Motion::Fixed;
+        Ok(())
+    }
+
+    /// The rack lies on the side of the base with its teeth up. Motor and pinion hang on the edge of the carriage.
+    fn rack_drive(&mut self) -> Done {
+        let tol = self.a.tol;
+        let r = rack_of(&self.s.drive);
+        let q = self.pinion.ok_or("齒條沒有小齒輪 (no pinion)")?;
+        let (n, zc, radius) = (V3::Y * self.fy, self.d.drive_z, r_pitch(self.s, q.teeth));
+        let back = zc - radius - r.pitch_line;
+        let (side, zh) = (0.5 * self.d.base_width + self.shim, back + r.hole);
+        let (p, slant) = (r.pitch(), r.slant());
+        let total = ((2.0 * self.xe - 1.0 - slant) / p).floor() as u32;
+        // the nuts have to lie in their slots as a whole
+        let nut = if self.s.base.kind == BaseKind::Extrusion { 0.5 * profile(self.s.base.series).nut[0] + 1.0 } else { 0.0 };
+        let mut bars = rack_bars(&r, total, nut);
+        let length = total as f64 * p;
+        let base = if self.bases.len() > 1 && self.fy > 0.0 { self.bases[1] } else { self.bases[0] };
+        let last = match (self.s.base.kind, self.s.base.series) {
+            (BaseKind::Plate, _) => Layer::Tap(base, (2.0 * r.screw.d).max(10.0)),
+            (_, series) => {
+                let open = profile(series).open;
+                if r.screw.d + 0.15 > open {
+                    return Err(format!(
+                        "{} 要用 M{} 螺絲，{} 的槽口只有 {} mm，裝不下；請換小一級的齒條或大一級的鋁擠型 (the slot of this profile is too narrow for the screws of the rack)",
+                        r.name, r.screw.d, series.label_zh(), plain(open, 1)
+                    ));
+                }
+                Layer::SlotNut(series)
+            }
+        };
+        // racks may sit a bit to the left or right, so that their screws miss the other holes of the base
+        let slack = self.xe - 0.5 * (length + slant);
+        // the front of slanted ends lies a bit to one side
+        let first = 0.5 * (self.fy * slant - length);
+        let grip = r.width - r.sunk[1];
+        let mut names = Vec::new();
+        let mut plans = None;
+        let mut strips = Vec::new();
+        if self.shim > 0.0 {
+            // a strip below every piece, no higher than the base
+            let top = (back + r.pitch_line - 1.25 * r.module).min(0.0);
+            // helical teeth: the back lies to one side of the front
+            let mut x = first - self.fy * r.lean(r.width);
+            for b in &bars {
+                let to = x + b.teeth as f64 * p;
+                strips.push(self.a.block("齒條墊條", PLATE, V3::Y, (n * (side - self.shim)).with_z(back) + V3::X * (x + slack.min(1.0)), (n * side).with_z(top) + V3::X * (to - slack.min(1.0)), 0.0)?);
+                x = to;
+            }
+        }
+        // with all screws at first, and with fewer of them if it has to be
+        for (fewer, i) in [false, true].into_iter().flat_map(|f| (0..=2 * slack as i32).map(move |i| (f, i))) {
+            let shift = 0.5 * ((i + 1) / 2) as f64 * if i % 2 == 0 { -1.0 } else { 1.0 };
+            let mut found = Vec::new();
+            let mut x = first + shift;
+            for (k, b) in bars.iter().enumerate() {
+                let bolts = |holes: &Vec<f64>| -> Option<Vec<_>> {
+                    holes.iter().map(|h| {
+                        let at = (n * (side + grip)).with_z(zh) + V3::X * (x + h);
+                        let mut layers = vec![Layer::Own(grip)];
+                        layers.extend(strips.get(k).map(|s| Layer::Clear(*s, V3::ZERO)));
+                        layers.push(last);
+                        self.a.plan(r.screw, at, -n, &layers, Head::Proud)
+                    }).collect()
+                };
+                let most = b.options[0].len();
+                let good = b.options.iter().filter(|h| fewer || h.len() == most).find_map(|h| Some((h.clone(), bolts(h)?)));
+                let Some(good) = good else { break };
+                found.push(good);
+                x += b.teeth as f64 * p;
+            }
+            if found.len() == bars.len() {
+                let mut screws = Vec::new();
+                for (b, (holes, bolts)) in bars.iter_mut().zip(found) {
+                    b.holes = holes;
+                    screws.extend(bolts);
+                }
+                plans = Some((shift, screws));
+                break;
+            }
+        }
+        let (shift, screws) = plans.ok_or("齒條的固定螺絲會碰到底座上別的孔，請把底板加厚或加寬，或換一種模數 (the screws of the rack do not fit into the base)")?;
+        screws.into_iter().try_for_each(|b| self.a.put(b))?;
+        let mut x = first + shift;
+        for b in &bars {
+            // the profile of the rack has its counterbores outside
+            let start = if self.fy > 0.0 { x + b.teeth as f64 * p } else { x };
+            let holes: Vec<f64> = if self.fy > 0.0 { b.holes.iter().map(|h| b.teeth as f64 * p - h).collect() } else { b.holes.clone() };
+            let at = Frame { o: (n * side).with_z(back) + V3::X * start, x: V3::X * -self.fy, y: V3::Z, z: n };
+            let spec = b.spec(&r);
+            // two pieces that are cut alike have their holes at the same places seen from either end
+            let spec = if b.symmetric(p) { spec } else { format!("{spec}（{}）", if self.fy > 0.0 { "左起" } else { "右起" }) };
+            self.a.bought("齒條", &spec, STEEL, &at, || parts::rack_body(&r, b.teeth, &holes, tol))?;
+            names.push(spec);
+            x += b.teeth as f64 * p;
+        }
+        if bars.iter().any(|b| b.drilled) {
+            self.note("齒條裁短後孔距不夠，要在兩端另鑽固定孔 (the short rack needs holes of its own)".into());
+        }
+
+        // motor and pinion travel with the carriage
+        self.a.motion = Motion::Slide;
+        let (h, tk) = (motor_reach(&self.motor), motor_web(self.motor));
+        let [lc, wc, tc] = self.d.carriage;
+        let (inner, z) = (0.5 * wc, self.d.carriage_z);
+        let wide = (h + 12.0).min(0.5 * lc);
+        let plate = self.a.block("齒條馬達板", PLATE, V3::Y, (n * inner).with_z(zc - h) - V3::X * wide, (n * (inner + tk)).with_z(z + tc) + V3::X * wide, 0.0)?;
+        // the holes are slots, so that the pinion can be set to the rack
+        self.mount_motor(plate, tk, Frame::new((n * (inner + tk)).with_z(zc), -n, V3::X), V3::Z * RACK_SLOT)?;
+        let m = if tc >= 12.0 { M5 } else { M4 };
+        let layers = [Layer::Clear(plate, V3::ZERO), Layer::Tap(self.carriage, 14.0)];
+        let mut count = 0;
+        // beside the motor, and above it if there is room
+        let above = z + 0.5 * tc - 0.5 * m.head[0] > zc + h;
+        for side in [-1.0f64, 1.0] {
+            let points: Vec<V3> = down_to(wide - 6.0, h + 4.0).into_iter().map(|x| (n * (inner + tk)).with_z(z + 0.5 * tc) + V3::X * (side * x)).collect();
+            count += self.a.bolt_first(m, &points, -n, &layers, Head::Flush)?.is_some() as u32;
+            if above {
+                let points: Vec<V3> = down_to(0.6 * h, 6.0).into_iter().map(|x| (n * (inner + tk)).with_z(z + 0.5 * tc) + V3::X * (side * x)).collect();
+                self.a.bolt_first(m, &points, -n, &layers, Head::Flush)?;
+            }
+        }
+        if count < 2 {
+            return Err("齒條馬達板鎖不到滑台邊緣，請把滑台加長或加厚 (no room for the screws between the motor plate and the carriage)".into());
+        }
+        // a tooth of the pinion points into the space of the rack that is closest below it, with the carriage in the middle of its travel
+        let e = first + shift - self.k * self.d.travel_center;
+        let e = e - (e / p).round() * p;
+        let toward = V3::Z * -f64::cos(e / radius) + V3::X * f64::sin(e / radius);
+        let (hub, _) = pinions_of(&self.s.drive);
+        let [wide, back] = parts::pinion_teeth(&r);
+        let bore = self.motor.shaft[0];
+        let deep = side + r.width - back + hub;
+        let rate = n.dot(V3::Y) * -1.0 / radius;
+        self.a.motion = Motion::Roll(rate);
+        let name = pinion_name(&r, &q, self.s.drive.pinion_hard, bore);
+        let helix = if r.helix > 0.0 { format!("β{}° ", plain(r.helix, 2)) } else { String::new() };
+        let spec = format!("{name} M{} {}T {helix}寬 {wide} 孔 {bore}", r.module, q.teeth);
+        self.a.bought("小齒輪", &spec, STEEL, &Frame::new((n * deep).with_z(zc), -n, toward), || parts::pinion_body(&r, q.teeth, [q.hub, hub], bore, tol))?;
+        self.a.motion = Motion::Fixed;
+        let held = (self.motor.shaft[1] - tk - (inner - deep)).min(hub + wide);
+        if held < 1.2 * bore {
+            self.note(format!("馬達軸只插入小齒輪 {} mm，建議換長軸馬達 (the motor shaft reaches only {} mm into the pinion)", plain(held, 1), plain(held, 1)));
+        }
+        if r.custom {
+            self.note(format!("{}齒條與小齒輪沒有現成型錄品，要訂製；外形沿用同模數的直齒型錄品，容許力是估計值 (made to order)", r.teeth.label_zh()));
+        }
+        if r.teeth == RackTeeth::Helical {
+            self.note("斜齒會沿馬達軸推，請確認馬達型錄的容許軸向負荷；人字齒沒有這個力 (helical teeth push along the motor shaft)".into());
+        }
+        let stocked = r.custom || r.name == "SRFK1" && name.ends_with(['A', 'B', 'C']) || bore == q.bore;
+        if !stocked {
+            self.note(if bore < q.bore {
+                format!("現貨 {} 的孔是 Ø{}，比馬達軸 Ø{bore} 大：要加襯套，或訂製孔徑 (the bore in stock is larger than the motor shaft)", name.trim_end_matches('H'), q.bore)
+            } else {
+                format!("小齒輪的孔要由 Ø{} 加工到 Ø{bore} (the bore of the pinion has to be enlarged)", q.bore)
+            });
+        }
+        if self.s.guide.blocks == 1 {
+            self.note("齒條在側面推，滑台會受到偏轉力矩；建議每支導軌用 2 個以上的滑塊 (the rack pushes at the side: use two or more blocks per rail)".into());
+        }
+        self.d.rack = Some(RackDims { module: r.module, tooth: r.teeth, helix: r.helix, pressure: r.pressure(), pinion: name, teeth: q.teeth, radius, length, bars: names, offset: side + 0.5 * r.width });
         Ok(())
     }
 
@@ -1914,6 +2112,176 @@ fn nut_half(s: &Screw) -> f64 {
     (0.5 * s.flange[0]).max(15.0)
 }
 
+/// How far slots for setting the pinion to the rack reach to both sides, and from the shaft to the edge of the plate that carries the motor.
+const RACK_SLOT: f64 = 1.5;
+
+fn motor_reach(m: &MotorSize) -> f64 {
+    // screws with nuts have their heads in the plate, which needs an edge around them
+    let head = if m.thread > 0.0 { m.screw.d } else { m.screw.low[0] };
+    (0.5 * m.size).max(0.5 * (m.holes + head) + RACK_SLOT + 2.5)
+}
+
+/// Whether there is a screw of the right length for a rack on a profile with a strip of this thickness.
+fn rack_screw_fits(s: &AxisSpec, r: &Rack, shim: f64) -> bool {
+    if s.base.kind == BaseKind::Plate {
+        return true;
+    }
+    let k = profile(s.base.series);
+    let grip = r.width - r.sunk[1] + shim;
+    LENGTHS.iter().any(|l| *l >= grip + k.lip + 0.7 * k.nut[2] - 1e-9 && *l <= grip + 0.5 * k.grid - k.core - 0.4 + 1e-9)
+}
+
+/// What to do if the motor on a rack reaches below its base and is in the way there; empty for other drives.
+pub(crate) fn rack_hint(s: &AxisSpec) -> &'static str {
+    if s.drive.kind == DriveKind::Rack { "。齒輪齒條請換模數較大的齒條、齒數較多的小齒輪或較小的馬達，讓馬達高過底座底面 (use a larger rack, more teeth or a smaller motor)" } else { "" }
+}
+
+/// Radius of the pitch circle of the pinion on a rack.
+fn r_pitch(s: &AxisSpec, teeth: u32) -> f64 {
+    rack_of(&s.drive).radius(teeth)
+}
+
+fn down_to(from: f64, to: f64) -> Vec<f64> {
+    (0..).map(|i| from - 0.5 * i as f64).take_while(|v| *v >= to - 1e-9).collect()
+}
+
+/// What pinion and motor shaft take up outside of the rack, up to 1 mm before the motor plate.
+fn pinion_room(s: &AxisSpec, m: &MotorSize, r: &Rack) -> f64 {
+    (r.width + pinions_of(&s.drive).0).max(m.shaft[1] - motor_web(*m) - 1.0)
+}
+
+/// Height of the pitch line of a rack on the side of the base. On a plate it is lifted a bit if the motor would reach below the base.
+fn rack_back(s: &AxisSpec, m: &MotorSize, height: f64, teeth: u32) -> Result<f64, String> {
+    let r = rack_of(&s.drive);
+    if s.base.kind == BaseKind::Extrusion {
+        let hole = -0.5 * profile(s.base.series).grid;
+        if hole - r.hole < -height - 1e-9 {
+            return Err(format!("{} 的背面會低於底座底面，請換小一級的齒條或大一級的鋁擠型 (the rack reaches below the profile)", r.name));
+        }
+        return Ok(hole - r.hole + r.pitch_line);
+    }
+    let least = r.least_plate();
+    if height < least - 1e-9 {
+        return Err(format!("{} 用 M{} 鎖在底板側面，底板至少要 {} mm 厚，目前 {height} mm (base.thickness must be at least {} mm for this rack)", r.name, r.screw.d, least, least));
+    }
+    let lift = (motor_reach(m) + 0.5 - r.pitch_line - r_pitch(s, teeth)).clamp(0.0, height - least);
+    Ok(lift - height + r.pitch_line)
+}
+
+/// The pinion that is asked for, or the smallest one with 20 teeth or more that keeps the motor above the bottom of the base.
+fn pick_pinion(s: &AxisSpec, m: &MotorSize, height: f64) -> Result<Pinion, String> {
+    let (bore, module) = (m.shaft[0], rack(s.drive.rack).module);
+    let all = pinions_of(&s.drive).1;
+    let fits = |q: &&Pinion| q.largest_bore() >= bore;
+    if s.drive.pinion_teeth > 0 {
+        let list = || all.iter().map(|q| q.teeth.to_string()).collect::<Vec<_>>().join("、");
+        let q = all.iter().find(|q| q.teeth == s.drive.pinion_teeth).ok_or_else(|| {
+            format!("型錄的模數 {module} {}沒有 {} 齒的小齒輪可用，請改用 {} 齒 (drive.pinion_teeth is not in the catalog)", s.drive.rack_teeth.label_zh(), s.drive.pinion_teeth, list())
+        })?;
+        if !fits(&q) {
+            let good: Vec<String> = all.iter().filter(fits).map(|q| q.teeth.to_string()).collect();
+            let least = if good.is_empty() { "，請換大一級的齒條".into() } else { format!("，可用 {} 齒", good.join("、")) };
+            return Err(format!("{} 齒小齒輪的輪轂 Ø{} 裝不下 Ø{bore} 的馬達軸{least} (the hub of the pinion is too small for the motor shaft)", q.teeth, q.hub));
+        }
+        return Ok(*q);
+    }
+    let high = |q: &&Pinion| rack_back(s, m, height, q.teeth).is_ok_and(|z| z + r_pitch(s, q.teeth) - motor_reach(m) >= -height);
+    let usual = || all.iter().filter(|q| q.teeth >= 20).filter(fits);
+    usual().find(high).or_else(|| usual().next()).copied().ok_or_else(|| format!("模數 {module} 的小齒輪裝不下 Ø{bore} 的馬達軸，請換大一級的齒條 (no pinion of this module fits the motor shaft)"))
+}
+
+/// Name in the catalog of KHK. The pinions of module 1 are in stock with small bores and a set screw.
+fn pinion_name(r: &Rack, q: &Pinion, hard: bool, bore: f64) -> String {
+    match r.teeth {
+        _ if r.custom => return format!("訂製{}小齒輪{}", r.teeth.label_zh(), if hard { "（齒面淬硬）" } else { "" }),
+        // a right hand rack needs a left hand pinion
+        RackTeeth::Helical => return format!("KHK SH{}-{}L{}", r.module, q.teeth, if hard { "H" } else { "" }),
+        _ => {}
+    }
+    let more = match (hard, q.teeth, bore) {
+        (true, ..) => "H",
+        (_, 20, 5.0) if r.module == 1.0 => "A",
+        (_, 20, 6.0) if r.module == 1.0 => "B",
+        (_, 20, 8.0) if r.module == 1.0 => "C",
+        (_, 24, 6.0) if r.module == 1.0 => "A",
+        (_, 25, 8.0) if r.module == 1.0 => "B",
+        (_, 30, 6.0) if r.module == 1.0 => "A",
+        (_, 30, 8.0) if r.module == 1.0 => "B",
+        _ => "",
+    };
+    format!("KHK SS{}-{}{more}", r.module, q.teeth)
+}
+
+/// Piece of a rack: what it is cut from, its teeth, and its holes from the left end when its teeth look up and its counterbores to the front.
+struct Bar {
+    name: &'static str,
+    teeth: u32,
+    cut: bool,
+    drilled: bool,
+    /// Where the holes may be, the best first: other teeth can be cut off at the ends of a piece.
+    options: Vec<Vec<f64>>,
+    /// The chosen ones.
+    holes: Vec<f64>,
+}
+
+impl Bar {
+    fn spec(&self, r: &Rack) -> String {
+        let length = plain(r.pitch() * self.teeth as f64, 2);
+        if r.custom {
+            return format!("訂製{}齒條 M{} β{}° 寬 {} 高 {} {} 齒 L={length}", r.teeth.label_zh(), r.module, plain(r.helix, 2), r.width, r.height, self.teeth);
+        }
+        let cut = if self.drilled { format!("裁成 {} 齒，另鑽孔 ", self.teeth) } else if self.cut { format!("裁成 {} 齒 ", self.teeth) } else { String::new() };
+        format!("KHK {}-{} {cut}L={length}", r.name, self.name)
+    }
+
+    fn symmetric(&self, pitch: f64) -> bool {
+        let l = pitch * self.teeth as f64;
+        self.holes.first().zip(self.holes.last()).is_none_or(|(a, b)| (a - (l - b)).abs() < 0.05)
+    }
+}
+
+/// Racks in a row with this many teeth together. Every piece is cut from the shortest one in the catalog that is long enough. `keep`: how
+/// far the screws stay away from its ends at least.
+fn rack_bars(r: &Rack, total: u32, keep: f64) -> Vec<Bar> {
+    let p = r.pitch();
+    let most = r.bars.iter().map(|b| b.1).max().unwrap_or(1);
+    let count = total.div_ceil(most);
+    let mut teeth = vec![most; count as usize];
+    let rest = total - (count - 1) * most;
+    let end = teeth.len() - 1;
+    teeth[end] = rest;
+    // a short rest has no room for two holes, so the last two pieces share
+    if count > 1 && rest as f64 * p < 200.0 {
+        teeth[end - 1] = (most + rest).div_ceil(2);
+        teeth[end] = (most + rest) / 2;
+    }
+    teeth.into_iter().map(|z| {
+        let RackBar(name, all, first, pitch, n) = *r.bars.iter().filter(|b| b.1 >= z).min_by_key(|b| b.1).expect("no piece is longer than the longest bar");
+        let l = z as f64 * p;
+        let edge = (0.5 * r.bore.max(r.sunk[0]) + 3.0 + r.slant()).max(keep);
+        if z == all && (!r.custom || first >= edge) {
+            return Bar { name, teeth: z, cut: false, drilled: false, options: vec![(0..n).map(|i| first + pitch * i as f64).collect()], holes: vec![] };
+        }
+        // whole teeth are cut off on both sides, as evenly as possible
+        let cut = 0.5 * r.bore.max(r.sunk[0]) + r.slant() + 0.5;
+        let mut options: Vec<Vec<f64>> = (0..=all - z).filter_map(|k| {
+            // the holes that this piece really has: none of them may be cut open at an end
+            let here = (0..n).map(|i| first - k as f64 * p + pitch * i as f64).filter(|h| *h > -cut && *h < l + cut).collect::<Vec<f64>>();
+            let whole = here.len() >= 2 && here.iter().all(|h| *h >= edge && *h <= l - edge);
+            // and no end may be loose
+            (whole && here[0] <= 0.9 * pitch && l - here[here.len() - 1] <= 0.9 * pitch).then_some(here)
+        }).collect();
+        let aside = |h: &Vec<f64>| (h[0] - (l - h[h.len() - 1])).abs();
+        options.sort_by(|a, b| b.len().cmp(&a.len()).then(aside(a).total_cmp(&aside(b))));
+        let drilled = options.is_empty();
+        if drilled {
+            let end = (0.15 * l).max(edge.min(0.4 * l));
+            options = (0..).map(|i| end + i as f64).take_while(|e| *e <= (0.3 * l).max(end)).map(|e| vec![e, l - e]).collect();
+        }
+        Bar { name, teeth: z, cut: z < all, drilled, options, holes: vec![] }
+    }).collect()
+}
+
 /// Screw in the end of a shaft.
 fn shaft_screw(d: f64) -> Metric {
     match d {
@@ -1981,6 +2349,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
 
     // heights and what the drive needs between the guides
     let (mut half, mut zc, mut under, length, teeth);
+    let mut pinion = None;
     match s.drive.kind {
         DriveKind::Screw => {
             let k = screw(s.drive.screw);
@@ -2019,6 +2388,15 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
                 zc = (0.5 * b.width + 9.0).max(below + 0.5);
                 under = 0.5 * b.width + 8.5;
             }
+        }
+        DriveKind::Rack => {
+            let q = pick_pinion(s, &motor, height)?;
+            zc = rack_back(s, &motor, height, q.teeth)? + r_pitch(s, q.teeth);
+            (half, under) = (15.0, (r_pitch(s, q.teeth) + rack(s.drive.rack).module + 1.0).max(motor_reach(&motor) - 10.0));
+            // the screws of the motor plate stand beside the motor
+            length = 2.0 * motor_reach(&motor) + 24.0;
+            teeth = 0;
+            pinion = Some(q);
         }
     }
     let mut z = (zc + under).max(block.least).max(if any { 23.0 } else { 0.0 });
@@ -2207,6 +2585,37 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         wc = s.carriage.width;
         y1 = 0.5 * wc - 5.0;
     }
+    // the plate of the motor is screwed to the edge of the carriage, just outside of the pinion
+    let mut shim = 0.0;
+    if let Some(q) = &pinion {
+        let r = rack_of(&s.drive);
+        // guide blocks that are wider than the base must not meet the pinion
+        if outer + 0.5 > 0.5 * width {
+            shim = up_to(outer + 0.5 - 0.5 * width, 1.0).max(3.0);
+        }
+        // screws come in certain lengths
+        if !rack_screw_fits(s, &r, shim) {
+            let from = shim.max(3.0);
+            shim = (0..40).map(|i| from + 0.5 * i as f64).find(|v| rack_screw_fits(s, &r, *v)).unwrap_or(from);
+        }
+        let fill = |shim: f64, more: f64| {
+            let least = if shim > 0.0 { shim } else { 3.0 };
+            down_to(shim + more, least).into_iter().find(|v| rack_screw_fits(s, &r, *v)).unwrap_or(shim)
+        };
+        let need = 0.5 * width + shim + 1.0 + pinion_room(s, &motor, &r) + 1.0;
+        if s.carriage.width > 0.0 {
+            if wc < 2.0 * need - 1e-9 {
+                let least = plain(2.0 * need, 1);
+                return Err(format!("滑台寬度 {wc} mm 太小，小齒輪和馬達板要在齒條外側，至少要 {least} mm (carriage.width must be at least {least} mm)"));
+            }
+            shim = fill(shim, 0.5 * wc - need);
+        } else {
+            wc = wc.max(2.0 * need);
+            shim = fill(shim, 0.5 * wc - need);
+        }
+        debug_assert!(q.teeth > 0);
+        y1 = 0.5 * wc - 5.0;
+    }
     let tc = if s.carriage.thickness > 0.0 {
         s.carriage.thickness
     } else {
@@ -2272,6 +2681,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         carriage: [lc, wc, tc],
         carriage_z: z,
         drive_z: zc,
+        reach: 0.5 * usable_travel + s.crash(),
         end_thickness: te,
         pulley_teeth: teeth,
         ratio: 1.0,
@@ -2298,6 +2708,8 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         payload: Vec::new(),
         port,
         port_at: None,
+        shim,
+        pinion,
         tighten: None,
     };
     l.d.block_length = l.block.length;
@@ -2320,6 +2732,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     match s.drive.kind {
         DriveKind::Screw => l.screw_drive()?,
         DriveKind::Belt => l.belt_drive()?,
+        DriveKind::Rack => l.rack_drive()?,
     }
     if any {
         l.limits()?;
@@ -2355,7 +2768,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     // The working midpoint remains the machine origin. All fixed hardware
     // and covers were drawn from the base center, the carriage from its own.
     for item in &mut items {
-        if item.motion != Motion::Slide {
+        if !item.motion.rides() {
             item.place.x -= travel_center;
         }
     }

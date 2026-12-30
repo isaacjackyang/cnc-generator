@@ -24,7 +24,7 @@ fn wait(h: &mut Window, done: impl Fn(&App) -> bool) {
 
 fn open(spec: impl Into<Spec>) -> Window {
     let spec = spec.into();
-    let mut h = Harness::builder().with_size([1480.0, 2400.0]).build_eframe(move |cc| App::new(&cc.egui_ctx, Options { spec: Some(spec.into()), screenshot: None }));
+    let mut h = Harness::builder().with_size([1480.0, 2700.0]).build_eframe(move |cc| App::new(&cc.egui_ctx, Options { spec: Some(spec.into()), screenshot: None }));
     wait(&mut h, App::settled);
     h
 }
@@ -969,7 +969,7 @@ fn low_load_switch_keeps_the_rail_offset() {
     assert_eq!(h.state().spec().guide.spacing, 90.0);
     assert_eq!(count(&h, "線性滑軌"), 2);
     assert!(h.query_by_role_and_label(Role::RadioButton, "單軌（低負載）").is_none());
-    click(&mut h, "螺桿");
+    click(&mut h, "梯形螺桿");
     assert_eq!(count(&h, "線性滑軌"), 1);
     click(&mut h, "SBR 導軌");
     assert_eq!(count(&h, "光軸支撐座"), 1);
@@ -1396,7 +1396,12 @@ fn the_window_can_be_drawn() {
     let stops = AxisSpec { stops: Stops { kind: StopKind::Urethane, ..Stops::default() }, ..AxisSpec::default() };
     let mut units = AxisSpec::default();
     (units.drive.screw, units.drive.ends, units.motor.model) = (ScrewModel::Sfu1605, ScrewEnds::Units, MotorModel::Mk23h2a8430);
+    let mut rack = AxisSpec::default();
+    (rack.drive.kind, rack.drive.rack, rack.drive.rack_teeth, rack.motor.model) = (DriveKind::Rack, RackModel::Srfd2, RackTeeth::Helical, MotorModel::Csm22323);
+    rack.suit_rack();
+    rack.support_rack();
     draw_windows([
+        ("window_rack", rack.into()),
         ("window_units", units.into()),
         ("window_stops", stops.into()),
         ("window", AxisSpec::default().into()),
@@ -1454,4 +1459,26 @@ fn the_weakest_part_is_red_and_another_can_be_chosen() {
     h.get_by_label("標紅").click();
     h.run_steps(4);
     assert!(h.state().marked().is_empty());
+}
+
+/// The three kinds of screws, and racks with all their teeth, by clicks only.
+#[test]
+fn screws_and_racks_can_be_chosen() {
+    let mut h = open(small());
+    for (label, kind, nut) in [("滾珠螺桿", ThreadKind::Ball, "滾珠螺帽"), ("方形螺桿", ThreadKind::Square, "方形螺帽"), ("梯形螺桿", ThreadKind::Trapezoidal, "梯形螺帽")] {
+        click(&mut h, label);
+        assert!(h.state().spec().drive.screw.kind() == kind && has(&h, nut), "{label}");
+    }
+    click(&mut h, "齒輪齒條");
+    let first = h.state().spec().clone();
+    assert!(first.drive.kind == DriveKind::Rack && has(&h, "齒條") && has(&h, "小齒輪"));
+    for (label, teeth) in [("斜齒", RackTeeth::Helical), ("人字齒", RackTeeth::Herringbone), ("正常（直齒）", RackTeeth::Straight)] {
+        click(&mut h, label);
+        assert_eq!(h.state().spec().drive.rack_teeth, teeth);
+        let r = h.state().model().unwrap().layout.dims.rack.clone().unwrap();
+        assert_eq!((r.tooth, r.helix > 0.0), (teeth, teeth != RackTeeth::Straight));
+    }
+    click(&mut h, "皮帶");
+    click(&mut h, "梯形螺桿");
+    assert!(has(&h, "梯形螺帽") && !has(&h, "齒條"));
 }

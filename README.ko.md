@@ -88,6 +88,8 @@ H형의 두 X축이 설정이 같고, 모두 옆으로 세워져 있으며, 벨�
 | 블록 수 | 레일당 1–8개(두 레일 합계 2–16개), 등간격. 테이블과 베이스도 함께 길어짐 |
 | 스크루 | T8 사다리꼴(리드 2／4／8), 청동 플랜지 너트를 쓰는 Tr 사다리꼴 Tr10×2／4, 12×3／6, 14×3／6, 16×4／8, 20×4／8, 24×5／10, TBI 볼 스크루 SFU1204, 1605, 1610, 2005, 2505, 2510, SFB1620, 2010, 2020 |
 | 스크루 양 끝 | 엔드 플레이트에 베어링 내장(기본값), 또는 TBI FK／FF 플랜지형 서포트 유닛과 카탈로그에 따른 축단 가공. T8과 Tr10은 가늘어서 전자만 가능. 아래 참조 |
+| 사각 나사 스크루 | Sq10×2, 12×2, 14×2, 16×2, 20×2, 22×5, 24×5, 24×8(치수는 IS 4694). 청동 플랜지 너트는 기성품이 없어 주문 제작으로 표시 |
+| 랙과 피니언 | 고정 구멍이 있는 KHK 랙, 모듈 1, 1.5, 2, 2.5, 3. 치형은 직선, 헬리컬, 헤링본 중 선택. 아래 참조 |
 | 벨트 | GT2 2M(6／9), GT3 3M(9／15), GT3 5M(15／25), S3M(10／15), S5M(10／15／25), HTD 3M(9／15), HTD 5M(15／25). 벨트는 수직 또는 수평으로 배치 가능 |
 | 스테핑 모터 | MotionKing 17H2A／23H2A／34H2A, StepperOnline 17HS, Leadshine CS-M 폐루프 |
 | 서보 모터 | Delta ECMA-C 50 W–1 kW, Yaskawa Σ-7 SGM7J 50 W–750 W. 브레이크 선택 가능 |
@@ -114,6 +116,24 @@ H형의 두 X축이 설정이 같고, 모두 옆으로 세워져 있으며, 벨�
 | SFU2505／2510 | FK20 | FF20 |
 
 Tr16과 Tr24는 나사산이 깊어 카탈로그 권장 크기로는 골까지 깎이므로 한 단계 작은 서포트 유닛을 씁니다. 오프셋 모터의 판은 스페이서 기둥으로 띄워 플랜지와 로크 너트를 피합니다. 이 기구의 엔드 플레이트에는 플랜지형을 바로 고정할 수 있어 BK／BF 거치형은 지원하지 않습니다.
+
+### 랙과 피니언
+
+![치형: 직선, 헬리컬, 헤링본](docs/rack_teeth.png)
+
+"④ 傳動"에서 랙과 피니언(齒輪齒條)을 고른 뒤 치형(齒型), 랙, 피니언 잇수를 선택합니다([화면](docs/window_rack.png)). 랙은 베이스 옆면에 고정되고 모터와 피니언은 테이블과 함께 움직입니다.
+
+| 치형 | 기성품 | 주문 제작 | 축 방향 힘 |
+|---|---|---|---|
+| 직선(直齒) | KHK SRFK1, SRFD1.5／2／2.5／3과 SS 피니언 | — | 없음 |
+| 헬리컬(斜齒) | 모듈 2, 3, 비틀림각 15°: KHK SRHFD2／3(오른쪽)과 SH 피니언(왼쪽) | 다른 모듈이나 각도(8–30°) | 모터 축 방향으로 접선력 × tan β |
+| 헤링본(人字齒) | 고정 구멍이 있는 기성품을 찾지 못함 | 전부 | 양쪽이 서로 상쇄 |
+
+- 피니언 잇수는 자동 또는 카탈로그에 있는 잇수로 고르고, 치면은 비열처리 또는 경화를 고릅니다. 한 개로 길이가 부족하면 랙을 이어 붙이고 정수 잇수로 자릅니다.
+- 주문 제작 치형은 같은 모듈의 직선 카탈로그 제품의 폭, 높이, 구멍을 따릅니다. **허용 힘은 추정값**이므로 주문 전에 기어 제조사에 확인하세요.
+- 피니언을 모터 축에 직접 달기 때문에 감속도 자동 잠김도 없습니다. 백래시는 약 0.1–0.4 mm이며 계산서에 표시됩니다. 수직축에는 브레이크 모터가 필요합니다.
+- 레일 두 개와 직결만 지원합니다. 리밋 스위치는 모터 반대쪽에 달아야 합니다. X축 두 개의 연동은 동기화한 모터 두 개로만 가능합니다.
+- 모터 축의 반경 방향 하중과 축 방향 하중이 결과에 표시됩니다. 모터 카탈로그의 허용값과 비교하세요.
 
 ### 스트로크 끝 스토퍼
 
@@ -185,10 +205,11 @@ claude mcp add cnc-gen -- C:\path\to\cnc-gen.exe mcp
 ## 계산 범위
 
 - 추력, 관성, 가속／등속／감속 토크와 실효(RMS) 토크를 모터의 순간 토크, 연속 토크와 비교
-- 스크루: 위험 속도, 좌굴, d·n ≤ 50000, 수명. 사다리꼴 스크루는 나사면 압력과 자동 잠김 여부(1줄 나사인 T8×2, Tr10×2, 12×3, 14×3, 16×4, 20×4, 24×5만 자동 잠김으로 봄). 고속 연속 운전 시 너트의 발열은 계산하지 않음
+- 스크루: 위험 속도, 좌굴, d·n ≤ 50000, 수명. 사다리꼴과 사각 나사 스크루는 나사면 압력과 자동 잠김 여부(사다리꼴은 1줄 나사인 T8×2, Tr10×2, 12×3, 14×3, 16×4, 20×4, 24×5만 자동 잠김으로 봄). 고속 연속 운전 시 너트의 발열은 계산하지 않음
 - 추력(N): 작업 속도에서 모터가 밀 수 있는 힘(안전율 1.5로 나눈 값), 전동 부품의 허용값과 가장 약한 부품, 마찰과 중력을 뺀 가공용 추력
 - 스크루의 신축, 비틀림 지연, 강성(N/µm). 양 끝만 고정한 단축 베이스의 처짐, 굽힘 응력, 고유 진동수. 2축과 3축의 빔 또는 프레임은 처짐으로 고유 진동수를 추정. 벨트의 늘어남과 너트, 베어링, 블록, 접합부의 변형은 계산하지 않음
 - FK 서포트 유닛: 정적 축 방향 하중과 회전 속도 상한
+- 랙과 피니언: 랙과 피니언의 이뿌리 굽힘과 치면 허용 힘, 모터 축 끝의 반경 방향·축 방향 하중, 랙이 옆에서 밀어 늘어나는 블록 하중. 고속 동하중, 마모, 윤활은 계산하지 않음
 - 벨트: 장력, 최소 잇수. 오프셋 모터의 벨트는 따로 검사
 - 스토퍼: 모터 전원이 꺼져 있고 충돌 에너지를 모두 스토퍼가 흡수하며 두 개가 똑같이 받는다고 가정. 모터가 계속 힘을 낼 때의 추력, 반복 충돌의 발열, 엔드 플레이트 나사의 강도는 계산하지 않음. 면적의 일부만 눌리면 형상 계수가 근사값이므로 실제 압축량과 차이가 있음
 - 블록 수명, 환봉 축의 처짐, 커플링 토크, 수직축의 정전 시 낙하 방지, 부품 간섭
@@ -238,6 +259,7 @@ X, Y, Z 방향의 절삭력을 입력하면 가장 먼저 파손되는 위치와
 - 스크루 서포트 유닛과 축단 치수: TBI Motion [FK](https://anaheimautomation.com/media/anaheim/files/manuals/linearcomponents/L011176_-_TBI_Support_Unit_FK_Series.pdf)(하중과 회전 속도는 [제품 페이지](https://anaheimautomation.com/linear-components/linear-component-accessories/ball-screw-support-units/tbi-bsc-su-fk/)), [FF](https://anaheimautomation.com/linear-components/linear-component-accessories/ball-screw-support-units/tbi-bsc-su-ff/)
 - T8 너트: [Handson MCH1178](https://handsontec.com/dataspecs/linear%20motion/T8-Copper-Nut.pdf). 플랜지 바깥쪽의 1.5 mm 돌출부 포함
 - Tr 청동 플랜지 너트: [Automotion L1331](https://www.automotioncomponents.co.uk/media/files/datasheet/l1331-flanged-bronze-nuts.pdf). [TransDev FFR](https://www.transdev.co.uk/hardware/trapezoidal-lead-screws-nuts/trapezoidal-nut-specifications/trapezoidal-nut-type-ffr/)과 같음(Tr20／24의 플랜지 구멍은 TransDev가 6.5, Automotion이 7). 골지름: [DIN 103 나사표](https://amesweb.info/Screws/trapezoidal-thread-chart.aspx)
+- 랙 SRFK, SRFD(직선)와 SRHFD(헬리컬): [KHK 랙 카탈로그 2025](https://khkgears.us/media/yzroimcg/catalog-2025-racks.pdf). 헬리컬 피니언 SH: [KHK 헬리컬 기어 카탈로그 2025](https://khkgears.us/media/3brezdia/catalog-2025-helical-gears.pdf). 직선 피니언 SS: KHK 스퍼 기어 카탈로그 2025
 - GT2 2M 벨트: [Handson HT-GT2-06](https://www.handsontec.com/dataspecs/gt2-belt-B.pdf). 장력, 피치선, 최소 잇수: [SDP/SI 핸드북](https://sdp-si.com/D820/PDFS/Technical-Section.pdf) 표 3, 4, 8
 - GT3, HTD 벨트 단면과 표준 길이: [Gates 카탈로그](https://docs.rs-online.com/426e/A700000007255720.pdf). 폭별 허용 장력: [Gates 설계 매뉴얼](https://docs.rs-online.com/5016/0900766b8002d3b7.pdf) 90–91쪽(유리섬유 심선)
 - S3M, S5M 벨트 단면: [ZZR S3M](https://www.zzr-parts.com/timing-belt/open/s3m-pu-open/), [S5M](https://www.zzr-parts.com/timing-belt/open/s5m-pu-open/)
@@ -255,6 +277,9 @@ X, Y, Z 방향의 절삭력을 입력하면 가장 먼저 파손되는 위치와
 **주문이나 가공 전에 실물과 대조하세요:**
 
 - S3M／S5M의 피치선과 허용 장력은 MISUMI 카탈로그의 검색 요약에서 가져왔으며(사이트가 프로그램의 원본 페이지 읽기를 허용하지 않음), 설명에 따라 1/2, 2/3을 곱함
+- 사각 나사의 외경, 피치, 골지름은 [Dajin Precision의 IS 4694 치수표](https://www.dajinprecision.com/news/140--square-thread-dimensions-chart-mm--inches-profile-angle-calculation--standard)에서 가져왔으며 표준 원문과 대조하지 않음. 너트 외형은 비슷한 크기의 사다리꼴 너트를 따름
+- 기성품이 아닌 헬리컬 규격과 모든 헤링본: 형상과 허용 힘은 직선 카탈로그 제품에서 추정한 것이며 카탈로그 값이 아님
+- 피니언 치면의 허용 토크는 같은 종류의 기어와 맞물릴 때의 카탈로그 값이며 프로그램이 랙용으로 환산
 - 볼 스크루의 골지름은 추정값
 - FK／FF 서포트 유닛: 로크 너트의 외경은 추정값. FF 안의 베어링은 구멍 지름과 폭으로 608, 6000, 6002, 6204로 추정. 스냅 링은 DIN 471 기준. FK 내부 베어링은 그리지 않았고 수명도 계산하지 않음
 - "엔드 플레이트에 베어링 내장"을 고르면 스크루 양 끝의 저널, 베어링, 로크 너트는 카탈로그 세트가 아니라 프로그램이 고른 구성. Tr10은 저널을 가공하지 않고 스크루가 6000ZZ 베어링을 그대로 통과하며 세트 칼라로 고정

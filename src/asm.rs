@@ -97,14 +97,26 @@ pub enum Motion {
     Bellows(f64),
     /// Turns about its own Z axis, by this angle for every mm that the carriage moves to the right [rad/mm].
     Spin(f64),
+    /// Moves with the carriage and turns like `Spin`: the pinion on a rack.
+    Roll(f64),
 }
 
 impl Motion {
+    /// Travels with the carriage.
+    pub fn rides(self) -> bool {
+        matches!(self, Motion::Slide | Motion::Roll(_))
+    }
+
+    /// Turn for every mm that the carriage moves [rad/mm].
+    pub fn rate(self) -> Option<f64> {
+        if let Motion::Spin(v) | Motion::Roll(v) = self { Some(v) } else { None }
+    }
+
     /// Fraction of carriage travel followed by the center of mass.
     pub fn follow(self) -> f64 {
         match self {
             Motion::Fixed | Motion::Spin(_) => 0.0,
-            Motion::Slide => 1.0,
+            Motion::Slide | Motion::Roll(_) => 1.0,
             Motion::Section(f) => f,
             Motion::Scissor { follow, .. } => follow,
             Motion::Bellows(_) => 0.5,
@@ -210,7 +222,7 @@ impl Item {
         let k = self.of.index();
         let stroke = pos[k];
         match self.motion {
-            Motion::Spin(rate) => (travel, rate * stroke),
+            Motion::Spin(rate) | Motion::Roll(rate) => (travel, rate * stroke),
             Motion::Scissor { pitch, length, gaps, branch, joint, .. } if stroke != 0.0 => {
                 let (along, across, initial) = self.scissor_frame(pitch, length, branch, joint);
                 let next = pitch + [along.x, along.y, along.z][k] * stroke / gaps;
@@ -735,7 +747,7 @@ impl Asm {
                 let (o, z, x) = (i.place.apply(V3::ZERO), i.place.apply_dir(V3::Z), i.place.apply_dir(V3::X));
                 let half = |p: V3| v3(-p.x, -p.y, p.z);
                 i.place = Placement::facing(half(o), half(z), half(x));
-                if let Motion::Spin(per_mm) = &mut i.motion {
+                if let Motion::Spin(per_mm) | Motion::Roll(per_mm) = &mut i.motion {
                     *per_mm = -*per_mm;
                 }
             }

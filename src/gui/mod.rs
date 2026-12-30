@@ -1003,6 +1003,11 @@ fn meaning(name: &str) -> &'static str {
         "馬達座鎖固螺絲" => "螺絲規格 × 長度，以及顆數",
         "聯軸器" => "外徑 × 長度；額定扭矩是能長時間傳遞的扭矩",
         "主皮帶一圈" => "主皮帶的節線長，訂購皮帶用",
+        "齒條長度" => "齒條全部接起來的長度，以及用幾支",
+        "小齒輪" => "裝在馬達軸上的小齒輪：型號與齒數",
+        "齒條推力／容許" => "加速時齒輪與齒條之間的力，以及齒條、小齒輪之中最小的容許值",
+        "馬達軸軸向負荷" => "斜齒沿著馬達軸推或拉的力；請對照馬達型錄的容許軸向負荷。直齒與人字齒沒有這個力",
+        "馬達軸徑向負荷" => "小齒輪把馬達軸往旁邊推的力；請對照馬達型錄的容許徑向負荷",
         "馬達每轉移動" => "馬達轉一圈，滑台移動多遠",
         "每 mm 脈波數" => "滑台移動 1 mm，控制器要送出多少脈波（步進馬達每轉 200 步，1/16 微步）",
         "馬達轉速" => "以設定的最高速度移動時，馬達每分鐘轉幾圈",
@@ -1015,7 +1020,7 @@ fn meaning(name: &str) -> &'static str {
         "螺桿轉速／上限" => "螺桿實際轉速，以及開始甩動或超出型錄的轉速",
         "皮帶拉力／容許" => "加速時皮帶受的拉力，以及型錄的容許值",
         "馬達可推的力" => "可用扭矩換算到滑台上的推力，已除以 1.5 倍餘裕",
-        "傳動件容許的力" => "螺桿、螺帽、皮帶或聯軸器裡最弱的一個容許的推力",
+        "傳動件容許的力" => "螺桿、螺帽、皮帶、齒條或聯軸器裡最弱的一個容許的推力",
         "可用加工推力" => "等速移動時，扣掉摩擦與重力後還能用來加工的推力",
         "螺桿伸縮＋扭轉" => "加速時螺桿變形讓滑台落後多少；N/µm 是剛性：推多少牛頓才會移動千分之一 mm",
         "光軸下垂" => "負載在行程中央時，光軸往下彎多少",
@@ -1191,6 +1196,13 @@ fn axis_sizes(m: &Model) -> Pairs {
         rows.push(("馬達座鎖固螺絲", format!("M5×{} mm（4 顆）", plain(d.mount_bolt, 1))));
         rows.push(("聯軸器", format!("Ø{} × {} mm（額定 {} N·m）", plain(d.coupler[0], 1), plain(d.coupler[1], 1), plain(d.coupler[2], 2))));
     }
+    if let Some(r) = &d.rack {
+        rows.push(("齒條長度", format!("{} mm（{} 支）", plain(r.length, 1), r.bars.len())));
+        rows.push(("小齒輪", format!("{}，{} 齒", r.pinion, r.teeth)));
+        if r.helix > 0.0 {
+            rows.push(("齒型", format!("{}，螺旋角 {}°", r.tooth.label_zh(), plain(r.helix, 2))));
+        }
+    }
     if d.belt_length > 0.0 {
         rows.push(("主皮帶一圈", mm(d.belt_length)));
     }
@@ -1218,6 +1230,13 @@ fn axis_numbers(m: &Model) -> Pairs {
     }
     if c.belt_pull > 0.0 {
         rows.push(("皮帶拉力／容許", format!("{:.0}／{:.0} N", c.force, c.belt_pull)));
+    }
+    if c.shaft_load > 0.0 {
+        rows.push(("齒條推力／容許", format!("{:.0}／{:.0} N", c.force, crate::calc::weakest(c.rack_limits).0)));
+        rows.push(("馬達軸徑向負荷", format!("{:.0} N", c.shaft_load)));
+        if c.shaft_push > 0.0 {
+            rows.push(("馬達軸軸向負荷", format!("{:.0} N", c.shaft_push)));
+        }
     }
     rows.push(("馬達可推的力", format!("{:.0} N", c.thrust_motor)));
     rows.push(("傳動件容許的力", format!("{:.0} N（{}）", c.thrust_drive, c.thrust_part)));

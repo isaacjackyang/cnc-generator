@@ -1,7 +1,7 @@
 //! What the two axes of a table do to each other: carried masses, loads on the bearing blocks from off-center weights, and bending of
 //! the upper axis. Also the calculation as a document.
 
-use crate::asm::{Item, Of, Motion, Part, Source};
+use crate::asm::{Item, Of, Part, Source};
 use crate::book::{Check, Rows, axis_blocks, checks, formulas, km, pairs, row, summary};
 use crate::calc::*;
 use crate::geom::*;
@@ -154,7 +154,7 @@ pub struct Loads {
 
 /// Pitch and yaw lever [mm] for the outermost block: Σx²/xmax per rail, summed over the rails.
 /// A single block on a rail bears its share of the moment itself.
-fn arm(n: u32, rails: u32, d: &Dims) -> f64 {
+pub(crate) fn arm(n: u32, rails: u32, d: &Dims) -> f64 {
     let k = n as f64;
     if n > 1 { rails as f64 * d.block_shift * k * (k + 1.0) / (3.0 * (k - 1.0)) } else { rails as f64 * SINGLE * d.block_length }
 }
@@ -174,7 +174,9 @@ pub(crate) fn bearing(s: &AxisSpec, d: &Dims, at: &Frame, guide: V3, mass: f64, 
     // The screw is not a second lateral support. Report single-rail roll moment without inferring a force rating.
     let roll = if s.low_load() { 0.0 } else { m.x.abs() / (s.guide.blocks as f64 * d.spacing) };
     let along = arm(s.guide.blocks, s.guide_count(), d);
-    let tilting = roll + (m.y.abs() + m.z.abs()) / along;
+    // the push of a rack beside the middle
+    let push = crate::calc::rack_tilt(s, d, mass * (1e-3 * s.load.acceleration + crate::calc::FRICTION * G) + s.load.force);
+    let tilting = roll + (m.y.abs() + m.z.abs()) / along + push;
     let load = SHOCK * (direct + tilting);
     let life = if load > 0.0 { 50.0 * (1e3 * rating(s) / load).powi(3) } else { f64::INFINITY };
     Bearing { mass, lever: [l.x, l.y, l.z], moment: [m.x, m.y, m.z].map(|v| 1e-3 * v), direct, tilting, load, life }
@@ -211,7 +213,7 @@ fn loads_of(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: usize, d
     let mut carried: Vec<(f64, V3, f64)> = Vec::new();
     for (k, i) in items.iter().enumerate() {
         let p = &parts[i.part];
-        let slides = i.motion == Motion::Slide;
+        let slides = i.motion.rides();
         if i.of == Of::Y || k >= first_joint && slides {
             let m = p.mass();
             carried.push((m, i.place.apply(p.mesh.center()), if i.of == Of::Y { i.motion.follow() } else { 0.0 }));
@@ -493,6 +495,7 @@ pub(crate) fn part_blocks(t: &Table, picture: Option<(Vec<u8>, (usize, usize))>,
         ));
         let rails = a.guide_count();
         let arm = if n > 1 { format!("(Mp + My) / {} mm（= {rails}·Σx²／xmax，xmax = {} mm）", p(arm(n, rails, dims), 1), p(dims.block_shift, 1)) } else { format!("(Mp + My) / ({rails} · {SINGLE} · {} mm)", p(dims.block_length, 1)) };
+        let arm = if dims.rack.is_some() { format!("{arm} + 齒條在側面推的分量") } else { arm };
         let tilting = if a.low_load() { format!("{arm}（未計滾轉 Mr）") } else { format!("Mr / ({n} · {} mm) + {arm}", p(dims.spacing, 1)) };
         rows.push(row(
             &format!("{name} 軸單一滑塊負荷 P"),

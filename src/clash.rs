@@ -151,7 +151,7 @@ pub fn clashes(parts: &[Part], items: &[Item], ends: Spot) -> Vec<Clash> {
     // carriages can only translate that geometry, including its exact bounds.
     let poses: Vec<_> = items.iter().map(|i| {
         let k = i.of.index();
-        if ends[k] <= 0.0 || !matches!(i.motion, Motion::Spin(_) | Motion::Bellows(_) | Motion::Scissor { .. }) {
+        if ends[k] <= 0.0 || !matches!(i.motion, Motion::Spin(_) | Motion::Roll(_) | Motion::Bellows(_) | Motion::Scissor { .. }) {
             return None;
         }
         Some([ends[k], -ends[k]].map(|end| {
@@ -269,7 +269,13 @@ mod tests {
         for drive in DriveKind::ALL {
             let mut s = AxisSpec { travel: 150.0, ..AxisSpec::default() };
             s.drive.kind = *drive;
+            if *drive == DriveKind::Rack {
+                (s.limits.left.face, s.limits.right.face, s.base.thickness) = (Face::Front, Face::Front, 12.0);
+            }
             out.push((format!("{drive:?} direct"), s.clone()));
+            if *drive == DriveKind::Rack {
+                continue;
+            }
             if *drive == DriveKind::Belt {
                 s.motor.pulley = PulleyDrive::Coupler;
                 out.push((format!("{drive:?} coupler"), s.clone()));
@@ -293,6 +299,193 @@ mod tests {
             (format!("{base:?} {guide:?} {mount:?} {n}"), s)
         };
         problems(drives().into_iter().map(of).collect());
+    }
+
+    /// Base and motor for a module that belong together.
+    fn rack_spec(m: RackModel, base: BaseKind) -> AxisSpec {
+        let mut s = AxisSpec { travel: 220.0, ..AxisSpec::default() };
+        (s.drive.kind, s.drive.rack, s.base.kind) = (DriveKind::Rack, m, base);
+        let k = RackModel::ALL.iter().position(|r| *r == m).unwrap();
+        s.base.thickness = [12.0, 15.0, 16.0, 20.0, 22.0][k];
+        s.base.series = [Series::S20, Series::S30, Series::S30, Series::S40, Series::S45B][k];
+        s.motor.model = [MotorModel::Mk17h2a8417, MotorModel::Csm22323, MotorModel::Csm22323, MotorModel::Mk34h2a8850, MotorModel::Ecma0807][k];
+        s.guide.rail = [RailModel::Mgn12h, RailModel::Hgh15ca, RailModel::Hgh20ca, RailModel::Hgh20ca, RailModel::Hgh20ca][k];
+        s
+    }
+
+    #[test]
+    fn racks() {
+        let mut specs = Vec::new();
+        for m in RackModel::ALL {
+            for base in BaseKind::ALL {
+                for (side, face, blocks, travel) in [(Side::Right, Face::Back, 2, 220.0), (Side::Left, Face::Back, 1, 333.0), (Side::Right, Face::Front, 3, 1200.0), (Side::Left, Face::Front, 2, 2600.0)] {
+                    let mut s = rack_spec(*m, *base);
+                    (s.motor.side, s.motor.face, s.guide.blocks, s.travel) = (side, face, blocks, travel);
+                    let other = if face == Face::Front { Face::Back } else { Face::Front };
+                    (s.limits.left.face, s.limits.right.face) = (other, other);
+                    specs.push((format!("{m:?} {base:?} {side:?} {face:?} {blocks} {travel}"), s));
+                }
+            }
+        }
+        problems(specs);
+    }
+
+    /// Slanted teeth mesh as well, with both hands of the arrangement.
+    #[test]
+    fn slanted_racks() {
+        let mut specs = Vec::new();
+        for (i, m) in RackModel::ALL.iter().enumerate() {
+            for (k, (teeth, helix)) in [(RackTeeth::Helical, 0.0), (RackTeeth::Herringbone, 0.0), (RackTeeth::Helical, 30.0), (RackTeeth::Herringbone, 8.0)].into_iter().enumerate() {
+                for (base, side, face, blocks, travel) in [(BaseKind::Plate, Side::Right, Face::Back, 2, 220.0), (BaseKind::Extrusion, Side::Left, Face::Front, 1, 333.0), (BaseKind::Plate, Side::Left, Face::Front, 2, 1300.0)] {
+                    let mut s = rack_spec(*m, base);
+                    (s.drive.rack_teeth, s.drive.helix, s.drive.pinion_hard) = (teeth, helix, (i + k) % 2 == 0);
+                    (s.motor.side, s.motor.face, s.guide.blocks, s.travel) = (side, face, blocks, travel);
+                    s.suit_rack();
+                    s.support_rack();
+                    specs.push((format!("{m:?} {teeth:?} {helix} {base:?} {side:?} {face:?} {travel}"), s));
+                }
+            }
+        }
+        problems(specs);
+    }
+
+    /// Screws with a square thread, whose nuts are drawn like the trapezoidal ones, in both kinds of bearings.
+    #[test]
+    fn square_screws() {
+        let mut specs = Vec::new();
+        for m in ScrewModel::ALL.iter().filter(|m| m.kind() == ThreadKind::Square) {
+            for (ends, base, coupling) in [(ScrewEnds::Plates, BaseKind::Plate, Coupling::Direct), (ScrewEnds::Units, BaseKind::Plate, Coupling::Belt), (ScrewEnds::Plates, BaseKind::Extrusion, Coupling::Gear), (ScrewEnds::Units, BaseKind::Extrusion, Coupling::Direct)] {
+                if ends == ScrewEnds::Units && crate::catalog::units(*m).is_none() {
+                    continue;
+                }
+                let mut s = AxisSpec { travel: 200.0, ..AxisSpec::default() };
+                (s.drive.kind, s.drive.screw, s.drive.ends, s.base.kind, s.motor.coupling) = (DriveKind::Screw, *m, ends, base, coupling);
+                (s.motor.model, s.guide.rail, s.base.series) = (MotorModel::Csm22323, RailModel::Hgh15ca, Series::S30);
+                specs.push((format!("{m:?} {ends:?} {base:?} {coupling:?}"), s));
+            }
+        }
+        problems(specs);
+    }
+
+    /// Many arrangements of racks at random: they are refused with a reason or fit together.
+    #[test]
+    #[ignore = "takes a minute; run it after changes to the shapes of the rack drive"]
+    fn random_racks() {
+        let mut seed = 20261230u64;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut specs = Vec::new();
+        for i in 0..600 {
+            let mut s = rack_spec(RackModel::ALL[roll(5)], BaseKind::ALL[roll(2)]);
+            (s.drive.rack_teeth, s.drive.helix, s.drive.pinion_hard) = (RackTeeth::ALL[roll(3)], [0.0, 0.0, 8.0, 19.5, 30.0][roll(5)], roll(2) == 0);
+            let all = crate::catalog::pinions_of(&s.drive).1;
+            s.drive.pinion_teeth = if roll(2) == 0 { 0 } else { all[roll(all.len())].teeth };
+            if roll(2) == 0 {
+                s.motor.model = MOTORS[roll(5)];
+            }
+            (s.motor.side, s.motor.face, s.travel) = (Side::ALL[roll(2)], Face::ALL[roll(2)], 40.0 + 7.3 * roll(400) as f64);
+            (s.guide.blocks, s.base.high, s.base.count) = (1 + roll(3) as u32, 1 + roll(2) as u32, roll(3) as u32);
+            s.limits.kind = SwitchKind::ALL[roll(SwitchKind::ALL.len())];
+            s.stops.kind = StopKind::ALL[roll(StopKind::ALL.len())];
+            if roll(3) == 0 {
+                (s.guide.kind, s.guide.shaft_diameter) = (GuideKind::Shaft, [12.0, 16.0, 20.0][roll(3)]);
+            }
+            if roll(3) == 0 {
+                (s.carriage.width, s.carriage.thickness) = (90.0 + 10.0 * roll(20) as f64, 10.0 + roll(12) as f64);
+            }
+            if roll(3) == 0 {
+                s.base.series = Series::ALL[roll(Series::ALL.len())];
+            }
+            if roll(4) == 0 {
+                s.cover.kind = CoverKind::ALL[roll(CoverKind::ALL.len())];
+            }
+            s.suit_rack();
+            s.support_rack();
+            specs.push((i, s));
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (bad, refused) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
+        std::thread::scope(|t| {
+            for _ in 0..12 {
+                t.spawn(|| {
+                    while let Some((i, s)) = specs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let of = || format!("{i} {:?} {:?} {:?}", s.drive.rack, s.drive.rack_teeth, s.base.kind);
+                        let l = match layout(s, 0.1) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                refused.lock().unwrap().push(e);
+                                continue;
+                            }
+                        };
+                        if l.parts.iter().any(|p| p.mesh.open_edges() != 0 || p.mesh.volume() <= 0.0) {
+                            bad.lock().unwrap().push(format!("{}: open", of()));
+                        }
+                        let found = clashes(&l.parts, &l.items, [0.5 * l.dims.usable_travel + s.overrun() - 0.2, 0.0, 0.0]);
+                        if !found.is_empty() {
+                            bad.lock().unwrap().push(format!("{}: {:?} {}", of(), found.iter().take(3).map(|c| (&c.parts, c.at, c.pos)).collect::<Vec<_>>(), serde_json::to_string(s).unwrap()));
+                        }
+                    }
+                });
+            }
+        });
+        let (bad, mut refused) = (bad.into_inner().unwrap(), refused.into_inner().unwrap());
+        let count = refused.len();
+        refused.sort();
+        refused.dedup();
+        println!("{} of {} refused:\n{}", count, specs.len(), refused.join("\n"));
+        assert!(bad.is_empty(), "{}\n{}", bad.len(), bad.join("\n"));
+        assert!(count < specs.len() / 3, "{count} refused");
+    }
+
+    /// All travels in small steps with every rack: the screws always find a place in a usual base.
+    #[test]
+    fn racks_of_every_length() {
+        let one = |m: RackModel, teeth: RackTeeth| {
+            for base in BaseKind::ALL {
+                for i in 0..12 {
+                    let mut s = rack_spec(m, *base);
+                    (s.travel, s.drive.rack_teeth) = (100.0 + 83.0 * i as f64, teeth);
+                    s.suit_rack();
+                    s.support_rack();
+                    let l = layout(&s, 0.5).unwrap_or_else(|e| panic!("{m:?} {teeth:?} {base:?} {}: {e}", s.travel));
+                    assert!(l.items.iter().any(|i| l.parts[i.part].name == "齒條"));
+                }
+            }
+        };
+        std::thread::scope(|t| {
+            for m in RackModel::ALL {
+                t.spawn(move || RackTeeth::ALL.iter().for_each(|teeth| one(*m, *teeth)));
+            }
+        });
+    }
+
+    /// The gear does not only pass the rack: with a hand of its own or half a pitch away it would cut into it.
+    #[test]
+    fn teeth_of_racks_are_close() {
+        for teeth in RackTeeth::ALL {
+            let mut s = rack_spec(RackModel::Srfd2, BaseKind::Plate);
+            s.drive.rack_teeth = *teeth;
+            s.suit_rack();
+            let l = layout(&s, 0.02).unwrap();
+            let radius = l.dims.rack.as_ref().unwrap().radius;
+            let count = |turn: f64| {
+                let mut items = l.items.clone();
+                for i in items.iter_mut().filter(|i| l.parts[i.part].name == "小齒輪") {
+                    let Motion::Roll(_) = i.motion else { panic!("the pinion rolls") };
+                    let [x, _, z] = i.place.frame();
+                    // turned around its own axis
+                    let y = z.cross(x);
+                    i.place = Placement::facing(i.place.apply(V3::ZERO), z, x * turn.cos() + y * turn.sin());
+                }
+                clashes(&l.parts, &items, [0.0; 3]).iter().filter(|c| c.parts.iter().any(|p| p == "小齒輪") && c.parts.iter().any(|p| p == "齒條")).count()
+            };
+            assert_eq!(count(0.0), 0, "{teeth:?}");
+            for play in [-0.3, 0.3] {
+                assert!(count(play / radius) > 0, "{teeth:?} {play}");
+            }
+        }
     }
 
     #[test]
@@ -537,6 +730,8 @@ mod tests {
                 for (guide, base) in [(GuideKind::Rail, BaseKind::Plate), (GuideKind::Rail, BaseKind::Extrusion), (GuideKind::Shaft, BaseKind::Plate)] {
                     let mut s = AxisSpec { travel: 120.0, ..AxisSpec::default() };
                     (s.stops.kind, s.stops.shape, s.drive.kind, s.guide.kind, s.base.kind) = (kind, shape, *drive, guide, base);
+                    s.suit_rack();
+                    s.support_rack();
                     let name = format!("{kind:?} {drive:?} {guide:?} {base:?}");
                     let l = layout(&s, 0.1).unwrap_or_else(|e| panic!("{name}: {e}"));
                     let all: Vec<_> = l.items.iter().filter(|i| l.parts[i.part].name.ends_with("擋塊")).collect();
