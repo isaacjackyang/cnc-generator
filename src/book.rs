@@ -215,6 +215,10 @@ pub fn checks(m: &Model) -> Vec<Check> {
             let p = c.thread_pressure;
             add("螺帽牙面壓力", format!("{} N/mm²", plain(p, 2)), format!("≤ {THREAD_PRESSURE} N/mm²"), THREAD_PRESSURE / p, p <= THREAD_PRESSURE);
         }
+    } else if d.rack.is_some() {
+        for (most_force, name) in c.rack_limits.into_iter().zip(RACK_LIMITS) {
+            add(name, force(c.force), most(most_force), most_force / c.force, c.force <= most_force);
+        }
     } else {
         add("主皮帶拉力", force(c.force), most(c.belt_pull), c.belt_pull / c.force, c.force <= c.belt_pull);
     }
@@ -297,6 +301,13 @@ pub(crate) fn summary(all: &[Check], hint: &str) -> [Block; 2] {
     [Block::Text(text), Block::Table { widths: vec![20, 20, 32, 14, 14], head: ["檢核項目", "計算值", "容許值", "餘裕", "判定"].map(String::from).into(), rows: rows.collect() }]
 }
 
+/// Rack and pinion in words.
+fn rack_text(s: &AxisSpec, d: &crate::layout::Dims) -> String {
+    let Some(r) = &d.rack else { return String::new() };
+    let hard = if s.drive.pinion_hard { "（齒面淬硬）" } else { "" };
+    format!("齒條 {}，共 {} mm；小齒輪 {}{hard}，模數 {}，{} 齒{}", r.bars.join(" + "), plain(r.length, 2), r.pinion, r.module, r.teeth, if r.helix > 0.0 { format!("，{}，螺旋角 {}°", r.tooth.label_zh(), plain(r.helix, 2)) } else { String::new() })
+}
+
 /// The document as a list of blocks. `picture`: PNG file and its size.
 pub fn blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>) -> Vec<Block> {
     axis_blocks(m, picture, true)
@@ -345,6 +356,7 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
     let guide = format!("{} × {} 支，每軌 {} 個滑塊", s.guide.label_zh(), s.guide_count(), s.guide.blocks);
     let drive = match &screw_model {
         Some(k) => format!("{}（{}），導程 {} mm", k.name, k.code, p(k.lead, 2)),
+        None if d.rack.is_some() => rack_text(s, d),
         None => format!("{}，帶輪 {} 齒，皮帶{}", main.name, d.pulley_teeth, s.drive.belt_plane.label_zh()),
     };
     let ends = match (s.drive.units(), &screw_model) {
@@ -361,7 +373,7 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
         ("傳動", drive),
         ("螺桿兩端", ends),
         ("馬達", format!("{} {}（{}）{}", if k.stepper() { "步進" } else { "伺服" }, k.name, k.frame, if s.motor.brake && !k.stepper() { "，附煞車" } else { "" })),
-        ("馬達連接", if direct { if d.coupler[0] > 0.0 { format!("直結，{}聯軸器 Ø{} × {} mm", s.motor.coupler.kind.label_zh(), p(d.coupler[0], 1), p(d.coupler[1], 1)) } else { "直結，帶輪裝在馬達軸".into() } } else { format!("{} {} 齒 → {} 齒，軸距 {} mm", s.motor.coupling.label_zh(), d.offset_teeth[0], d.offset_teeth[1], p(d.offset_distance, 2)) }),
+        ("馬達連接", if direct { if d.coupler[0] > 0.0 { format!("直結，{}聯軸器 Ø{} × {} mm", s.motor.coupler.kind.label_zh(), p(d.coupler[0], 1), p(d.coupler[1], 1)) } else if d.rack.is_some() { "直結，小齒輪裝在馬達軸，跟著滑台移動".into() } else { "直結，帶輪裝在馬達軸".into() } } else { format!("{} {} 齒 → {} 齒，軸距 {} mm", s.motor.coupling.label_zh(), d.offset_teeth[0], d.offset_teeth[1], p(d.offset_distance, 2)) }),
         (if k.stepper() { "保持扭矩" } else { "額定／峰值扭矩" }, if k.stepper() { format!("{} N·m", p(k.torque, 3)) } else { format!("{}／{} N·m", p(k.torque, 3), p(k.peak, 3)) }),
         ("馬達電流", format!("{} A", p(k.current, 2))),
     ];
@@ -399,6 +411,10 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
     let i = p(d.ratio, 4);
     match &screw_model {
         Some(k) => rows.push(row("馬達每轉移動 L", "L = Ph / i", format!("{} mm / {i}", p(k.lead, 3)), format!("{} mm", p(c.per_turn, 4)))),
+        None if d.rack.is_some() => {
+            let r = d.rack.as_ref().expect("checked");
+            rows.push(row("馬達每轉移動 L", if r.helix > 0.0 { "L = π · m · z / (cos β · i)" } else { "L = π · m · z / i" }, if r.helix > 0.0 { format!("π × {} mm × {} 齒 / (cos {}° × {i})", r.module, r.teeth, p(r.helix, 2)) } else { format!("π × {} mm × {} 齒 / {i}", r.module, r.teeth) }, format!("{} mm", p(c.per_turn, 4))));
+        }
         None => rows.push(row("馬達每轉移動 L", "L = z · p / i", format!("{} 齒 × {} mm / {i}", d.pulley_teeth, p(main.pitch, 2)), format!("{} mm", p(c.per_turn, 4)))),
     }
     rows.push(row("馬達轉速 n", "n = 60 · v / L", format!("60 s/min × {} mm/s / {} mm", p(s.load.speed, 1), p(c.per_turn, 4)), format!("{:.1} rpm", c.motor_rpm)));
@@ -496,6 +512,27 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
         } else {
             rows.push(row("螺帽牙面壓力 p", "p = F / At，At = 螺紋接觸面積", format!("{:.1} N / {:.0} mm²", c.force, k.rating / crate::catalog::THREAD_PRESSURE), format!("{} N/mm²", p(c.thread_pressure, 2))));
         }
+    } else if let Some(r) = &d.rack {
+        let k = crate::catalog::rack_of(&s.drive);
+        let limits = c.rack_limits.map(|v| format!("{v:.0} N"));
+        let kind = if s.drive.pinion_hard { "齒面淬硬" } else { "未淬硬" };
+        rows.push(row("齒輪切線力 Ft", "= F", format!("{} M{} {} 齒，節圓半徑 r = {} mm", r.pinion, r.module, r.teeth, p(r.radius, 3)), format!("{:.1} N", c.force)));
+        rows.push(row("齒條齒根彎曲容許力", if k.custom { "估計：同模數直齒型錄值 × 0.98" } else { "型錄值" }, format!("{}，S45C", k.name), limits[0].clone()));
+        rows.push(row("齒條齒面容許力", "型錄值 × z / 30（型錄以 30 齒小齒輪計）", format!("{} N × {} / 30", k.surface, r.teeth), limits[1].clone()));
+        if let Some(q) = crate::catalog::pinions_of(&s.drive).1.iter().find(|q| q.teeth == r.teeth) {
+            let from = if k.custom { "估計容許扭矩" } else { "型錄容許扭矩" };
+            let surface = if s.drive.pinion_hard { q.hard } else { q.surface };
+            let mate = if q.mate == 30 { "型錄以配 30 齒齒輪計" } else { "型錄以配同齒數齒輪計" };
+            rows.push(row("小齒輪齒根彎曲容許力", &format!("{from} / r"), format!("1000 mm/m × {} N·m / {} mm", p(q.bending, 2), p(r.radius, 3)), limits[2].clone()));
+            rows.push(row("小齒輪齒面容許力", &format!("{from} × (1 + z / z2) / r（{mate}，換算成配齒條）"), format!("1000 mm/m × {} N·m × (1 + {} / {}) / {} mm，{kind}", p(surface, 2), q.teeth, q.mate, p(r.radius, 3)), limits[3].clone()));
+        }
+        rows.push(row("馬達軸端的徑向負荷", if r.helix > 0.0 { "F / cos αt，tan αt = tan 20° / cos β" } else { "F / cos 20°" }, format!("{:.1} N / cos {}°；請對照馬達型錄的容許徑向負荷", c.force, p(r.pressure.to_degrees(), 2)), format!("{:.1} N", c.shaft_load)));
+        if c.shaft_push > 0.0 {
+            rows.push(row("馬達軸的軸向負荷", "F · tan β", format!("{:.1} N × tan {}°；請對照馬達型錄的容許軸向負荷", c.force, p(r.helix, 2)), format!("{:.1} N", c.shaft_push)));
+        } else if r.helix > 0.0 {
+            rows.push(row("馬達軸的軸向負荷", "兩半齒的軸向力互相抵消", "馬達軸要能前後微調，讓兩半齒平均受力".into(), "0 N".into()));
+        }
+        rows.push(row("齒條與小齒輪的背隙", if k.custom { "同模數直齒的型錄值，實際以訂製規格為準" } else { "型錄標示值；裝配時以馬達板的長孔調整" }, if k.custom { "訂製".into() } else { k.name.into() }, format!("{} ~ {} mm", k.backlash[0], k.backlash[1])));
     } else {
         rows.push(row("主皮帶拉力", "= F", format!("容許 {:.0} N（{}）", c.belt_pull, main.name), format!("{:.1} N", c.force)));
     }
@@ -524,10 +561,15 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
     out.push(Block::Heading("9. 導軌".into()));
     if c.block_load > 0.0 {
         let rating = rating(s);
-        let press = c.block_load / SHOCK * seals;
+        let press = (c.block_load / SHOCK - c.rack_tilt) * seals;
         let load = if vertical { "Fe" } else { "(M · g + Fe)" };
+        let first = if c.rack_tilt > 0.0 {
+            row("單一滑塊負荷 P", &format!("P = fw · ({load} / 滑塊數 + 齒條偏心推力的分量)"), format!("{SHOCK} × ({press:.1} N / {seals} 個 + {:.1} N)，推力線離滑台中心 {} mm", c.rack_tilt, p(d.rack.as_ref().map_or(0.0, |r| r.offset), 1)), format!("{:.1} N", c.block_load))
+        } else {
+            row("單一滑塊負荷 P", &format!("P = fw · {load} / 滑塊數"), format!("{SHOCK} × {press:.1} N / {seals} 個"), format!("{:.1} N", c.block_load))
+        };
         let mut rows: Rows = vec![
-            row("單一滑塊負荷 P", &format!("P = fw · {load} / 滑塊數"), format!("{SHOCK} × {press:.1} N / {seals} 個"), format!("{:.1} N", c.block_load)),
+            first,
             row("額定壽命 Lh", "Lh = 50 · (C / P)³", format!("50 km × ({:.0} N / {:.1} N)³", 1e3 * rating, c.block_load), km(c.block_life)),
         ];
         if c.deflection > 0.0 {
@@ -627,17 +669,29 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
     match &screw_model {
         Some(k) if k.ball => list.push("滾珠螺桿尺寸、額定動負荷、臨界轉速與挫曲公式：TBI Motion 滾珠螺桿型錄（轉造級 SFU／SFB）。牙底徑以鋼珠節圓 d + 0.4 mm 減鋼珠直徑估計。".into()),
         Some(k) => {
-            if k.bronze {
+            if k.kind == ThreadKind::Square {
+                list.push("方形螺桿的外徑、螺距與牙底徑：IS 4694 尺寸表（取自 Dajin Precision 網頁，未對照標準原文）。方牙沒有找到附法蘭螺帽的型錄，螺帽外形沿用同級梯形螺帽，要訂製；方牙的牙側是直的，效率以牙角 0° 計算。".into());
+            } else if k.bronze {
                 list.push(format!("青銅螺帽尺寸與螺紋接觸面積：Automotion Components L1331（{}）；牙底徑：DIN 103。", k.code));
             }
-            list.push("梯形螺桿以乾摩擦係數 0.2 計算效率；自鎖以潤滑後的 0.1 判斷。有振動時仍可能下滑。容許牙面壓力 5 N/mm²；螺帽在高速連續運轉時的發熱沒有計算。".into());
+            list.push(k.kind.label_zh().to_string() + "以乾摩擦係數 0.2 計算效率；自鎖以潤滑後的 0.1 判斷。有振動時仍可能下滑。容許牙面壓力 5 N/mm²；螺帽在高速連續運轉時的發熱沒有計算。");
         }
         None => {}
     }
     if s.drive.units().is_some() {
         list.push("支撐座尺寸、軸端加工尺寸、靜軸向負荷與轉速：TBI Motion FK／FF（Anaheim Automation 型錄頁）。軸承壽命沒有計算；鎖緊螺帽外徑是估計值。".into());
     }
-    if screw_model.is_none() || s.motor.coupling == Coupling::Belt {
+    if d.rack.is_some() {
+        list.push("齒條與小齒輪的尺寸、容許力與容許扭矩：KHK 型錄 SRFK／SRFD 固定孔齒條、SS 正齒輪（S45C，JGMA 401-01／402-01，100 rpm、10⁷ 次以上、雙向負荷，齒根安全係數 1.2、齒面 1.15）。轉速較高時的動載荷、磨耗與潤滑沒有計算。".into());
+        let k = crate::catalog::rack_of(&s.drive);
+        if k.custom {
+            list.push(format!("{}齒條與小齒輪查不到帶固定孔的現成型錄品，要訂製。寬度、高度與孔徑沿用同模數的直齒型錄品；齒根容許力取直齒的 0.98 倍（KHK 模數 2 斜齒與直齒齒條單位寬度的比值），齒面容許力與直齒相同，都是估計值，下單前請由齒輪廠核算。", k.teeth.label_zh()));
+        } else if k.teeth == RackTeeth::Helical {
+            list.push("斜齒用 KHK SRHFD 右旋齒條配 SH 左旋小齒輪（法向模數，螺旋角 15°）。小齒輪配齒條的齒面容許力，是由型錄中配同齒數齒輪的容許扭矩換算。".into());
+        }
+        list.push("齒條接續時，接縫處要用另一段齒條反扣定位，齒距才會連續。齒輪齒條不會自鎖，也有背隙；需要高定位精度時，請改用滾珠螺桿。".into());
+    }
+    if s.drive.kind == DriveKind::Belt || s.motor.coupling == Coupling::Belt {
         list.push("皮帶容許張力：GT3、HTD 取自 Gates PowerGrip 設計手冊（玻纖芯開口皮帶，依寬度），GT2 2M 取自 SDP/SI 手冊，S3M／S5M 取 MISUMI 值再依其說明乘 1/2、2/3。不同芯線與廠牌差異很大，請以實際採購的皮帶為準。".into());
     }
     if d.coupler[2] > 0.0 && s.motor.coupler.kind != CouplerKind::Jaw {
@@ -672,6 +726,7 @@ const SYMBOLS: &[(&str, &str, &str)] = &[
     ("Fm、Fd", "馬達可推的力、傳動件容許的力", "N"),
     ("Fr", "連動件本身加速所需的力", "N"),
     ("Ft、r1", "偏置皮帶或齒輪的切線力、馬達端的節圓半徑", "N、mm"),
+    ("m、r", "齒條的模數（齒距 = π · m，斜齒與人字齒再除以 cos β）、小齒輪的節圓半徑", "mm"),
     ("Jm、Jr、J0", "移動質量、旋轉零件、馬達轉子的慣量（換算到馬達軸）", "kg·cm²"),
     ("α", "馬達角加速度", "rad/s²"),
     ("η", "傳動效率：1 表示沒有損失", "無單位"),

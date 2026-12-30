@@ -1,7 +1,7 @@
 //! Small pictures on the buttons for the choices.
 
 use crate::geom::{V3, v2};
-use crate::params::{BeltPlane, CouplerKind, CoverKind, Link, MotorMount, Pose, ScrewEnds, Series, StandKind, TableKind, ZMount};
+use crate::params::{BeltPlane, CouplerKind, CoverKind, Link, MotorMount, Pose, RackTeeth, ScrewEnds, Series, StandKind, TableKind, ThreadKind, ZMount};
 use crate::parts;
 use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind};
 
@@ -12,7 +12,10 @@ pub enum Icon {
     Shaft,
     Sbr,
     Rail,
-    Screw,
+    Screw(ThreadKind),
+    Rack,
+    /// Teeth of a rack from above.
+    Teeth(RackTeeth),
     Belt,
     Cover(CoverKind),
     Direct,
@@ -188,10 +191,55 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, ink: Color32) {
             q.path(&shell.map(|(x, y)| v2(x, y)), 1.0, 0.0);
             q.solid((-30.0, 6.0), (30.0, 19.0));
         }
-        Icon::Screw => {
+        Icon::Screw(ThreadKind::Trapezoidal) => {
             q.thread(-46.0, 46.0, 0.0, 5.0);
             q.solid((-13.0, -9.0), (9.0, 9.0));
             q.solid((9.0, -15.0), (14.0, 15.0));
+        }
+        Icon::Screw(ThreadKind::Ball) => {
+            // the balls between nut and screw are visible
+            q.thread(-46.0, 46.0, 0.0, 4.0);
+            q.rect((-15.0, -14.0), (11.0, 14.0), 1);
+            q.solid((11.0, -19.0), (16.0, 19.0));
+            for x in [-10.0, -2.0, 6.0] {
+                for y in [-8.0, 8.0] {
+                    p.circle_filled(q.at(x, y), 3.2 * s, ink);
+                }
+            }
+        }
+        Icon::Screw(ThreadKind::Square) => {
+            // grooves with straight sides
+            q.rect((-46.0, -4.0), (46.0, 4.0), 0);
+            for i in 0..12 {
+                let x = -45.0 + 8.0 * i as f32;
+                q.solid((x, -8.5), (x + 4.0, 8.5));
+            }
+            q.rect((-11.0, -14.0), (9.0, 14.0), 1);
+            q.solid((9.0, -19.0), (14.0, 19.0));
+        }
+        Icon::Rack => {
+            q.rect((-46.0, -24.0), (46.0, -15.0), 0);
+            for i in 0..9 {
+                let x = -46.0 + 10.7 * i as f32;
+                q.solid((x, -15.0), (x + 5.3, -10.5));
+            }
+            let m = 3.4;
+            let gear: Vec<V3> = parts::gear_path(m, 10).rotated(0.05 * std::f64::consts::PI).polyline(0.2).iter().map(|p| v2(p.x, p.y + 6.0)).collect();
+            q.path(&gear, 1.0, 0.0);
+            q.circle((0.0, 6.0), 4.0, true);
+        }
+        Icon::Teeth(kind) => {
+            q.rect((-44.0, -16.0), (44.0, 16.0), 0);
+            let lean = if kind == RackTeeth::Straight { 0.0 } else { 9.0 };
+            for i in 0..8 {
+                let x = -35.0 + 10.0 * i as f32;
+                if kind == RackTeeth::Herringbone {
+                    q.line((x - 0.5 * lean, -16.0), (x + 0.5 * lean, 0.0), 2.6);
+                    q.line((x + 0.5 * lean, 0.0), (x - 0.5 * lean, 16.0), 2.6);
+                } else {
+                    q.line((x - 0.5 * lean, -16.0), (x + 0.5 * lean, 16.0), 2.6);
+                }
+            }
         }
         Icon::Belt => {
             for x in [-32.0, 32.0] {

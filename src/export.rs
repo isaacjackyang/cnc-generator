@@ -96,6 +96,15 @@ fn remarks(m: &Machine, r: &Row) -> (String, String) {
         // the shaft and the nut
         let k = crate::catalog::screw(m.spec.drive.screw);
         format!("TBI Motion {}，Ca = {:.1} kN", k.code, 1e-3 * k.rating)
+    } else if matches!(r.name.as_str(), "方形螺桿" | "方形螺帽") {
+        crate::catalog::screw(m.spec.drive.screw).code.to_string()
+    } else if r.name == "齒條" {
+        let k = crate::catalog::rack_of(&m.spec.drive);
+        let helix = if k.helix > 0.0 { format!("，{}{} β{}°", k.teeth.label_zh(), if k.teeth == crate::params::RackTeeth::Helical { "（右旋）" } else { "" }, plain(k.helix, 2)) } else { String::new() };
+        let last = if k.custom { "，訂製".to_string() } else { format!("，背隙 {} ~ {} mm", k.backlash[0], k.backlash[1]) };
+        format!("模數 {}，S45C，20°{helix}{last}", k.module)
+    } else if r.name == "小齒輪" {
+        if m.spec.drive.pinion_hard { "S45C，齒面淬硬，加止付螺絲或鍵固定在馬達軸".into() } else { "S45C，加止付螺絲或鍵固定在馬達軸".into() }
     } else if r.name == "梯形螺帽" {
         let k = crate::catalog::screw(m.spec.drive.screw);
         if k.bronze { format!("尺寸同 Automotion {}", k.code) } else { k.code.to_string() }
@@ -147,9 +156,17 @@ fn sheet(m: &Machine) -> Sheet {
     for (name, a) in m.named() {
         let name = if name.is_empty() { String::new() } else { format!("{name} 軸") };
         let (s, d) = (&a.spec, &a.layout.dims);
-        let drive = if s.drive.kind == DriveKind::Screw { s.drive.screw.label_zh() } else { s.drive.belt.label_zh() };
+        let drive = match s.drive.kind {
+            DriveKind::Screw => s.drive.screw.label_zh(),
+            DriveKind::Belt => s.drive.belt.label_zh(),
+            DriveKind::Rack if s.drive.rack_teeth != crate::params::RackTeeth::Straight => {
+                let k = crate::catalog::rack_of(&s.drive);
+                &format!("{}{} 模數 {}", if k.custom { "訂製" } else { k.name }, s.drive.rack_teeth.label_zh(), k.module)
+            }
+            DriveKind::Rack => s.drive.rack.label_zh(),
+        };
         let mode = if s.split_guide() { "低負載單軌（分置兩側）" } else if s.low_load() { "低負載單軌（螺桿置中）" } else { "雙軌" };
-        about.push((format!("{name}機構"), format!("底座 {}，{mode} {}，{} {drive}", crate::book::base_text(s, d), s.guide.label_zh(), s.drive.kind.label_zh())));
+        about.push((format!("{name}機構"), format!("底座 {}，{mode} {}，{} {drive}", crate::book::base_text(s, d), s.guide.label_zh(), s.drive.label_zh())));
         about.push((
             format!("{name}行程"),
             format!(

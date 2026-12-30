@@ -133,13 +133,51 @@ choices! {
     }
 }
 choices! {
+    /// `screw`: ball, trapezoidal or square, which follows from `drive.screw`. `rack`: a rack on the side of the base; motor and pinion travel with the carriage.
     DriveKind {
         Screw = "螺桿",
         Belt = "皮帶",
+        Rack = "齒輪齒條",
     }
 }
 choices! {
-    /// Screw and nut. T8 and Tr (DIN 103) are trapezoidal screws with a flanged brass or bronze nut, SFU and SFB rolled ball screws of TBI Motion; the last two digits are the lead in mm.
+    /// Kind of a screw. It follows from its model.
+    ThreadKind {
+        Ball = "滾珠螺桿",
+        Trapezoidal = "梯形螺桿",
+        Square = "方形螺桿",
+    }
+}
+choices! {
+    /// Teeth of a rack and its pinion. Helical: right hand rack and left hand pinion.
+    RackTeeth {
+        Straight = "直齒",
+        Helical = "斜齒",
+        Herringbone = "人字齒",
+    }
+}
+choices! {
+    /// Rack with bolt holes of KHK, S45C, 20°: SRFK (module 1) and SRFD. The number is the module in mm.
+    RackModel {
+        #[serde(rename = "srfk1")]
+        #[value(name = "srfk1")]
+        Srfk1 = "KHK SRFK1（模數 1）",
+        #[serde(rename = "srfd1_5")]
+        #[value(name = "srfd1_5")]
+        Srfd15 = "KHK SRFD1.5（模數 1.5）",
+        #[serde(rename = "srfd2")]
+        #[value(name = "srfd2")]
+        Srfd2 = "KHK SRFD2（模數 2）",
+        #[serde(rename = "srfd2_5")]
+        #[value(name = "srfd2_5")]
+        Srfd25 = "KHK SRFD2.5（模數 2.5）",
+        #[serde(rename = "srfd3")]
+        #[value(name = "srfd3")]
+        Srfd3 = "KHK SRFD3（模數 3）",
+    }
+}
+choices! {
+    /// Screw and nut. T8 and Tr (DIN 103) are trapezoidal screws with a flanged brass or bronze nut, Sq (IS 4694) square ones whose bronze nut is made to order, SFU and SFB rolled ball screws of TBI Motion; the last digits are the lead in mm.
     ScrewModel {
         T8x2 = "T8 導程 2",
         T8x4 = "T8 導程 4",
@@ -156,6 +194,14 @@ choices! {
         Tr20x8 = "Tr20 導程 8",
         Tr24x5 = "Tr24 導程 5",
         Tr24x10 = "Tr24 導程 10",
+        Sq10x2 = "Sq10 導程 2",
+        Sq12x2 = "Sq12 導程 2",
+        Sq14x2 = "Sq14 導程 2",
+        Sq16x2 = "Sq16 導程 2",
+        Sq20x2 = "Sq20 導程 2",
+        Sq22x5 = "Sq22 導程 5",
+        Sq24x5 = "Sq24 導程 5",
+        Sq24x8 = "Sq24 導程 8",
         Sfu1204 = "SFU1204",
         Sfu1605 = "SFU1605",
         Sfu1610 = "SFU1610",
@@ -822,6 +868,8 @@ impl TableSpec {
         let mut x = self.x.clone();
         let Some(q) = self.x2.filter(|_| !self.linked()) else { return (x, self.x_pose) };
         (x.motor.side, x.motor.face, x.motor.offset, x.motor.level, x.drive.belt_plane) = (q.side, q.face, q.offset, q.level, q.belt_plane);
+        // the switches stay away from the motor of the rack
+        x.suit_rack();
         (x, q.pose)
     }
 
@@ -859,6 +907,9 @@ impl TableSpec {
             within("長軸直徑", "link_shaft", self.link_shaft, &limits::LINK_SHAFT)?;
         }
         if self.linked() {
+            if self.x.drive.kind == DriveKind::Rack {
+                return Err("齒輪齒條的馬達跟著滑台走，長皮帶和長軸接不上；請把 X 軸連動改成兩顆馬達，或把 X 軸改成螺桿或皮帶 (link = belt or shaft does not work with x.drive.kind = rack)".into());
+            }
             if self.link == Link::Shaft && self.x.drive.kind == DriveKind::Screw {
                 return Err("長軸連動只能用在皮帶傳動的 X 軸：螺桿和長軸互相垂直，要加傘齒輪才接得起來。請把 X 軸改成皮帶，或改用長皮帶連動 (link = shaft needs x.drive.kind = belt)".into());
             }
@@ -1254,6 +1305,15 @@ pub struct Drive {
     /// Teeth of the pulleys that move the carriage; 0 = automatic.
     pub pulley_teeth: u32,
     pub belt_plane: BeltPlane,
+    pub rack: RackModel,
+    /// Helical teeth: KHK has them in stock for srfd2 and srfd3 with 15° (SRHFD2, SRHFD3). All others and herringbone teeth are made to order.
+    pub rack_teeth: RackTeeth,
+    /// Helix angle of helical and herringbone teeth [°], 8 to 30; 0 = 15.
+    pub helix: f64,
+    /// Teeth of the pinion on the rack: 17 to 30 as far as KHK has them (SS series), 20, 30 or 40 for helical ones in stock (SH series); 0 = automatic.
+    pub pinion_teeth: u32,
+    /// Pinion with induction hardened teeth.
+    pub pinion_hard: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1749,7 +1809,25 @@ impl Guide {
     }
 }
 
+impl ScrewModel {
+    pub fn kind(self) -> ThreadKind {
+        crate::catalog::screw(self).kind
+    }
+
+    /// The first model of this kind that is about as thick, for changing the kind.
+    pub fn like(self, kind: ThreadKind) -> ScrewModel {
+        let d = crate::catalog::screw(self).d;
+        let all = ScrewModel::ALL.iter().copied().filter(|m| m.kind() == kind);
+        all.min_by(|a, b| (crate::catalog::screw(*a).d - d).abs().total_cmp(&(crate::catalog::screw(*b).d - d).abs())).unwrap_or(self)
+    }
+}
+
 impl Drive {
+    /// What the user chooses: the kind of the screw, belt or rack.
+    pub fn label_zh(&self) -> &'static str {
+        if self.kind == DriveKind::Screw { self.screw.kind().label_zh() } else { self.kind.label_zh() }
+    }
+
     /// The support units at both ends of the screw, if it has them.
     pub fn units(&self) -> Option<(crate::catalog::FixedUnit, crate::catalog::FreeUnit)> {
         if self.kind == DriveKind::Screw && self.ends == ScrewEnds::Units { crate::catalog::units(self.screw) } else { None }
@@ -1758,7 +1836,7 @@ impl Drive {
 
 impl Default for Drive {
     fn default() -> Self {
-        Drive { kind: DriveKind::Screw, screw: ScrewModel::T8x8, ends: ScrewEnds::Plates, belt: BeltModel::Gt2x9, pulley_teeth: 0, belt_plane: BeltPlane::Vertical }
+        Drive { kind: DriveKind::Screw, screw: ScrewModel::T8x8, ends: ScrewEnds::Plates, belt: BeltModel::Gt2x9, pulley_teeth: 0, belt_plane: BeltPlane::Vertical, rack: RackModel::Srfk1, rack_teeth: RackTeeth::Straight, helix: 0.0, pinion_teeth: 0, pinion_hard: false }
     }
 }
 
@@ -1953,6 +2031,7 @@ pub mod limits {
     pub const BLOCKS: RangeInclusive<u32> = 1..=8;
     pub const CARRIAGE: RangeInclusive<f64> = 40.0..=1000.0;
     pub const CARRIAGE_THICKNESS: RangeInclusive<f64> = 8.0..=40.0;
+    pub const HELIX: RangeInclusive<f64> = 8.0..=30.0;
     pub const RATIO: RangeInclusive<f64> = 0.25..=8.0;
     pub const TEETH: RangeInclusive<u32> = 12..=200;
     pub const MODULE: RangeInclusive<f64> = 0.5..=4.0;
@@ -2004,12 +2083,33 @@ fn within<T: PartialOrd + std::fmt::Display>(zh: &str, field: &str, v: T, range:
 impl Motor {
     /// Whether there is a shaft coupling.
     pub fn coupled(&self, drive: DriveKind) -> bool {
-        self.coupling == Coupling::Direct && (drive == DriveKind::Screw || self.pulley == PulleyDrive::Coupler)
+        self.coupling == Coupling::Direct && match drive {
+            DriveKind::Screw => true,
+            DriveKind::Belt => self.pulley == PulleyDrive::Coupler,
+            // the pinion sits on the motor
+            DriveKind::Rack => false,
+        }
     }
 }
 
 impl AxisSpec {
-    /// Belts retain the usual two guides even when the saved screw mode is single.
+    /// Settings that a rack leaves no choice for: the pinion sits on the motor, whose side the limit switches have to leave free.
+    pub fn suit_rack(&mut self) {
+        if self.drive.kind == DriveKind::Rack {
+            self.motor.coupling = Coupling::Direct;
+            let other = if self.motor.face == Face::Front { Face::Back } else { Face::Front };
+            (self.limits.left.face, self.limits.right.face) = (other, other);
+        }
+    }
+
+    /// Makes a plate thick enough for the screws of the rack.
+    pub fn support_rack(&mut self) {
+        if self.drive.kind == DriveKind::Rack && self.base.kind == BaseKind::Plate {
+            self.base.thickness = self.base.thickness.max(crate::catalog::rack_of(&self.drive).least_plate());
+        }
+    }
+
+    /// Belts and racks retain the usual two guides even when the saved screw mode is single.
     pub fn low_load(&self) -> bool {
         self.guide.low_load && self.drive.kind == DriveKind::Screw
     }
@@ -2137,6 +2237,7 @@ impl AxisSpec {
             ("擋塊長度", "stops.length", self.stops.length, STOP_LENGTH),
             ("滑台寬度", "carriage.width", self.carriage.width, CARRIAGE),
             ("滑台厚度", "carriage.thickness", self.carriage.thickness, CARRIAGE_THICKNESS),
+            ("螺旋角", "drive.helix", self.drive.helix, HELIX),
             ("馬達長度", "motor.length", self.motor.length, MOTOR_LENGTH),
             ("馬達扭矩", "motor.torque", self.motor.torque, TORQUE),
             ("齒輪模數", "motor.module", self.motor.module, MODULE),
@@ -2155,6 +2256,16 @@ impl AxisSpec {
         ] {
             if v != 0 {
                 within(zh, field, v, &range)?;
+            }
+        }
+        if self.drive.kind == DriveKind::Rack {
+            if self.motor.coupling != Coupling::Direct {
+                return Err("齒輪齒條的小齒輪直接裝在馬達軸上，請把馬達連接改成直結 (a rack drive needs motor.coupling = direct)".into());
+            }
+            for (name, l) in [("左", self.limits.left), ("右", self.limits.right)] {
+                if l.enabled && l.face == self.motor.face {
+                    return Err(format!("齒條和跟著滑台走的馬達佔了{}面，{name}極限開關請裝到另一面 (with a rack, the limit switches must not be on the face of the motor)", self.motor.face.label_zh()));
+                }
             }
         }
         let thin = if self.stops.size > 0.0 { self.stops.size } else { 20.0 };

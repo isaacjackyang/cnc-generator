@@ -207,6 +207,90 @@ pub fn walls(s: &mut Solid, path: &Path, z: [f64; 2], outward: bool, tol: f64) -
     rims
 }
 
+/// How an outline moves while it is swept along Z.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sweep {
+    /// Turns around Z [rad]: helical gears.
+    Turn,
+    /// Shifts along X [mm]: helical racks.
+    Shift,
+}
+
+/// Walls of an outline that turns or shifts evenly between stations of (height, turn or shift). An outline that shifts must have no arcs.
+/// The material is inside. Returns the edges at the lowest and at the highest station.
+pub fn swept(s: &mut Solid, path: &Path, sweep: Sweep, stations: &[(f64, f64)], tol: f64) -> [Vec<OEdge>; 2] {
+    let n = path.0.len();
+    let place = |p: V3, (z, by): (f64, f64)| if sweep == Sweep::Turn { p.rot_z(by).with_z(z) } else { (p + V3::X * by).with_z(z) };
+    let segs: Vec<Vec<V3>> = path.0.iter().map(|g| g.points(tol)).collect();
+    let far = segs.iter().flatten().map(|p| p.xy_norm()).fold(0.0, f64::max);
+    let corners: Vec<Vec<usize>> = stations.iter().map(|at| path.0.iter().map(|g| s.vertex(place(g.start(), *at))).collect()).collect();
+    let rims: Vec<Vec<usize>> = stations
+        .iter()
+        .enumerate()
+        .map(|(k, &at)| {
+            (0..n).map(|i| {
+                let (v0, v1) = (corners[k][i], corners[k][(i + 1) % n]);
+                let curve = match &path.0[i] {
+                    Seg::Line { .. } => Curve::Line,
+                    Seg::Arc { c, r, from, to } => Curve::Circle { center: place(*c, at), axis: if to > from { V3::Z } else { -V3::Z }, xdir: V3::X, radius: *r },
+                    Seg::Curve(b) => {
+                        let mut b = b.map(|p| place(p, at));
+                        let last = b.ctrl.len() - 1;
+                        (b.ctrl[0], b.ctrl[last]) = (s.vertices[v0], s.vertices[v1]);
+                        Curve::BSpline(b)
+                    }
+                };
+                s.edge(curve, v0, v1, segs[i].iter().map(|p| place(*p, at)).collect())
+            }).collect()
+        })
+        .collect();
+    for (k, w) in stations.windows(2).enumerate() {
+        let ([a, b], turns) = ([w[0], w[1]], sweep == Sweep::Turn);
+        let steps = if turns { arc_segments(far, b.1 - a.1, tol, 0.5 * MAX_ARC_STEP) } else { 1 };
+        let at = |j: usize| { let t = j as f64 / steps as f64; (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t) };
+        let twist = turns.then(|| TwistSpline::new(a.1, b.1, a.0, b.0, &[], 1e-6 / far.max(1.0)));
+        let sides: Vec<usize> = (0..n).map(|i| {
+            let (v0, v1, p) = (corners[k][i], corners[k + 1][i], path.0[i].start());
+            let curve = twist.as_ref().map_or(Curve::Line, |t| {
+                let mut c = t.sweep_point(p);
+                let last = c.ctrl.len() - 1;
+                (c.ctrl[0], c.ctrl[last]) = (s.vertices[v0], s.vertices[v1]);
+                Curve::BSpline(c)
+            });
+            s.edge(curve, v0, v1, (0..=steps).map(|j| place(p, at(j))).collect())
+        }).collect();
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let (low, high) = (rims[k][i], rims[k + 1][i]);
+            let (surface, same) = match (&path.0[i], &twist) {
+                (Seg::Line { a: p, b: q }, None) => {
+                    let (o, along) = (place(*p, a), (*q - *p).normalized());
+                    (Surface::Plane { origin: o, normal: along.cross(place(*p, b) - o).normalized(), xdir: along }, true)
+                }
+                (Seg::Arc { c, r, from, to }, Some(_)) => (Surface::Cylinder { origin: *c, axis: V3::Z, xdir: V3::X, radius: *r }, to > from),
+                (Seg::Line { a: p, b: q }, Some(t)) => (Surface::BSpline(t.sweep_curve(&BSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![*p, *q] })), true),
+                (Seg::Curve(c), Some(t)) => (Surface::BSpline(t.sweep_curve(c)), true),
+                (Seg::Curve(c), None) => {
+                    let ctrl = c.ctrl.iter().map(|p| vec![place(*p, a), place(*p, b)]).collect();
+                    (Surface::BSpline(BSplineSurface { du: c.degree, dv: 1, ku: c.knots.clone(), kv: vec![0.0, 0.0, 1.0, 1.0], ctrl }), true)
+                }
+                (Seg::Arc { .. }, None) => unreachable!("arcs do not stay round when they shift"),
+            };
+            // the points at the border are those of the edges
+            let m = segs[i].len();
+            let g = (0..m).map(|q| (0..=steps).map(|j| match (q, j) {
+                (_, 0) => s.edges[low].poly[q],
+                (_, j) if j == steps => s.edges[high].poly[q],
+                (0, j) => s.edges[sides[i]].poly[j],
+                (q, j) if q == m - 1 => s.edges[sides[next]].poly[j],
+                _ => place(segs[i][q], at(j)),
+            }).collect()).collect();
+            s.face(surface, same, vec![vec![(low, true), (sides[next], true), (high, false), (sides[i], false)]], FaceMesh::Grid { g, flip: false });
+        }
+    }
+    [0, rims.len() - 1].map(|k| rims[k].iter().map(|e| (*e, true)).collect())
+}
+
 /// Plate between two heights with holes through it.
 pub fn plate(outline: &Path, holes: &[Path], z: [f64; 2], tol: f64) -> Result<Solid, String> {
     let mut s = Solid::default();

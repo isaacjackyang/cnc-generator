@@ -4,7 +4,7 @@ use crate::bspline::BSpline;
 use crate::brep::Solid;
 use crate::catalog::*;
 use crate::geom::*;
-use crate::params::{MotorBracket, Series};
+use crate::params::{MotorBracket, RackTeeth, Series};
 use crate::solids::*;
 use std::f64::consts::{PI, TAU};
 
@@ -286,13 +286,19 @@ pub fn belt_band(b: &Belt, c: [V3; 2], r: [f64; 2], tol: f64) -> Made {
 
 /// Involute gear with 20° pressure angle; the middle of a tooth points along X.
 pub fn gear_path(m: f64, teeth: u32) -> Path {
+    gear_section(m, teeth, 0.0)
+}
+
+/// The same for helical teeth in the section across the axis. `m`: module in the section across the teeth, `helix` [°].
+pub fn gear_section(m: f64, teeth: u32, helix: f64) -> Path {
     let z = teeth as f64;
-    let alpha = 20f64.to_radians();
+    let cos = helix.to_radians().cos();
+    let alpha = (20f64.to_radians().tan() / cos).atan();
     let inv = |a: f64| a.tan() - a;
-    let (r, tip) = (0.5 * m * z, 0.5 * m * z + m);
+    let (r, tip) = (0.5 * m * z / cos, 0.5 * m * z / cos + m);
     let (base, root) = (r * alpha.cos(), r - 1.25 * m);
     // a bit thinner than half of the pitch, for the backlash
-    let half = PI / (2.0 * z) - 0.03 / r;
+    let half = PI / (2.0 * z) - 0.03 / (r * cos);
     let roll = |radius: f64| ((radius / base).powi(2) - 1.0).max(0.0).sqrt();
     let from = roll(root.max(base));
     let to = roll(tip);
@@ -329,6 +335,107 @@ pub fn gear_path(m: f64, teeth: u32) -> Path {
 pub fn gear(m: f64, teeth: u32, width: f64, hub: f64, bore: f64, tol: f64) -> Made {
     let root = m * (teeth as f64 - 2.5);
     stack(&[(disc((root - 0.6).min(bore + 12.0)), hub), (gear_path(m, teeth), width)], Some(disc(bore)), tol)
+}
+
+/// Outline of a rack along X with its back on y = 0, in the section along the travel. It begins and ends in the middle of a tooth space, so
+/// that racks can follow each other. The space is that of the generating tooth in gear-generator (`CutterTooth` and `RackOutline`): 20°,
+/// addendum 1.0 and dedendum 1.25 modules, rounded with 0.38 modules or as much as fits; helical teeth stretch it along X.
+pub fn rack_path(r: &Rack, teeth: u32) -> Path {
+    let (m, high, pitch, a) = (r.module, r.pitch_line, r.pitch(), 20f64.to_radians());
+    let stretch = 1.0 / r.helix.to_radians().cos();
+    // half of a space at the pitch line, with the same play as the gears
+    let half = 0.25 * PI * m + 0.03;
+    let deep = 1.25 * m;
+    let k = 1.0 / a.cos() - a.tan();
+    let rho = (0.38 * m).min((half - deep * a.tan() - 0.02 * m) / k);
+    let (depth, root) = (deep - rho, high - deep);
+    let offset = (half - depth * a.tan() - rho / a.cos()) * stretch;
+    let (tip, length) = ((half + m * a.tan()) * stretch, pitch * teeth as f64);
+    // `side`: 1 for the fillet on the right of a space, from its bottom to the flank
+    let fillet = |middle: f64, side: f64, upwards: bool| {
+        let c = v2(middle + side * offset, high - depth);
+        if stretch == 1.0 {
+            let (bottom, flank) = (-0.5 * PI, if side > 0.0 { -a } else { a - PI });
+            return Seg::Arc { c, r: rho, from: if upwards { bottom } else { flank }, to: if upwards { flank } else { bottom } };
+        }
+        let end = 0.5 * PI - a;
+        Seg::Curve(BSpline::fit_fn(|t| {
+            let (sin, cos) = (end * if upwards { t } else { 1.0 - t }).sin_cos();
+            c + v2(side * rho * stretch * sin, -rho * cos)
+        }, FIT))
+    };
+    let mut segs = vec![Seg::Line { a: V3::ZERO, b: v2(length, 0.0) }, Seg::Line { a: v2(length, 0.0), b: v2(length, root) }];
+    let mut last = v2(length, root);
+    for i in (0..teeth).rev() {
+        // the spaces on both sides of a tooth
+        let [left, right] = [i as f64 * pitch, (i + 1) as f64 * pitch];
+        let (up, down) = (fillet(right, -1.0, true), fillet(left, 1.0, false));
+        let tips = [v2(right - tip, high + m), v2(left + tip, high + m)];
+        segs.push(Seg::Line { a: last, b: up.start() });
+        let (from, to) = (up.end(), down.start());
+        last = down.end();
+        segs.extend([up, Seg::Line { a: from, b: tips[0] }, Seg::Line { a: tips[0], b: tips[1] }, Seg::Line { a: tips[1], b: to }, down]);
+    }
+    segs.extend([Seg::Line { a: last, b: v2(0.0, root) }, Seg::Line { a: v2(0.0, root), b: V3::ZERO }]);
+    Path(segs)
+}
+
+/// Rack whose front with the counterbores looks along +Z, with holes at the distances `holes` from the left end of the front. The ends of
+/// helical and herringbone racks follow the teeth, as they do at KHK.
+pub fn rack_body(r: &Rack, teeth: u32, holes: &[f64], tol: f64) -> Made {
+    let outline = rack_path(r, teeth);
+    let solid = if r.teeth == RackTeeth::Straight {
+        plate(&outline, &[], [0.0, r.width], tol)?
+    } else {
+        let mut z = vec![0.0, r.width];
+        if r.teeth == RackTeeth::Herringbone {
+            z.insert(1, 0.5 * r.width);
+        }
+        let stations: Vec<(f64, f64)> = z.into_iter().map(|z| (z, r.lean(r.width - z))).collect();
+        let mut s = Solid::default();
+        let [low, high] = swept(&mut s, &outline, Sweep::Shift, &stations, tol);
+        flat(&mut s, 0.0, false, vec![low]);
+        flat(&mut s, r.width, true, vec![high]);
+        finished(s)?
+    };
+    let mut b = Body::of(solid, tol);
+    let mut steps = vec![(round(0.5 * r.bore), 0.0)];
+    if r.sunk[0] > 0.0 {
+        steps.insert(0, (round(0.5 * r.sunk[0]), r.sunk[1]));
+    }
+    for x in holes {
+        b.drill(v3(*x, r.hole, r.width), -V3::Z, &steps, true)?;
+    }
+    b.finished()
+}
+
+/// Width of the teeth of a pinion, and how far they stand back behind the front of its rack at the side of the hub: 1 mm of room to the base.
+pub fn pinion_teeth(r: &Rack) -> [f64; 2] {
+    // both halves of herringbone teeth have to meet those of the rack
+    if r.teeth == RackTeeth::Herringbone { [r.width - 2.0, 1.0] } else { [r.width, -1.0] }
+}
+
+/// Pinion along Z behind its hub, the rack below it with its front towards the hub.
+pub fn pinion_body(r: &Rack, teeth: u32, hub: [f64; 2], bore: f64, tol: f64) -> Made {
+    let [width, back] = pinion_teeth(r);
+    let outline = gear_section(r.module, teeth, r.helix);
+    if r.teeth == RackTeeth::Straight {
+        return stack(&[(disc(hub[0]), hub[1]), (outline, width)], Some(disc(bore)), tol);
+    }
+    let top = hub[1] + width;
+    let mut z = vec![hub[1], top];
+    if r.teeth == RackTeeth::Herringbone {
+        z.insert(1, hub[1] + 0.5 * width);
+    }
+    let stations: Vec<(f64, f64)> = z.into_iter().map(|z| (z, -r.lean(z - hub[1] + back) / r.radius(teeth))).collect();
+    let mut s = Solid::default();
+    let [foot, shoulder] = walls(&mut s, &disc(hub[0]), [0.0, hub[1]], true, tol);
+    let [low, high] = swept(&mut s, &outline, Sweep::Turn, &stations, tol);
+    let [inlet, outlet] = walls(&mut s, &disc(bore), [0.0, top], false, tol);
+    flat(&mut s, 0.0, false, vec![foot, inlet]);
+    flat(&mut s, hub[1], false, vec![low, shoulder]);
+    flat(&mut s, top, true, vec![high, outlet]);
+    finished(s)
 }
 
 /// Rail along X from x = 0, standing on z = 0.
@@ -547,7 +654,9 @@ mod tests {
             assert!(!s.turned() || (s.journal < s.root && s.stub < s.journal), "{m:?}");
         }
         for m in ScrewModel::ALL.iter().map(|m| screw(*m)).filter(|s| !s.ball) {
-            assert!(m.name.ends_with(&format!("×{}", m.lead)) && m.efficiency > 0.2 && m.efficiency < 0.7, "{} {}", m.name, m.efficiency);
+            // a square thread of 2 mm on 20 mm is hardly inclined at all
+            let least = if m.kind == ThreadKind::Square { 0.13 } else { 0.2 };
+            assert!(m.name.ends_with(&format!("×{}", m.lead)) && m.efficiency > least && m.efficiency < 0.7, "{} {}", m.name, m.efficiency);
         }
     }
 
@@ -612,12 +721,47 @@ mod tests {
             volume(flange_unit(&a.flange, a.journal[0], None, 0.02));
             volume(flange_unit(&b.flange, b.journal[0], Some([b.bearing[0], b.flange.length() - b.bearing[1]]), 0.02));
         }
+        for m in RackModel::ALL {
+            let r = rack(*m);
+            let (hub, all) = pinions(*m);
+            for p in all {
+                volume(pinion_body(&r, p.teeth, [p.hub, hub], p.bore, 0.02));
+            }
+            for (teeth, helix) in [(RackTeeth::Helical, 0.0), (RackTeeth::Herringbone, 0.0), (RackTeeth::Helical, 30.0), (RackTeeth::Herringbone, 8.0)] {
+                let d = Drive { rack: *m, rack_teeth: teeth, helix, ..AxisSpec::default().drive };
+                let (r, (hub, all)) = (rack_of(&d), pinions_of(&d));
+                for p in [all[0], all[all.len() - 1]] {
+                    let v = volume(pinion_body(&r, p.teeth, [p.hub, hub], p.bore, 0.02));
+                    let disc = PI * (r.radius(p.teeth).powi(2) - 0.25 * p.bore * p.bore) * pinion_teeth(&r)[0] + 0.25 * PI * (p.hub * p.hub - p.bore * p.bore) * hub;
+                    assert!((0.93..1.02).contains(&(v / disc)), "{m:?} {teeth:?} {helix}: {}", v / disc);
+                }
+                // teeth fill half of the pitch; the ones in stock weigh what the catalog says
+                let RackBar(_, z, first, pitch, n) = r.bars[0];
+                let length = r.pitch() * z as f64;
+                // without those that the slanted ends would cut
+                let edge = r.slant() + 0.5 * r.bore.max(r.sunk[0]) + 3.0;
+                let holes: Vec<f64> = (0..n).map(|i| first + pitch * i as f64).filter(|x| *x > edge && *x < length - edge).collect();
+                let share = volume(rack_body(&r, z, &holes, 0.02)) * 7.85e-6 / (1e-3 * length * r.mass);
+                // made to order: the weight of the straight one, which has more teeth and other ends
+                assert!((share - 1.0).abs() < if r.custom { 0.03 } else { 0.02 }, "{m:?} {teeth:?} {helix}: {share}");
+                if !r.custom {
+                    assert!((length - 995.24).abs() < 0.01 && (length - first - holes[holes.len() - 1]).abs() < 0.02, "{m:?} {length}");
+                }
+            }
+            // the racks weigh what the catalog says
+            let RackBar(_, teeth, first, pitch, n) = r.bars[1];
+            let holes: Vec<f64> = (0..n).map(|i| first + pitch * i as f64).collect();
+            let length = PI * r.module * teeth as f64;
+            assert!((length - first - holes[holes.len() - 1]).abs() < 0.02, "{m:?}");
+            let share = volume(rack_body(&r, teeth, &holes, 0.02)) * 7.85e-6 / (1e-3 * length * r.mass);
+            assert!((share - 1.0).abs() < 0.02, "{m:?}: {share}");
+        }
         for m in BeltModel::ALL {
             let b = belt(*m);
             volume(pulley(&b, b.usual, 5.0, true, 0.02));
             volume(belt_band(&b, [V3::ZERO, v2(90.0, 0.0)], [20.0, 9.0], 0.02));
         }
-        for m in [M2, M3, M4, M5, M6, M8] {
+        for m in [M2, M3, M4, M5, M6, M8, M10] {
             for low in [true, false] {
                 assert!(volume(cap_screw(m, low, 20.0, true, 0.02)) < volume(cap_screw(m, low, 20.0, false, 0.02)));
             }

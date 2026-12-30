@@ -310,6 +310,24 @@ fn axis_report(m: &Model) -> Value {
             "coupler_diameter_length_mm": list(&d.coupler[..2]),
             "coupler_rated_torque_Nm": r(d.coupler[2]),
             "belt_length_mm": r(d.belt_length),
+            "rack": d.rack.as_ref().map(|k| {
+                let one = crate::catalog::rack_of(&m.spec.drive);
+                json!({
+                    "pieces": k.bars,
+                    "length_mm": r(k.length),
+                    "pinion": k.pinion,
+                    "pinion_teeth": k.teeth,
+                    "pinion_pitch_radius_mm": r(k.radius),
+                    "module_mm": k.module,
+                    "teeth": k.tooth,
+                    "helix_deg": r(k.helix),
+                    "backlash_mm": list(&one.backlash),
+                    "made_to_order": one.custom,
+                    "allowed_force_N": {"rack_bending": r(c.rack_limits[0]), "rack_surface": r(c.rack_limits[1]), "pinion_bending": r(c.rack_limits[2]), "pinion_surface": r(c.rack_limits[3])},
+                    "radial_load_on_motor_shaft_N": r(c.shaft_load),
+                    "axial_load_on_motor_shaft_N": r(c.shaft_push),
+                })
+            }),
         },
         "calculation": {
             "travel_per_motor_turn_mm": r(c.per_turn),
@@ -329,7 +347,7 @@ fn axis_report(m: &Model) -> Value {
             "buckling_load_of_screw_N": r(c.buckling),
             "life_of_guides_km": r(c.block_life),
             "life_of_ball_screw_km": r(c.screw_life),
-            "pressure_in_trapezoidal_nut_N_mm2": r(c.thread_pressure),
+            "pressure_in_sliding_nut_N_mm2": r(c.thread_pressure),
             "shaft_deflection_mm": r(c.deflection),
             "thrust_of_motor_N": r(c.thrust_motor),
             "thrust_allowed_by_drive_N": r(c.thrust_drive),
@@ -427,7 +445,10 @@ Read size_mm.usable_travel (also size_mm.travel), mechanical_travel and cover_ex
 guide.kind rail/shaft (for SBR use the plate_sbr_screw example or set base.kind plate, guide.kind shaft, guide.shaft_mount supported, guide.shaft_diameter 16/20/25/30), \
 guide.low_load true for one guide beside one screw (example plate_single_screw, guide.spacing is then the center distance to the screw, 0 automatic). Belts use two guides. \
 With guide.low_load true, use guide.split true (example plate_split_screw) to place the guide and screw on opposite sides for a narrower automatic base and carriage. \
-drive.kind screw/belt, drive.ends plates/units (units: bought FK/FF support units for the screw, not for t8 and tr10), drive.belt_plane vertical/horizontal (then motor.level above/below), motor.model (steppers mk…/so…/cs…, servos \
+drive.kind screw/belt/rack. drive.screw selects a ball screw (sfu…/sfb…), a trapezoidal screw (t8…/tr…) or a square screw (sq…, sizes after IS 4694, nut made to order). \
+For rack and pinion (example: {\"drive\":{\"kind\":\"rack\",\"rack\":\"srfd2\",\"rack_teeth\":\"helical\"}}) drive.rack srfk1/srfd1_5/srfd2/srfd2_5/srfd3 gives the module, \
+drive.rack_teeth straight/helical/herringbone, drive.helix 8 to 30 degrees (0 = 15), drive.pinion_teeth (0 automatic) and drive.pinion_hard. Only straight racks and helical ones of srfd2 and srfd3 with 15 degrees are in stock; \
+all others are made to order and their allowed forces are estimates (drive.rack.made_to_order in the result). Racks need motor.coupling direct, limit switches on the face opposite to motor.face, and a base plate thick enough for their screws; the motor travels with the carriage. drive.ends plates/units (units: bought FK/FF support units for the screw, not for t8 and tr10), drive.belt_plane vertical/horizontal (then motor.level above/below), motor.model (steppers mk…/so…/cs…, servos \
 ecma…/sgm7j…, motor.brake for servos), motor.side left/right, motor.coupling direct/belt/gear with motor.ratio, motor.coupler.kind rigid/beam/jaw/disc, \
 motor.mount spacers (plate and four spacers) or one_piece (machined U bracket) for direct drives with a coupler (screw or belt with motor.pulley coupler), \
 motor.bracket.wall/web/window_width/window_height (mm, 0 automatic), motor.bracket.flange true for short M5 screws at the driven end, \

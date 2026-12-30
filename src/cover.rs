@@ -530,7 +530,7 @@ pub(crate) fn install(a: &mut Asm, s: &AxisSpec, d: &mut Dims, ends: [usize; 2],
         if lo.x >= anchors[1] - 1e-5 || hi.x <= -anchors[0] + 1e-5 || hi.z <= 0.0 {
             continue;
         }
-        if motion == Motion::Slide && lo.x >= -carriage - 1e-5 && hi.x <= carriage + 1e-5 {
+        if motion.rides() && lo.x >= -carriage - 1e-5 && hi.x <= carriage + 1e-5 {
             continue;
         }
         half = half.max(hi.y).max(-lo.y);

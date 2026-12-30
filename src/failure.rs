@@ -274,7 +274,7 @@ fn is_block(p: &Part) -> bool {
 }
 
 fn is_drive(p: &Part) -> bool {
-    p.source == Source::Bought && matches!(p.name.as_str(), "梯形螺帽" | "滾珠螺帽") || p.name.ends_with("皮帶夾座")
+    p.source == Source::Bought && matches!(p.name.as_str(), "梯形螺帽" | "滾珠螺帽" | "方形螺帽") || p.name.ends_with("皮帶夾座") || p.name.ends_with("齒條馬達板")
 }
 
 fn is_rail(p: &Part) -> bool {
@@ -1066,7 +1066,9 @@ fn from_checks(m: &Machine) -> Vec<Weak> {
             } else if has("滾珠螺桿") {
                 ("螺帽滾珠提早磨損", &["滾珠螺"])
             } else if has("牙面壓力") {
-                ("螺帽牙面磨掉、背隙變大", &["梯形螺帽"])
+                ("螺帽牙面磨掉、背隙變大", &["梯形螺帽", "方形螺帽"])
+            } else if has("齒條") || has("小齒輪") {
+                (if has("彎曲") { "齒根斷裂、跳齒" } else { "齒面點蝕磨耗、背隙變大" }, if has("小齒輪") { &["小齒輪"] } else { &["齒條"] })
             } else if has("皮帶") {
                 ("跳齒或斷裂", if has("長皮帶") { &["長皮帶"] } else { &["同步帶"] })
             } else if has("聯軸器") {
@@ -1082,7 +1084,7 @@ fn from_checks(m: &Machine) -> Vec<Weak> {
             };
             let of = AXES.iter().position(|a| n.starts_with(&format!("{a} 軸")) || n.starts_with(&format!("{a}2 軸")));
             // the tool sinks because of the frame, and a stand has no axis
-            let list = items.iter().enumerate().filter(|(_, i)| of.is_none_or(|k| i.of.index() == k) && part.iter().any(|p| parts[i.part].name.contains(p)) && !parts[i.part].name.contains("馬達板") && !parts[i.part].name.contains("馬達端板") && !parts[i.part].name.contains("馬達側板"));
+            let list = items.iter().enumerate().filter(|(_, i)| of.is_none_or(|k| i.of.index() == k) && part.iter().any(|p| parts[i.part].name.contains(p)) && !parts[i.part].name.contains("馬達板") && !parts[i.part].name.contains("馬達端板") && !parts[i.part].name.contains("馬達側板") && !parts[i.part].name.contains("齒條墊條"));
             let list: Vec<usize> = list.map(|i| i.0).collect();
             let wanted = if has("扭矩") && has("馬達") { SAFETY } else { 1.0 };
             // life goes with the third power of the load

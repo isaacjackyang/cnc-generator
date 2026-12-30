@@ -1,6 +1,6 @@
 //! What the motor has to do, and whether screw, shafts and belt can take it. Rough numbers for choosing parts, not a proof of strength.
 
-use crate::asm::{Item, Motion, Part};
+use crate::asm::{Item, Part};
 use crate::catalog::*;
 use crate::geom::plain;
 use crate::layout::Layout;
@@ -66,12 +66,19 @@ pub struct Calc {
     pub ball_rpm: f64,
     /// Life of a ball screw with the factor for shocks [km]; 0 without one.
     pub screw_life: f64,
-    /// Pressure between the threads of a trapezoidal screw [N/mm²]; 0 without one.
+    /// Pressure between the threads of a trapezoidal or square screw [N/mm²]; 0 without one.
     pub thread_pressure: f64,
     /// Teeth of the smallest pulley for its belt, and how many the belt should have for a normal life; 0 without belts.
     pub pulley_teeth: [u32; 2],
     /// Allowed pull of the belt that moves the carriage [N]; 0 without one.
     pub belt_pull: f64,
+    /// Rack drive [N]: allowed force between the teeth for the bending and the surface of the rack and of the pinion; what presses on the end
+    /// of the motor shaft while it accelerates; and what a guide block bears because the rack pushes beside the middle. 0 without a rack.
+    pub rack_limits: [f64; 4],
+    pub shaft_load: f64,
+    /// Along the motor shaft, from helical teeth [N].
+    pub shaft_push: f64,
+    pub rack_tilt: f64,
     /// Pull in the belt, or force between the teeth of the gears, of an offset motor, and what the belt allows [N]; 0 without them.
     pub offset_force: f64,
     pub offset_pull: f64,
@@ -156,6 +163,34 @@ pub fn holding(s: &AxisSpec, m: &MotorSize) -> (&'static str, bool) {
     }
 }
 
+/// Smallest limit of a rack drive and its name.
+pub fn weakest(limits: [f64; 4]) -> (f64, &'static str) {
+    limits.into_iter().zip(RACK_LIMITS).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default()
+}
+
+/// Names of the limits of a rack drive.
+pub const RACK_LIMITS: [&str; 4] = ["齒條齒根彎曲", "齒條齒面", "小齒輪齒根彎曲", "小齒輪齒面"];
+
+/// Allowed force between the teeth of rack and pinion [N], from the tables of KHK (JGMA 401 and 402). The surface of a rack is rated with a
+/// pinion of 30 teeth; what it bears grows with the diameter of the pinion.
+pub fn rack_limits(s: &AxisSpec, teeth: u32) -> [f64; 4] {
+    let r = rack_of(&s.drive);
+    let own = pinions_of(&s.drive).1.into_iter().find(|p| p.teeth == teeth).map_or([0.0; 2], |p| p.force(&r, s.drive.pinion_hard));
+    [r.bending, r.surface * teeth as f64 / 30.0, own[0], own[1]]
+}
+
+/// What a guide block bears besides the load [N], because the rack pushes with `force` beside the middle of the carriage and its teeth
+/// press the pinion upwards.
+pub fn rack_tilt(s: &AxisSpec, d: &crate::layout::Dims, force: f64) -> f64 {
+    let Some(r) = &d.rack else { return 0.0 };
+    let up = force * r.pressure.tan();
+    let blocks = s.block_count() as f64;
+    // helical teeth push sideways as well, at the height of the pitch line
+    let aside = r.axial(force);
+    let height = (d.drive_z - 0.5 * d.carriage_z).abs();
+    aside / blocks + aside * height / (s.guide.blocks as f64 * d.spacing) + force * r.offset / crate::tablecalc::arm(s.guide.blocks, s.guide_count(), d) + up * r.offset / (s.guide.blocks as f64 * d.spacing) + up / blocks
+}
+
 /// A second axis that is driven through a link by the motor of the first one.
 #[derive(Clone, Debug, Default)]
 pub struct Twin {
@@ -181,7 +216,7 @@ pub fn stop_modulus(kind: StopKind, shape: f64) -> f64 {
 /// Inertia of turning parts, each times the square of its turn per movement of the carriage [kg·cm²·(rad/mm)²].
 pub fn turning(parts: &[Part], items: &[Item]) -> f64 {
     let one = |i: &Item| {
-        let Motion::Spin(per_mm) = i.motion else { return 0.0 };
+        let Some(per_mm) = i.motion.rate() else { return 0.0 };
         let p = &parts[i.part];
         p.mesh.polar() * p.material.density() * 1e-8 * per_mm * per_mm
     };
@@ -193,7 +228,11 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
     let screw_model = (s.drive.kind == DriveKind::Screw).then(|| screw(s.drive.screw));
     let b = belt(s.drive.belt);
     let radius = parts::pulley_radii(&b, d.pulley_teeth.max(1))[0];
-    let per_driven = screw_model.as_ref().map_or(TAU * radius, |k| k.lead);
+    let per_driven = match (&screw_model, &d.rack) {
+        (Some(k), _) => k.lead,
+        (None, Some(r)) => TAU * r.radius,
+        _ => TAU * radius,
+    };
     let mut c = Calc { per_turn: per_driven / d.ratio, ..Calc::default() };
     if m.stepper() {
         c.steps_per_mm = STEPS * MICROSTEPS / c.per_turn;
@@ -281,6 +320,18 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
                 warn(format!("螺帽牙面壓力 {:.1} N/mm² 超過 {THREAD_PRESSURE} N/mm²；請改用滾珠螺桿或降低推力", c.thread_pressure));
             }
         }
+    } else if let Some(r) = &d.rack {
+        c.rack_limits = rack_limits(s, r.teeth);
+        let (most, name) = weakest(c.rack_limits);
+        if c.force > most {
+            let how = if s.drive.pinion_hard { "請換大一級模數、增加小齒輪齒數或降低推力" } else { "請把小齒輪改成齒面淬硬、換大一級模數或降低推力" };
+            warn(format!("齒輪齒條的推力 {:.0} N 超過{name}容許的 {most:.0} N；{how}", c.force));
+        }
+        if s.load.speed > 1000.0 {
+            warn(format!("速度 {} mm/s 超過 1000 mm/s：型錄的齒輪容許力以 100 rpm 計，沒有算高速時的動載荷", plain(s.load.speed, 0)));
+        }
+        (c.shaft_load, c.shaft_push) = (c.force / r.pressure.cos(), r.axial(c.force));
+        c.rack_tilt = rack_tilt(s, d, c.force);
     } else {
         c.belt_pull = b.pull;
         if c.force > b.pull {
@@ -345,7 +396,7 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
         }
     }
     let pressing = if vertical { 0.0 } else { mass * G } + s.load.force;
-    c.block_load = SHOCK * pressing / blocks;
+    c.block_load = SHOCK * (pressing / blocks + c.rack_tilt);
     if c.block_load > 0.0 {
         c.block_life = 50.0 * (1e3 * rating(s) / c.block_load).powi(3);
         if c.block_life < LIFE {
@@ -368,6 +419,8 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
         parts.push((c.buckling, "螺桿挫曲"));
         parts.extend(s.drive.units().map(|(u, _)| (u.load, "支撐座軸向負荷")));
         parts.push(if k.ball { (k.rating / SHOCK * (k.lead / LIFE).cbrt(), "滾珠螺桿壽命") } else { (k.rating, "螺帽牙面壓力") });
+    } else if d.rack.is_some() {
+        parts.push(weakest(c.rack_limits));
     } else {
         parts.push((b.pull, "主皮帶拉力"));
     }
@@ -393,6 +446,22 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The torques of KHK, turned into forces on a rack: SS is rated with 30 teeth, SH with a gear like itself.
+    #[test]
+    fn allowed_forces_of_racks() {
+        let near = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).for_each(|(a, b)| assert!((a / b - 1.0).abs() < 1e-3, "{a} {b}"));
+        let mut s = AxisSpec::default();
+        (s.drive.kind, s.drive.rack) = (DriveKind::Rack, RackModel::Srfd2);
+        near(rack_limits(&s, 20), [3830.0, 775.0 * 20.0 / 30.0, 46.0 / 0.02, 2.83 * 5.0 / 3.0 / 0.02]);
+        (s.drive.rack_teeth, s.drive.pinion_hard) = (RackTeeth::Helical, true);
+        let r = 0.02 / 15f64.to_radians().cos();
+        near(rack_limits(&s, 20), [4710.0, 1570.0 * 20.0 / 30.0, 67.1 / r, 27.2 * 2.0 / r]);
+        // made to order: the same bending strength per width, and the surface of straight teeth
+        s.drive.rack_teeth = RackTeeth::Herringbone;
+        near(rack_limits(&s, 20), [3830.0 * 0.98, 775.0 * 20.0 / 30.0, 46.0 * 0.98 / 0.02, 13.2 * 5.0 / 3.0 / 0.02]);
+    }
+
     use crate::layout::layout;
 
     fn of(s: &AxisSpec) -> Calc {

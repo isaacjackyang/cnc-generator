@@ -88,6 +88,8 @@ When the two X axes of the H type have the same settings, are both on their side
 | Number of blocks | 1–8 per rail (2–16 on both rails), evenly spaced; the carriage and base grow to match |
 | Screw | T8 trapezoidal (lead 2/4/8); Tr trapezoidal with bronze flange nut Tr10×2/4, 12×3/6, 14×3/6, 16×4/8, 20×4/8, 24×5/10; TBI ball screws SFU1204, 1605, 1610, 2005, 2505, 2510 and SFB1620, 2010, 2020 |
 | Screw ends | Bearings inside the end plates (default), or TBI FK/FF flanged support units with shaft ends machined to the catalog. T8 and Tr10 are too thin and can only use the former, see below |
+| Square screw | Sq10×2, 12×2, 14×2, 16×2, 20×2, 22×5, 24×5, 24×8 (sizes per IS 4694); the bronze flange nuts are not stock items and are marked as made to order |
+| Rack and pinion | KHK racks with mounting holes, module 1, 1.5, 2, 2.5 and 3; straight, helical or herringbone teeth, see below |
 | Belt | GT2 2M (6/9), GT3 3M (9/15), GT3 5M (15/25), S3M (10/15), S5M (10/15/25), HTD 3M (9/15), HTD 5M (15/25); the belt can run vertically or horizontally |
 | Stepper motors | MotionKing 17H2A/23H2A/34H2A, StepperOnline 17HS, Leadshine CS-M closed loop |
 | Servo motors | Delta ECMA-C 50 W–1 kW, Yaskawa Σ-7 SGM7J 50 W–750 W; optional brake |
@@ -114,6 +116,24 @@ With "FK/FF support units" (FK／FF 支撐座), the motor end uses the fixed-sid
 | SFU2505/2510 | FK20 | FF20 |
 
 The threads of Tr16 and Tr24 are deeper, and the size recommended by the catalog would cut into the thread root, so the next smaller support unit is used. The plate of an offset motor is raised on standoffs to clear the flange and lock nut. BK/BF pillow-block units are not implemented because the end plates of this mechanism already accept the flanged type directly.
+
+### Rack and pinion
+
+![Tooth types: straight, helical, herringbone](docs/rack_teeth.png)
+
+Choose rack and pinion (齒輪齒條) under "④ 傳動", then the tooth type (齒型), the rack and the number of pinion teeth ([screenshot](docs/window_rack.png)). The rack is screwed to the side of the base; the motor and pinion travel with the carriage.
+
+| Teeth | In stock | Made to order | Axial force |
+|---|---|---|---|
+| Straight (直齒) | KHK SRFK1 and SRFD1.5/2/2.5/3 with SS pinions | — | None |
+| Helical (斜齒) | Module 2 and 3 with a 15° helix: KHK SRHFD2/3 (right hand) with SH pinions (left hand) | Other modules or angles (8–30°) | Along the motor shaft: tangential force × tan β |
+| Herringbone (人字齒) | No stock racks with mounting holes found | All | Both halves cancel out |
+
+- The number of pinion teeth is automatic or any listed in the catalog, with plain or hardened tooth surfaces. If one rack is too short, several are joined and cut to whole teeth.
+- Made-to-order teeth keep the width, height and holes of the straight rack of the same module. **Their allowed forces are estimates**; have the gear maker check them before ordering.
+- The pinion sits directly on the motor shaft, so there is no reduction and no self-locking. Backlash is about 0.1–0.4 mm and is listed in the design calculation. Vertical axes need a motor with a brake.
+- Only two rails and a directly coupled motor are supported. Limit switches must be on the side opposite the motor. Two X axes with racks can only be coupled by two synchronized motors.
+- The results list the radial and axial loads on the motor shaft; compare them with the limits in the motor catalog.
 
 ### End stops
 
@@ -185,10 +205,11 @@ claude mcp add cnc-gen -- C:\path\to\cnc-gen.exe mcp
 ## Scope of the calculations
 
 - Thrust, inertia, and acceleration, constant-speed, deceleration and RMS torque, compared with the motor's peak and continuous torque
-- Screws: critical speed, buckling, d·n ≤ 50000 and life; for trapezoidal screws, thread surface pressure and self-locking (only the single-start T8×2, Tr10×2, 12×3, 14×3, 16×4, 20×4 and 24×5 count as self-locking). Heating of the nut in continuous high-speed operation is not calculated
+- Screws: critical speed, buckling, d·n ≤ 50000 and life; for trapezoidal and square screws, thread surface pressure and self-locking (of the trapezoidal ones, only the single-start T8×2, Tr10×2, 12×3, 14×3, 16×4, 20×4 and 24×5 count as self-locking). Heating of the nut in continuous high-speed operation is not calculated
 - Thrust in N: what the motor can push at the working speed (already divided by the safety factor 1.5), what the drive allows and its weakest part, and what is left for machining after friction and gravity
 - Stretch, torsional lag and stiffness (N/µm) of the screw; deflection, bending stress and natural frequency of a single-axis base held only at both ends; natural frequency of the beam or frame of two- and three-axis machines, estimated from its deflection. Belt stretch and the deformation of nuts, bearings, blocks and joints are not calculated
 - FK support units: static axial load and speed limit
+- Rack and pinion: allowed forces for tooth bending and tooth surface of the rack and pinion, radial and axial loads on the motor shaft, and the extra block load because the rack pushes at the side. Dynamic loads at high speed, wear and lubrication are not calculated
 - Belts: tension and minimum tooth count. The belt of an offset motor is checked separately
 - End stops: the motor is assumed to be off, with all impact energy absorbed by the stops and shared equally by both. Thrust from a motor that keeps driving, heating from repeated impacts and the strength of the end plate screws are not calculated. When only part of the area is compressed the shape factor is approximate, so actual compression will differ
 - Block life, round shaft deflection, coupling torque, drop protection for vertical axes on power loss, and part interference
@@ -238,6 +259,7 @@ Checked against catalogs:
 - Screw support units and shaft end dimensions: TBI Motion [FK](https://anaheimautomation.com/media/anaheim/files/manuals/linearcomponents/L011176_-_TBI_Support_Unit_FK_Series.pdf) (loads and speeds on the [product page](https://anaheimautomation.com/linear-components/linear-component-accessories/ball-screw-support-units/tbi-bsc-su-fk/)), [FF](https://anaheimautomation.com/linear-components/linear-component-accessories/ball-screw-support-units/tbi-bsc-su-ff/)
 - T8 nut: [Handson MCH1178](https://handsontec.com/dataspecs/linear%20motion/T8-Copper-Nut.pdf), including the 1.5 mm raised lip on the outside of the flange
 - Tr bronze flange nuts: [Automotion L1331](https://www.automotioncomponents.co.uk/media/files/datasheet/l1331-flanged-bronze-nuts.pdf), identical to [TransDev FFR](https://www.transdev.co.uk/hardware/trapezoidal-lead-screws-nuts/trapezoidal-nut-specifications/trapezoidal-nut-type-ffr/) (for Tr20/24, the flange holes are 6.5 at TransDev and 7 at Automotion); root diameter: [DIN 103 thread table](https://amesweb.info/Screws/trapezoidal-thread-chart.aspx)
+- Racks SRFK and SRFD (straight) and SRHFD (helical): [KHK rack catalog 2025](https://khkgears.us/media/yzroimcg/catalog-2025-racks.pdf); helical SH pinions: [KHK helical gear catalog 2025](https://khkgears.us/media/3brezdia/catalog-2025-helical-gears.pdf); straight SS pinions: KHK spur gear catalog 2025
 - GT2 2M belts: [Handson HT-GT2-06](https://www.handsontec.com/dataspecs/gt2-belt-B.pdf); tension, pitch line and minimum tooth count: [SDP/SI handbook](https://sdp-si.com/D820/PDFS/Technical-Section.pdf), tables 3, 4 and 8
 - GT3 and HTD belt sections and standard lengths: [Gates catalog](https://docs.rs-online.com/426e/A700000007255720.pdf); allowable tension by width: [Gates design manual](https://docs.rs-online.com/5016/0900766b8002d3b7.pdf), pages 90–91 (fiberglass cord)
 - S3M and S5M belt sections: [ZZR S3M](https://www.zzr-parts.com/timing-belt/open/s3m-pu-open/), [S5M](https://www.zzr-parts.com/timing-belt/open/s5m-pu-open/)
@@ -255,6 +277,9 @@ Checked against catalogs:
 **Check against the actual parts before ordering or machining:**
 
 - The pitch line and allowable tension of S3M/S5M come from search excerpts of the MISUMI catalog (the site does not allow programs to read the original page) and have been multiplied by 1/2 and 2/3 as it instructs
+- Outside diameter, pitch and root diameter of square screws come from the [IS 4694 table by Dajin Precision](https://www.dajinprecision.com/news/140--square-thread-dimensions-chart-mm--inches-profile-angle-calculation--standard) and were not compared with the standard itself; the nuts have the outer shape of trapezoidal nuts of similar size
+- Helical sizes that are not in stock and all herringbone teeth: shapes and allowed forces are derived from the straight catalog parts and are not catalog values
+- The catalog rates the tooth surface of pinions against gears of the same kind; the program converts this to a rack
 - Ball screw root diameters are estimates
 - FK/FF support units: the lock nut outside diameters are estimates; the bearings inside the FF units are inferred from bore and width as 608, 6000, 6002 and 6204; retaining rings follow DIN 471. The bearings inside the FK units are not drawn and their life is not calculated
 - With "bearings inside the end plates", the journals, bearings and lock nuts at the screw ends are an arrangement chosen by the program, not a catalog set. Tr10 has no turned journals: the screw passes directly through the 6000ZZ bearings and is held by shaft collars

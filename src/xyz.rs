@@ -11,7 +11,7 @@ use crate::capacity::Capacity;
 use crate::failure::Weak;
 use crate::clash::{Clash, clashes};
 use crate::geom::*;
-use crate::layout::{Dims, Layout, Pad, layout_on, up_to};
+use crate::layout::{Dims, Layout, Pad, layout_on, rack_hint, up_to};
 use crate::model::{Model, Row, mass, rows};
 use crate::params::*;
 use crate::parts;
@@ -144,6 +144,8 @@ struct Probe {
     /// How far it reaches to the front, and to both sides.
     front: f64,
     side: f64,
+    /// How low what moves with the carriage reaches above the base, beside that base. Infinite if the carriage is no wider than the base.
+    beside: f64,
     /// What stands out behind the base: where along the axis, and how far.
     things: Vec<[f64; 2]>,
     behind: f64,
@@ -159,7 +161,8 @@ impl Probe {
         let low = -most(all.iter().map(|(slides, p)| if *slides { way - p.x } else { -p.x }));
         let (front, side) = (most(all.iter().map(|(_, p)| p.z)), most(all.iter().map(|(_, p)| p.y.abs())));
         let edge = -0.5 * l.dims.usable_travel - 0.5 * l.dims.carriage[0];
-        Ok(Probe { low, front, side, things: hanging(&l), behind: under_base(&l), edge, dims: l.dims })
+        let beside = all.iter().filter(|(slides, p)| *slides && p.y.abs() > 0.5 * l.dims.base_width + GAP).map(|(_, p)| p.z).fold(f64::INFINITY, f64::min);
+        Ok(Probe { low, front, side, beside, things: hanging(&l), behind: under_base(&l), edge, dims: l.dims })
     }
 
     /// Where the connection is on the base: as high as allowed, which brings the axis down. `most`: its highest place. `free`: how far below and
@@ -243,11 +246,14 @@ fn way(s: &AxisSpec) -> f64 {
 }
 
 /// What stands between the face of the Y carriage and the plate on it, so that this plate passes all that stands still of the Y axis.
-/// `half`: half of the length of the plate along Y.
-fn riser(s: &XyzSpec, st: &Host, half: f64) -> Result<f64, String> {
+/// `half`: half of the length of the plate along Y. `wide`: the same for the carriage of Z if it is wider, and how far that is in front of the plate.
+fn riser(s: &XyzSpec, st: &Host, half: f64, wide: Option<[f64; 2]>) -> Result<f64, String> {
     let own = edges(st.y, &Frame::new(V3::ZERO, V3::Z, V3::X));
-    let pass = way(s.beam().0) + half;
-    let fixed = most(own.iter().filter(|e| !e.0).filter_map(|e| between(e.1, V3::X, [-pass, pass])).flatten().map(|p| p.z));
+    let still = |half: f64| {
+        let pass = way(s.beam().0) + half;
+        most(own.iter().filter(|e| !e.0).filter_map(|e| between(e.1, V3::X, [-pass, pass])).flatten().map(|p| p.z))
+    };
+    let fixed = wide.map_or(f64::NEG_INFINITY, |[half, front]| still(half) - front).max(still(half));
     let sliding = most(own.iter().filter(|e| e.0).flat_map(|e| e.1).map(|p| p.z));
     let face = st.y.dims.carriage_z + st.y.dims.carriage[2];
     let more = (fixed + GAP).max(sliding) - face;
@@ -346,7 +352,7 @@ fn on_side(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
     let (d, face) = (&st.y.dims, st.at.o.x + st.y.dims.carriage_z + st.y.dims.carriage[2]);
     let Some(first) = st.y.links.payload.first() else { return Err(NO_PAYLOAD.into()) };
     let (wide, high) = ((first.x.abs() + 10.0).max(0.5 * p.dims.base_width), 0.5 * d.carriage[1] + 24.0);
-    let r = riser(s, st, wide)?;
+    let r = riser(s, st, wide, Some([p.side, t + p.dims.base_height + p.beside]).filter(|v| v[1].is_finite()))?;
     let back = face + r;
     let zc = st.at.o.z;
     // what the Z axis passes over
@@ -369,6 +375,22 @@ fn on_side(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
     }
     let l = lay(s, tol, c, down(high - 10.0, 0.5 * d.carriage[1] + 7.5, 1.0))?;
     let at = Frame::new(v3(back + t + p.dims.base_height, 0.0, zc - c), V3::X, V3::Z);
+    // the brackets beside the base of Z pass the motor of Y at their own height only
+    let still = |l: &Layout, at: &Frame, along: f64| -> Vec<(V3, V3)> {
+        l.items.iter().filter(|i| !i.motion.rides()).map(|i| {
+            let to = i.place.mover();
+            let pts = l.parts[i.part].mesh.faces.iter().flat_map(|f| &f.pts).map(|q| at.point(to(*q)));
+            let (lo, hi) = pts.fold((V3::X * 1e9 + V3::Y * 1e9 + V3::Z * 1e9, V3::X * -1e9 + V3::Y * -1e9 + V3::Z * -1e9), |(a, b), q| {
+                (v3(a.x.min(q.x), a.y.min(q.y), a.z.min(q.z)), v3(b.x.max(q.x), b.y.max(q.y), b.z.max(q.z)))
+            });
+            (lo - V3::Y * along, hi + V3::Y * along)
+        }).collect()
+    };
+    let own = still(st.y, &st.at, way(s.beam().0));
+    let meets = |a: &(V3, V3), b: &(V3, V3)| a.0.x < b.1.x && b.0.x < a.1.x && a.0.y < b.1.y && b.0.y < a.1.y && a.0.z < b.1.z && b.0.z < a.1.z;
+    if still(&l, &at, 0.0).iter().any(|q| own.iter().any(|o| meets(q, o))) {
+        return Err("Y 軸走到底時，Z 軸底座旁的極限開關座會撞到 Y 軸的馬達；請把 Z 的極限開關換到另一面，或把 Y 馬達改到另一端 (the limit switches of Z hit the motor of Y: change the face of the switches or the side of the motor)".into());
+    }
 
     let mut a = Asm::of(tol, s.material);
     a.motion = Motion::Slide;
@@ -402,7 +424,7 @@ fn on_flat(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
         return Err(format!("Z 連接板 {} mm 太薄，直立板的螺絲頭放不下；至少要 12 mm (plate must be at least 12 for a Z axis on a flat axis)", plain(t, 1)));
     }
     let half = (first.x.abs() + 10.0).max(0.5 * p.dims.base_width).max(40.0);
-    let r = riser(s, st, half)?;
+    let r = riser(s, st, half, None)?;
     let face = st.at.o.z + d.carriage_z + d.carriage[2];
     let (z0, z1) = (face + r, face + r + t);
     let rows = down((0.18 * p.dims.base_length).clamp(25.0, 60.0).floor(), 18.0, 1.0);
@@ -776,7 +798,7 @@ fn bed(s: &XyzSpec, tol: f64, t: f64, p: &Probe) -> Result<Bed, String> {
             return Err(if far < least {
                 format!("Y 軸只有 {} mm，立柱放不到 X 軸兩旁；請把 Y 行程加長 (table.y.travel is too short for the columns)", plain(first.dims.base_length, 1))
             } else {
-                "Y 軸底座背面的馬達擋住立柱的位置；請把 Y 馬達改成直結或改到旁邊，或把 Y 行程加長 (the motor behind the Y axis is in the way of the columns)".into()
+                "Y 軸底座背面的馬達擋住立柱的位置；請把 Y 馬達改成直結或改到旁邊，或把 Y 行程加長 (the motor behind the Y axis is in the way of the columns)".to_string() + rack_hint(&beam)
             });
         }
         beam.margin = beam.margin.max(beam.room()) + more;
@@ -1599,6 +1621,44 @@ mod tests {
         });
         all.extend(each("belt beside Z", |s| (s.z.motor.coupling, s.z.motor.offset) = (Coupling::Belt, Offset::Beside)));
         all.extend(each("Z with a belt", |s| (s.z.drive.kind, s.z.guide.blocks) = (DriveKind::Belt, 1)));
+        problems(all);
+    }
+
+    #[test]
+    fn xyz_with_racks() {
+        let suited = |s: &mut AxisSpec, m, teeth| {
+            (s.drive.kind, s.drive.rack, s.drive.rack_teeth) = (DriveKind::Rack, m, teeth);
+            s.suit_rack();
+            s.support_rack();
+        };
+        // the smallest rack that keeps the motor above the bottom of the base
+        let fitting = |s: &mut XyzSpec, change: &dyn Fn(&mut XyzSpec, RackModel)| {
+            let made = |m: &RackModel| {
+                let mut t = s.clone();
+                change(&mut t, *m);
+                t
+            };
+            // or with the motor on the other face of Z, and its switches opposite to it
+            let turned = |mut t: XyzSpec| {
+                t.z.motor.face = if t.z.motor.face == Face::Front { Face::Back } else { Face::Front };
+                t.z.suit_rack();
+                t
+            };
+            // or with the motor of Y below it, as the message says
+            let below = |mut t: XyzSpec| {
+                t.table.y.motor.level = Level::Below;
+                t
+            };
+            let good = RackModel::ALL.iter().flat_map(|m| [made(m), turned(made(m)), below(made(m))]).find(|t| Xyz::build(t, 0.5).is_ok());
+            *s = good.unwrap_or_else(|| made(&RackModel::Srfk1));
+        };
+        let mut all = each("racks on X and Y", |s| {
+            fitting(s, &|s, m| {
+                suited(&mut s.table.x, m, RackTeeth::Helical);
+                suited(&mut s.table.y, m, RackTeeth::Straight);
+            })
+        });
+        all.extend(each("rack on Z", |s| fitting(s, &|s, m| suited(&mut s.z, m, RackTeeth::Herringbone))));
         problems(all);
     }
 

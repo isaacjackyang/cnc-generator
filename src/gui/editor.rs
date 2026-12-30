@@ -616,7 +616,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
                 switch(ui, &mut s.guide.low_load, &[(false, "雙軌", "兩支導軌分列螺桿兩側"), (true, "單軌（低負載）", "一支導軌搭配一支螺桿，適合輕載且偏心小的場合")]);
             });
         } else {
-            ui.weak("皮帶傳動使用雙軌");
+            ui.weak(if s.drive.kind == DriveKind::Rack { "齒輪齒條使用雙軌" } else { "皮帶傳動使用雙軌" });
         }
     });
     let single = s.low_load();
@@ -688,15 +688,55 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
     });
     section(ui, "④", "傳動");
     keep_guide_offset(s, |s| {
+        let now = (s.drive.kind, (s.drive.kind == DriveKind::Screw).then(|| s.drive.screw.kind()));
+        let mut kind = now;
+        let screw = |k: ThreadKind| (DriveKind::Screw, Some(k));
         cards(
             ui,
-            &mut s.drive.kind,
+            &mut kind,
             &[
-                (DriveKind::Screw, "螺桿", Icon::Screw, "精度高、推力大"),
-                (DriveKind::Belt, "皮帶", Icon::Belt, "速度快、行程可以很長"),
+                (screw(ThreadKind::Ball), "滾珠螺桿", Icon::Screw(ThreadKind::Ball), "精度與效率高、推力大；不會自鎖，垂直安裝要煞車"),
+                (screw(ThreadKind::Trapezoidal), "梯形螺桿", Icon::Screw(ThreadKind::Trapezoidal), "便宜、導程小時會自鎖；效率較低，適合輕載"),
+                (screw(ThreadKind::Square), "方形螺桿", Icon::Screw(ThreadKind::Square), "牙側是直的，同樣導程時效率比梯形略高；螺帽多半要訂製"),
             ],
         );
+        cards(
+            ui,
+            &mut kind,
+            &[
+                ((DriveKind::Belt, None), "皮帶", Icon::Belt, "速度快、行程可以很長"),
+                ((DriveKind::Rack, None), "齒輪齒條", Icon::Rack, "齒條接起來行程不受限，推力大；有背隙，不會自鎖。馬達跟著滑台移動"),
+            ],
+        );
+        if kind != now {
+            s.drive.kind = kind.0;
+            if let Some(k) = kind.1 && s.drive.screw.kind() != k {
+                s.drive.screw = s.drive.screw.like(k);
+            }
+            s.support_rack();
+        }
     });
+    let mut turned = false;
+    if s.drive.kind == DriveKind::Rack {
+        ui.label("齒型");
+        let before = s.drive.rack_teeth;
+        cards(
+            ui,
+            &mut s.drive.rack_teeth,
+            &[
+                (RackTeeth::Straight, "正常（直齒）", Icon::Teeth(RackTeeth::Straight), "齒和齒條垂直：現貨最多、最便宜，沒有軸向力；高速時較吵"),
+                (RackTeeth::Helical, "斜齒", Icon::Teeth(RackTeeth::Helical), "齒是斜的，咬合平順安靜；會沿馬達軸推。KHK 有模數 2、3 現貨（螺旋角 15°），其他要訂製"),
+                (RackTeeth::Herringbone, "人字齒", Icon::Teeth(RackTeeth::Herringbone), "左右兩半斜齒相對，平順而且軸向力互相抵消；沒有現貨，要訂製，小齒輪要對準中線"),
+            ],
+        );
+        turned = before != s.drive.rack_teeth;
+        if catalog::rack_of(&s.drive).custom {
+            ui.weak(match s.drive.rack_teeth {
+                RackTeeth::Helical => "這組斜齒要訂製；模數 2、3 配 15° 有現貨。",
+                _ => "人字齒沒有現貨，齒條與小齒輪都要訂製；容許力是估計值。",
+            });
+        }
+    }
     // a link decides where the belt and the motor are
     let link = role.link();
     let fixed = link != Link::Motors && s.drive.kind == DriveKind::Belt;
@@ -713,18 +753,62 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             ],
         );
     }
+    let mut thicker = turned;
     grid(ui, "drive", |ui| {
         let r = &mut s.drive;
         if r.kind == DriveKind::Screw {
-            list(ui, "screw", "螺桿", &mut r.screw, ScrewModel::ALL, |x| {
+            let kind = r.screw.kind();
+            let all: Vec<ScrewModel> = ScrewModel::ALL.iter().copied().filter(|m| m.kind() == kind).collect();
+            list(ui, "screw", kind.label_zh(), &mut r.screw, &all, |x| {
                 let k = catalog::screw(x);
-                if k.ball { format!("{}　Ø{}×{} mm 滾珠 Ca {} kN", k.name, k.d, k.lead, plain(1e-3 * k.rating, 1)) } else { format!("{}　Ø{}×{} mm 梯形{}", k.name, k.d, k.lead, if k.holds { " 自鎖" } else { "" }) }
+                if k.ball { format!("{}　Ø{} 導程 {} mm，Ca {} kN", k.name, k.d, k.lead, plain(1e-3 * k.rating, 1)) } else { format!("{}　Ø{} 導程 {} mm{}", k.name, k.d, k.lead, if k.holds { "，自鎖" } else { "" }) }
             });
+        } else if r.kind == DriveKind::Rack {
+            let before = (r.rack, r.rack_teeth, r.helix);
+            let of = |x: RackModel, d: &Drive| catalog::rack_of(&Drive { rack: x, ..d.clone() });
+            let now = r.clone();
+            list(ui, "rack", "齒條", &mut r.rack, RackModel::ALL, |x| {
+                let k = of(x, &now);
+                let name = if k.custom { "訂製".to_string() } else { format!("KHK {}", k.name) };
+                format!("{name}　模數 {} mm，寬 {} mm", k.module, k.width)
+            });
+            if r.rack_teeth != RackTeeth::Straight {
+                auto_row(ui, "螺旋角", &mut r.helix, "°", limits::HELIX, Some(15.0), "齒的傾斜角。自動是 15°，KHK 模數 2、3 的斜齒齒條就是這個角度，改成別的要訂製。角度越大越平順，斜齒的軸向力也越大");
+            }
+            let pinions = catalog::pinions_of(r).1;
+            if turned || before != (r.rack, r.rack_teeth, r.helix) {
+                // not every rack has a pinion with these teeth
+                if !pinions.iter().any(|p| p.teeth == r.pinion_teeth) {
+                    r.pinion_teeth = 0;
+                }
+                thicker = true;
+            }
+            let k = catalog::rack_of(r);
+            let present = d.as_ref().and_then(|d| d.rack.as_ref()).map(|k| k.teeth);
+            let teeth: Vec<u32> = std::iter::once(0).chain(pinions.iter().map(|p| p.teeth)).collect();
+            list(ui, "pinion", "小齒輪齒數", &mut r.pinion_teeth, &teeth, |z| match (z, present) {
+                (0, Some(z)) => format!("自動（{z} 齒）"),
+                (0, None) => "自動".into(),
+                (z, _) => format!("{z} 齒　每轉 {} mm", plain(k.pitch() * z as f64, 1)),
+            });
+            let [soft, hard] = match (k.custom, k.teeth) {
+                (true, _) => ["S45C，訂製", "S45C，訂製時指定齒面淬硬；小齒輪齒面的容許力約 5 倍"],
+                (_, RackTeeth::Straight) => ["KHK SS 系列，S45C", "KHK SS 系列加 H：齒面高週波淬火，小齒輪齒面的容許力約 5 倍"],
+                _ => ["KHK SH 系列，S45C", "KHK SH 系列加 H：齒面淬硬，小齒輪齒面的容許力約 4.5 倍"],
+            };
+            switch_row(ui, "小齒輪齒面", &mut r.pinion_hard, &[(false, "未淬硬", soft), (true, "淬硬", hard)]);
+            ui.label("背隙");
+            let hint = if k.custom { "同模數直齒的型錄值，僅供參考，實際以訂製規格為準。馬達板的固定孔是長孔，裝配時可以上下調整" } else { "型錄標示值。馬達板的固定孔是長孔，裝配時可以上下調整" };
+            ui.weak(format!("{} ~ {} mm{}", k.backlash[0], k.backlash[1], if k.custom { "（參考）" } else { "" })).on_hover_text(hint);
+            ui.end_row();
         } else {
             list(ui, "belt", "皮帶", &mut r.belt, BeltModel::ALL, |x| format!("{}　容許 {} N", x.label_zh(), catalog::belt(x).pull));
             auto_count(ui, "帶輪齒數", &mut r.pulley_teeth, " 齒", limits::TEETH, d.as_ref().map(|d| d.pulley_teeth), "帶動滑台的帶輪");
         }
     });
+    if thicker {
+        s.support_rack();
+    }
     if s.drive.kind == DriveKind::Screw {
         if catalog::units(s.drive.screw).is_some() {
             ui.label("螺桿兩端的軸承");
@@ -744,9 +828,13 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
     cover_editor(ui, s, d.as_ref().filter(|_| current));
     section(ui, "⑤", "馬達");
     let screw = s.drive.kind == DriveKind::Screw;
-    let flat = !screw && s.drive.belt_plane == BeltPlane::Horizontal;
+    let toothed = s.drive.kind == DriveKind::Rack;
+    let flat = s.drive.kind == DriveKind::Belt && s.drive.belt_plane == BeltPlane::Horizontal;
     let m = &mut s.motor;
-    cards(
+    if toothed {
+        ui.weak("小齒輪直接裝在馬達軸上，馬達鎖在滑台邊緣，跟著滑台移動。");
+    } else {
+        cards(
         ui,
         &mut m.coupling,
         &[
@@ -754,7 +842,8 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             (Coupling::Belt, "皮帶偏置", Icon::BeltOffset, "馬達放在旁邊或下方，用皮帶帶動，可以改變減速比"),
             (Coupling::Gear, "齒輪偏置", Icon::GearOffset, "馬達放在旁邊或下方，用一對齒輪帶動，可以改變減速比"),
         ],
-    );
+        );
+    }
     let stepper = catalog::motor(m.model).stepper();
     let mut kind = stepper;
     cards(ui, &mut kind, &[(true, "步進", Icon::Motor(true), "便宜、低速扭矩大；可選開迴路或附編碼器的閉迴路"), (false, "伺服", Icon::Motor(false), "轉速高、有瞬間峰值扭矩，可以附煞車")]);
@@ -778,13 +867,15 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
         if k.brake[0] > 0.0 {
             switch_row(ui, "煞車", &mut m.brake, &[(false, "無", "一般型"), (true, "附煞車", "斷電時夾住馬達軸；垂直安裝要選這個。馬達會變長")]);
         }
-        switch_row(ui, match role { Role::Y(_) => "前後端", Role::Z(_) => "上下端", _ => "左右位置" }, &mut m.side, &role.ends());
-        let offset = m.coupling != Coupling::Direct;
+        if !toothed {
+            switch_row(ui, match role { Role::Y(_) => "前後端", Role::Z(_) => "上下端", _ => "左右位置" }, &mut m.side, &role.ends());
+        }
+        let offset = !toothed && m.coupling != Coupling::Direct;
         if offset && (!flat || fixed && !role.on_side()) {
             let hint = if screw { "馬達折回，放在底座旁邊" } else { "馬達在端部外側" };
             switch_row(ui, "偏置方向", &mut m.offset, &if role.on_side() { [(Offset::Beside, "上下", "馬達在底座的上面或下面"), (Offset::Below, "背面", "馬達在底座背後")] } else { [(Offset::Beside, "水平（旁邊）", hint), (Offset::Below, "垂直（下方）", "馬達在底座下面，底座要墊高")] });
         }
-        if !screw && !offset && !fixed {
+        if !screw && !toothed && !offset && !fixed {
             let own = "帶輪有自己的軸和兩顆軸承，馬達只承受扭矩，不承受皮帶拉力";
             switch_row(ui, "帶輪", &mut m.pulley, &[(PulleyDrive::MotorShaft, "裝在馬達軸", "最簡單，皮帶拉力由馬達軸承受"), (PulleyDrive::Coupler, "經聯軸器", own)]);
         }
@@ -860,7 +951,12 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             auto_row(ui, "長度", &mut c.length, " mm", limits::COUPLER_LENGTH, size.map(|c| c[1]), "聯軸器全長");
         });
     }
+    // the motor on the carriage passes along its whole side
+    s.suit_rack();
     section(ui, "⑥", "極限開關");
+    if toothed {
+        ui.weak("齒條和馬達佔了一面，極限開關裝在另一面。");
+    }
     grid(ui, "limits", |ui| {
         let l = &mut s.limits;
         let ends = match role {
@@ -878,7 +974,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             ui.horizontal(|ui| {
                 named(ui.checkbox(&mut one.enabled, label), label);
             });
-            ui.add_enabled_ui(one.enabled, |ui| switch(ui, &mut one.face, &faces));
+            ui.add_enabled_ui(one.enabled && !toothed, |ui| switch(ui, &mut one.face, &faces));
             ui.end_row();
         }
         number_row(ui, "觸發位置", &mut l.overtravel, " mm", limits::OVERTRAVEL, 0.1, "超出可用行程多少時觸發");
@@ -1015,6 +1111,7 @@ fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&m
                 t.x2 = Some(q);
             }
             (s.motor.side, s.motor.face, s.motor.offset, s.motor.level, s.drive.belt_plane) = (own.side, own.face, own.offset, own.level, own.belt_plane);
+            s.suit_rack();
             t.x = s;
         }
         _ => keep_second(t, |t| axis_editor(ui, &mut t.x, d, current, Role::X(t.x_pose, link), x_load)),
@@ -1186,7 +1283,8 @@ fn placing(ui: &mut Ui, label: &str, title: &str, x: &AxisSpec, q: &mut Second, 
         switch_of(ui, &format!("{of}馬達"), &mut q.side, &ends);
         ui.add_space(8.0);
         if !belt {
-            ui.weak("橫躺").on_hover_text("螺桿傳動的馬達沿著螺桿方向，只能橫躺；改用皮帶傳動才可以直立");
+            let why = if x.drive.kind == DriveKind::Rack { "齒輪齒條的馬達裝在滑台邊緣，跟著滑台移動" } else { "螺桿傳動的馬達沿著螺桿方向，只能橫躺；改用皮帶傳動才可以直立" };
+            ui.weak("橫躺").on_hover_text(why);
         } else if link != Link::Motors {
             ui.weak(if up { "直立" } else { "橫躺" }).on_hover_text("連動時由連動方式決定");
         } else {
@@ -1225,11 +1323,11 @@ fn table_editor(ui: &mut Ui, t: &mut TableSpec, d: Option<&TableDims>) {
             &mut t.link,
             &[
                 (Link::Motors, "兩顆馬達", Icon::Link(Link::Motors), "兩支 X 軸各有一顆馬達，由控制器同步"),
-                (Link::Belt, "長皮帶", Icon::Link(Link::Belt), "一顆馬達，用一條長的環形皮帶把轉動傳到另一支 X 軸。螺桿和皮帶傳動都可以用"),
+                (Link::Belt, "長皮帶", Icon::Link(Link::Belt), "一顆馬達，用一條長的環形皮帶把轉動傳到另一支 X 軸。螺桿和皮帶傳動都可以用，齒輪齒條會自動改成皮帶"),
                 (Link::Shaft, "長軸", Icon::Link(Link::Shaft), "一顆馬達，用一支長軸接起兩支 X 軸的帶輪。X 軸要用皮帶傳動，選了會自動改成皮帶"),
             ],
         );
-        if t.link == Link::Shaft && before != Link::Shaft {
+        if t.link == Link::Shaft && before != Link::Shaft || t.link == Link::Belt && before != Link::Belt && t.x.drive.kind == DriveKind::Rack {
             keep_guide_offset(&mut t.x, |x| x.drive.kind = DriveKind::Belt);
         }
         let k = d.and_then(|d| d.link.as_ref()).filter(|k| k.kind == t.link);
