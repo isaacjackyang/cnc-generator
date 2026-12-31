@@ -174,7 +174,11 @@ fn sheet(m: &Machine) -> Sheet {
                 s.travel_mode.label_zh(), plain(d.usable_travel, 2), plain(d.mechanical_travel, 2), plain(s.room(), 2), plain(d.cover_extra, 2)
             ),
         ));
-        about.push((format!("{name}外形"), format!("底座 {} × {} × {} mm，滑台 {} × {} × {} mm", mm(d.base_length), mm(d.base_width), mm(d.base_height), mm(d.carriage[0]), mm(d.carriage[1]), mm(d.carriage[2]))));
+        let [base_stock, carriage_stock] = crate::book::plate_sizes(s, d);
+        about.push((format!("{name}外形"), format!("底座 {} × {} × {base_stock} mm，滑台 {} × {} × {carriage_stock} mm", mm(d.base_length), mm(d.base_width), mm(d.carriage[0]), mm(d.carriage[1]))));
+        for (label, text) in crate::book::shoulder_rows(s, d) {
+            about.push((format!("{name}{label}"), text));
+        }
         if let Some(cover) = crate::book::cover_summary(s, d) {
             about.push((format!("{name}伸縮護罩"), cover.join("，")));
             if let Some(detail) = crate::book::shared_cover_detail(&s.cover) {
@@ -288,6 +292,80 @@ pub fn export(m: &Machine, folder: &Path, what: &[What]) -> Result<Vec<PathBuf>,
 mod tests {
     use super::*;
     use crate::machine::Spec;
+
+    #[test]
+    fn rail_shoulder_reports_distinguish_the_guide_seat_from_the_top_of_the_plate() {
+        for (input, count, direction, label, height) in [
+            (r#"{"base":{"rail_shoulder":true}}"#, 2, "inward", "兩支導軌內側", 2.0),
+            (r#"{"base":{"rail_shoulder":true,"shoulder_height":1.25},"guide":{"kind":"shaft","shaft_mount":"supported","shaft_diameter":16,"low_load":true}}"#, 1, "toward_screw", "靠螺桿的一側", 1.25),
+        ] {
+            let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            let edge = &report["guide"]["rail_shoulder"];
+            assert_eq!(edge["kind"], "rib");
+            assert_eq!(edge["side"], "inward");
+            assert!(edge.get("pin_count").is_none());
+            assert!(report["guide"].get("block_shoulder").is_none());
+            assert_eq!(edge["count"], count);
+            assert_eq!(edge["direction"], direction);
+            assert_eq!(edge["height_mm"], height);
+            assert_eq!(report["size_mm"]["base"][2], 12.0);
+            assert_eq!(report["size_mm"]["base_total_height"], 12.0 + height);
+            let (_, text) = sheet(&m).about.into_iter().find(|(key, _)| key == "導軌承靠邊").unwrap();
+            assert!(text.contains(label) && text.contains(&format!("凸高 {height} mm")));
+            assert!(text.contains(&format!("含承靠邊總厚 {} mm", 12.0 + height)));
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            assert!(doc.contains(&text));
+        }
+    }
+
+    #[test]
+    fn block_shoulder_reports_include_the_spacer_but_only_ribs_increase_plate_thickness() {
+        for (kind, rail, row) in [("pin", "back", "後排"), ("rib", "front", "前排")] {
+            let input = serde_json::json!({
+                "base": {"rail_shoulder": true, "shoulder_kind": "pin", "shoulder_side": "outward"},
+                "carriage": {"block_shoulder": true, "shoulder_kind": kind, "shoulder_side": "outward", "datum_rail": rail},
+                "guide": {"blocks": 3}
+            });
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let axis = m.axis().unwrap();
+            let d = &axis.layout.dims;
+            let report = crate::agent::report(&m);
+            let (base, block, size) = (&report["guide"]["rail_shoulder"], &report["guide"]["block_shoulder"], &report["size_mm"]);
+            assert_eq!(base["kind"], "pin");
+            assert_eq!(base["side"], "outward");
+            assert_eq!(base["pin_count"], 4);
+            assert_eq!(base["pin_diameter_mm"], 4.0);
+            assert_eq!(size["base_total_height"], d.base_height);
+            assert_eq!(block["kind"], kind);
+            assert_eq!(block["side"], "outward");
+            assert_eq!(block["count"], 1);
+            assert_eq!(block["datum_rail"], rail);
+            assert_eq!(block["blocks"], 3);
+            assert_eq!(block["height_mm"], 2.0);
+            assert!(d.block_datum_drop > 2.0);
+            assert_eq!(block["drop_mm"], d.block_datum_drop);
+            assert_eq!(block["spacer_height_mm"], d.block_datum_drop - 2.0);
+            let about = sheet(&m).about;
+            let text = |key: &str| about.iter().find(|(k, _)| k == key).unwrap().1.as_str();
+            let lower = text("導軌承靠邊");
+            let upper = text("滑塊承靠邊");
+            assert!(lower.contains("兩支導軌外側") && lower.contains("共 4 支"));
+            assert!(upper.contains(row) && upper.contains("3 個滑塊外側") && upper.contains("有效凸高 2 mm"));
+            assert!(upper.contains(&format!("向下總凸高 {} mm", d.block_datum_drop)));
+            let doc = format!("{:?}", crate::book::blocks(axis, None));
+            assert!(doc.contains(lower) && doc.contains(upper));
+            if kind == "pin" {
+                assert_eq!(block["pin_count"], 6);
+                assert_eq!(block["pin_diameter_mm"], 4.0);
+                assert!(upper.contains("共 6 支"));
+                assert_eq!(size["carriage_total_thickness"], d.carriage[2]);
+            } else {
+                assert!(block.get("pin_count").is_none() && upper.contains("一體式凸邊"));
+                assert_eq!(size["carriage_total_thickness"], d.carriage[2] + d.block_datum_drop);
+            }
+        }
+    }
 
     #[test]
     fn travel_modes_agree_across_reports() {
@@ -872,6 +950,79 @@ mod tests {
         assert!(about.iter().any(|(k, v)| k == "尾端護罩規格" && v.contains("每褶收合厚度 2 mm")));
         assert!(about.iter().any(|(k, v)| k == "馬達端護罩規格" && !v.contains("每褶收合厚度")));
         assert!(doc.contains("每褶收合厚度 2 mm") && !doc.contains("每褶收合厚度 40 mm"));
+    }
+
+    #[test]
+    fn cover_mounts_report_each_installed_connection_and_drilling_location() {
+        for (input, end, label, target, part, inactive) in [
+            (r#"{"cover":{"kind":"roof","sides":"tail"}}"#, "tail", "尾端", "end_plate", "端板", "motor"),
+            (r#"{"cover":{"kind":"bellows","sides":"motor","economy":true}}"#, "motor", "馬達端", "extension_arm", "延伸支架", "tail"),
+        ] {
+            let m = Machine::build(&Spec::parse(input).unwrap(), 0.1).unwrap();
+            let report = crate::agent::report(&m);
+            assert!(report["cover"][inactive].get("mounts").is_none());
+            let mounts = &report["cover"][end]["mounts"];
+            assert_eq!(mounts["frame"], "axis_at_midstroke");
+            let about = sheet(&m).about;
+            let doc = format!("{:?}", crate::book::blocks(m.axis().unwrap(), None));
+            for (connection, name, target, part) in [
+                ("fixed", "固定孔", target, part),
+                ("carriage", "隨動孔", "carriage_plate", "滑台板"),
+            ] {
+                assert_eq!(mounts[connection]["target"], target);
+                let holes = mounts[connection]["holes"].as_array().unwrap();
+                assert_eq!(holes.len(), 4);
+                let key = format!("{label}{name}");
+                let (_, value) = about.iter().find(|(k, _)| k == &key).unwrap();
+                assert!(value.contains(part) && value.contains("共 4 孔") && doc.contains(value));
+                let (_, spacing) = about.iter().find(|(k, _)| k == &format!("{key}距")).unwrap();
+                assert!(spacing.contains("孔口中心距") && doc.contains(spacing));
+                for (n, h) in holes.iter().enumerate() {
+                    assert_eq!(h["id"], ["A1", "A2", "B1", "B2"][n]);
+                    assert!(holes[..n].iter().all(|other| other["entry_xyz_mm"] != h["entry_xyz_mm"]));
+                    let thread = h["thread"].as_str().unwrap();
+                    assert!(thread.starts_with('M') && value.contains(thread));
+                    assert_eq!(h["entry_xyz_mm"].as_array().unwrap().len(), 3);
+                    assert_eq!(h["drill_direction"].as_array().unwrap().len(), 3);
+                    assert!(h["through"].is_boolean());
+                    for field in ["clearance_diameter_mm", "tap_drill_depth_mm", "screw_length_mm"] {
+                        assert!(h[field].as_f64().unwrap() > 0.0, "{end} {connection} {field}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cover_reports_keep_different_hole_sizes_and_unequal_tab_pitches() {
+        use crate::geom::v3;
+        use crate::layout::{CoverBolt, CoverDims};
+
+        let mut k = CoverDims::default();
+        let a = CoverBolt {
+            at: v3(0., 0., 0.), dir: v3(0., 0., 1.), diameter: 3., clearance: 3.4, length: 8., depth: 10., through: false,
+        };
+        let b = CoverBolt {
+            at: v3(0., 12., 0.), diameter: 4., clearance: 4.5, length: 12., through: true, ..a
+        };
+        k.mounts[0][0] = [
+            Some(a), Some(CoverBolt { at: v3(5., 0., 0.), ..a }),
+            Some(b), Some(CoverBolt { at: v3(10., 12., 0.), ..b }),
+        ];
+        for compact in [true, false] {
+            let rows = crate::book::cover_holes(&k, 0, compact);
+            let value = &rows[0].1;
+            for expected in ["共 4 孔", "A1、A2 Ø3.4 mm 通孔配 M3", "B1、B2 Ø4.5 mm 通孔配 M4"] {
+                assert!(value.contains(expected), "{value}");
+            }
+            if !compact {
+                assert!(value.contains("底孔深 10 mm") && value.contains("貫穿"));
+                assert!(value.contains("M3×8 mm") && value.contains("M4×12 mm"));
+                for pitch in ["A1–A2 5 mm", "B1–B2 10 mm", "A1–B1 12 mm", "A2–B2 13 mm"] {
+                    assert!(rows[1].1.contains(pitch), "{rows:?}");
+                }
+            }
+        }
     }
 
     #[test]

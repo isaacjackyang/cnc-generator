@@ -490,6 +490,22 @@ impl Asm {
         &self.works[i].body
     }
 
+    /// Try the candidate positions in order. A dowel is seated 6 mm into
+    /// its mounting plate with 0.5 mm to spare at the bottom of the bore.
+    pub(crate) fn locating_pin(&mut self, host: usize, name: &str, points: impl Iterator<Item = V3>, dir: V3, diameter: f64, projection: f64) -> Result<(), String> {
+        let steps = [(round(0.5 * diameter), 6.5)];
+        let Some(at) = points.into_iter().find(|p| self.body(host).can_drill(*p, dir, &steps, false)) else {
+            return Err(format!("{}找不到可避開既有孔位的{name}安裝位置，請調整軌距或板寬。", self.works[host].name));
+        };
+        self.drill(host, at, dir, &steps, false)?;
+        self.works[host].body.cuts.last_mut().unwrap().locating_pin = true;
+        let length = projection + 6.0;
+        let spec = format!("PIN Ø{diameter}×{}，埋入 6 mm", plain(length, 8));
+        let origin = Frame::new(at - dir * projection, dir, V3::X);
+        let tol = self.tol;
+        self.bought(name, &spec, STEEL, &origin, || parts::turned(&[(diameter, length)], [None, None], tol))
+    }
+
     pub fn drill(&mut self, i: usize, at: V3, dir: V3, steps: &[(Bore, f64)], through: bool) -> Result<(), String> {
         let w = &mut self.works[i];
         w.body.drill(at, dir, steps, through).map_err(|e| format!("{}：{e}", w.name))

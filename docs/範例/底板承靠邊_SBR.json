@@ -1,0 +1,4 @@
+{
+  "base": {"kind": "plate", "rail_shoulder": true, "shoulder_height": 2},
+  "guide": {"kind": "shaft", "shaft_mount": "supported", "shaft_diameter": 16}
+}

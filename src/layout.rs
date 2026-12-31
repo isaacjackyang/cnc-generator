@@ -5,13 +5,25 @@
 
 use crate::asm::*;
 use crate::catalog::*;
-pub use crate::cover::CoverDims;
+pub use crate::cover::{CoverBolt, CoverDims};
 use crate::geom::*;
 use crate::params::*;
 use crate::parts;
 use crate::solids::*;
 
 type Done = Result<(), String>;
+
+/// Width of a machined locating strip and diameter of a locating dowel.
+const SHOULDER_WIDTH: f64 = 3.0;
+pub const DATUM_PIN_DIAMETER: f64 = 4.0;
+
+fn datum_width(kind: DatumKind) -> f64 {
+    if kind == DatumKind::Pin { DATUM_PIN_DIAMETER } else { SHOULDER_WIDTH }
+}
+
+fn datum_direction(center: f64, side: DatumSide) -> f64 {
+    if side == DatumSide::Inward { -center.signum() } else { center.signum() }
+}
 
 /// Main dimensions, for the summary, the drawing and the calculation [mm].
 #[derive(Clone, Debug, Default)]
@@ -33,6 +45,8 @@ pub struct Dims {
     /// Screw center relative to the middle of the base, including the turn for a left motor.
     pub screw_y: f64,
     pub carriage: [f64; 3],
+    /// Total reach below the carriage, including any block spacers.
+    pub block_datum_drop: f64,
     /// Per-end way cover, if installed.
     pub cover: Option<CoverDims>,
     /// Underside of the carriage and middle of the screw or pulley above the base.
@@ -300,11 +314,71 @@ impl Lay<'_> {
         -self.d.base_height
     }
 
+    /// The usable flank ends at the raceway or at the top of the SBR foot.
+    fn check_rail_datum(&self, rise: f64) -> Result<f64, String> {
+        let (max_rise, clear) = match self.s.guide.kind {
+            GuideKind::Rail => {
+                let r = rail(self.s.guide.rail);
+                let limit = if self.s.base.shoulder_kind == DatumKind::Pin { r.h1 - 0.2 } else { r.h1 };
+                (limit.min(0.4 * r.hr), r.h1)
+            }
+            GuideKind::Shaft => (support(self.s.guide.shaft_diameter).t, f64::INFINITY),
+        };
+        if rise > max_rise + 1e-9 {
+            return Err(format!("導軌承靠凸高 {rise} mm 超出導軌底部可用高度，請降至 {} mm 以下 (base.shoulder_height is too high for this guide)", plain(max_rise, 3)));
+        }
+        Ok(clear)
+    }
+
+    /// Mill both guide seats into the same plate, referenced from the actual feet.
+    fn shouldered_base(&mut self, rise: f64, clear: f64) -> Result<usize, String> {
+        let (l, w, h) = (self.d.base_length, self.d.base_width, self.d.base_height);
+        let (x, y) = (0.5 * l, 0.5 * w);
+        let mut section = vec![v2(-y, -h), v2(y, -h), v2(y, 0.0)];
+        let centers: Vec<_> = self.guide_centers().collect();
+        // Travel along the top surface from +Y to -Y, including a single offset rail.
+        for center in centers.into_iter().rev() {
+            let direction = datum_direction(center, self.s.base.shoulder_side);
+            let face = center + direction * self.block.foot;
+            let at = |u: f64, z| v2(face + direction * u, z);
+            let mut edge = vec![at(0.0, 0.0), at(0.0, rise)];
+            // There is 0.5 mm between the rail flank and the inside of the block.
+            // Keep the full datum height there and relieve the rest under a low block (MGN9).
+            let top = rise.min(clear - 0.2);
+            if top < rise - 1e-9 {
+                edge.push(at(0.3, rise));
+                edge.push(at(0.3, top));
+            }
+            edge.extend([at(SHOULDER_WIDTH, top), at(SHOULDER_WIDTH, 0.0)]);
+            if direction > 0.0 {
+                edge.reverse();
+            }
+            section.extend(edge);
+        }
+        section.push(v2(-y, 0.0));
+        let section = Path::polygon(&section);
+        let solid = plate(&section, &[], [-x, x], self.a.tol)?.mapped(&across(V3::X));
+        let mut body = Body::of(solid, self.a.tol);
+        body.outline = Path::rounded(l, w, 0.0);
+        body.end_section = Some(section);
+        body.z = [-h, 0.0];
+        let side = self.s.base.shoulder_side.label_zh();
+        let spec = format!("{} {}×{}×{}　{side}承靠邊 {} 條，寬 {} 凸 {}，總高 {}",
+            self.a.plate_name(), plain(l, 3), plain(w, 3), plain(h, 3), self.s.guide_count(), SHOULDER_WIDTH, plain(rise, 3), plain(h + rise, 3));
+        Ok(self.a.made("底板", spec, SILVER, body))
+    }
+
     fn base(&mut self) -> Done {
         let (l, w, h, tol) = (self.d.base_length, self.d.base_width, self.d.base_height, self.a.tol);
         if self.s.base.kind == BaseKind::Plate {
             self.a.stock = self.s.base.material;
-            let b = self.a.block("底板", SILVER, V3::Z, v3(-0.5 * l, -0.5 * w, -h), v3(0.5 * l, 0.5 * w, 0.0), 0.0)?;
+            let rise = self.s.rail_shoulder_height();
+            let clear = self.check_rail_datum(rise)?;
+            let b = if rise > 0.0 && self.s.base.shoulder_kind == DatumKind::Rib {
+                self.shouldered_base(rise, clear)?
+            } else {
+                self.a.block("底板", SILVER, V3::Z, v3(-0.5 * l, -0.5 * w, -h), v3(0.5 * l, 0.5 * w, 0.0), 0.0)?
+            };
             self.a.stock = self.s.plates;
             self.bases.push(b);
             return Ok(());
@@ -344,6 +418,72 @@ impl Lay<'_> {
     fn guide_centers(&self) -> impl Iterator<Item = f64> + use<> {
         let y = self.guide_offset();
         [-y, y].into_iter().take(self.s.guide_count() as usize)
+    }
+
+    /// Only one row of blocks is the reference, even when both rails are located.
+    /// Resolve front/back in the finished assembly, then undo the motor reversal.
+    fn block_datum(&self) -> (f64, f64) {
+        let y = self.face(self.s.block_datum_rail()) * self.guide_offset();
+        let direction = datum_direction(y, self.s.carriage.shoulder_side);
+        (y + direction * 0.5 * self.block.width, direction)
+    }
+
+    fn carriage_plate(&mut self) -> Result<usize, String> {
+        let [l, w, t] = self.d.carriage;
+        let (z, drop) = (self.d.carriage_z, self.d.block_datum_drop);
+        let c = &self.s.carriage;
+        if drop == 0.0 || c.shoulder_kind != DatumKind::Rib {
+            return self.a.block("滑台板", TABLE, V3::Z, v3(-0.5 * l, -0.5 * w, z), v3(0.5 * l, 0.5 * w, z + t), 4.0);
+        }
+        let (face, dir) = self.block_datum();
+        let y = face + dir * 0.5 * SHOULDER_WIDTH;
+        // Span the referenced blocks, stopping short of the rounded corners.
+        let length = (2.0 * self.d.block_shift + self.block.length).min(l - 10.0);
+        let rib = Path::rounded(length, SHOULDER_WIDTH, 0.0);
+        let mut plate = Body::new(V3::Z, Path::rounded(l, w, 4.0), vec![], [z, z + t], self.a.tol)?;
+        plate.back_rib = Some((rib.clone().moved(v2(0.0, y)), drop));
+        let at = Frame::new(v3(0.0, y, z), -V3::Z, V3::X);
+        plate.solid = with_boss(plate.solid, &at, &[(rib, drop)], self.a.tol)?;
+        let spec = format!("{} {}×{}×{}，滑塊{}承靠邊 {}×{}，下凸 {}，總厚 {}",
+            self.a.plate_name(), plain(l, 3), plain(w, 3), plain(t, 3), c.shoulder_side.label_zh(),
+            plain(length, 3), SHOULDER_WIDTH, plain(drop, 3), plain(t + drop, 3));
+        Ok(self.a.made("滑台板", spec, TABLE, plate))
+    }
+
+    /// Drill after the drive and mounting holes. Search along X only:
+    /// moving a dowel across the plate would lose tangency with the locating face.
+    fn locating_pins(&mut self) -> Done {
+        let b = &self.s.base;
+        let rise = self.s.rail_shoulder_height();
+        let radius = 0.5 * DATUM_PIN_DIAMETER;
+        if rise > 0.0 && b.shoulder_kind == DatumKind::Pin {
+            self.a.motion = Motion::Fixed;
+            for center in self.guide_centers() {
+                let y = center + datum_direction(center, b.shoulder_side) * (self.block.foot + radius);
+                let half = self.xe;
+                for side in [-1.0, 1.0] {
+                    let points = (0..).map(|i| half - 18.0 - i as f64).take_while(|x| *x >= 6.0)
+                        .map(|x| v3(x * side, y, 0.0));
+                    self.a.locating_pin(self.bases[0], "導軌定位銷", points, -V3::Z, DATUM_PIN_DIAMETER, rise)?;
+                }
+            }
+        }
+        let drop = self.d.block_datum_drop;
+        if drop > 0.0 && self.s.carriage.shoulder_kind == DatumKind::Pin {
+            self.a.motion = Motion::Slide;
+            let (face, dir) = self.block_datum();
+            let (y, z) = (face + dir * radius, self.d.carriage_z);
+            for x in self.block_centers() {
+                let end = self.block.length * 0.5 - 5.0;
+                for side in [-1.0, 1.0] {
+                    let points = (0..).map(|i| end - i as f64).take_while(|dx| *dx >= 4.0)
+                        .map(|dx| v3(x + side * dx, y, z));
+                    self.a.locating_pin(self.carriage, "滑塊定位銷", points, V3::Z, DATUM_PIN_DIAMETER, drop)?;
+                }
+            }
+        }
+        self.a.motion = Motion::Fixed;
+        Ok(())
     }
 
     fn guides(&mut self) -> Done {
@@ -410,18 +550,21 @@ impl Lay<'_> {
         Ok(())
     }
 
+    fn block_centers(&self) -> impl Iterator<Item = f64> + use<> {
+        let (n, shift) = (self.s.guide.blocks, self.d.block_shift);
+        (0..n).map(move |i| if n == 1 { 0.0 } else { shift * (2.0 * i as f64 / (n - 1) as f64 - 1.0) })
+    }
+
     fn blocks(&mut self) -> Done {
         let tol = self.a.tol;
-        let (zc, n) = (self.d.carriage_z, self.s.guide.blocks);
-        let [lc, _, tc] = self.d.carriage;
-        let shift = if n == 1 { 0.0 } else { 0.5 * (lc - self.block.length) - self.inset() };
+        let (zc, tc) = (self.d.carriage_z, self.d.carriage[2]);
         let gap = match self.s.guide.kind {
             GuideKind::Rail => zc - self.block.least,
             GuideKind::Shaft if self.s.guide.shaft_mount == ShaftMount::Supported => zc - self.block.least,
             GuideKind::Shaft => 0.0,
         };
         for y in self.guide_centers() {
-            for x in (0..n).map(|i| if n == 1 { 0.0 } else { shift * (2.0 * i as f64 / (n - 1) as f64 - 1.0) }) {
+            for x in self.block_centers() {
                 match self.s.guide.kind {
                     GuideKind::Rail => {
                         let r = rail(self.s.guide.rail);
@@ -486,7 +629,10 @@ impl Lay<'_> {
                     let n = ((b - a).abs() / 1.5) as i32;
                     (0..=n).map(move |i| a + (b - a).signum() * 1.5 * i as f64).collect::<Vec<f64>>()
                 };
-                let mut ranges = vec![from(half - 9.0, 0.45 * half)];
+                // On a narrow split axis a guide tap can cover the usual end
+                // screw positions. Try further inboard before asking for a wider plate.
+                let inner = if self.s.split_guide() && half < 40.0 { 0.30 } else { 0.45 };
+                let mut ranges = vec![from(half - 9.0, inner * half)];
                 if half > 60.0 {
                     ranges.push(from(0.2 * half, 0.42 * half));
                 }
@@ -632,7 +778,11 @@ impl Lay<'_> {
         if self.s.base.kind != BaseKind::Plate || !self.s.base.mounting_holes {
             return Ok(());
         }
-        let y = self.guide_offset() - self.block.foot - 7.5;
+        // Keep the M6 counterbores on the mounting plane, beside the raised strip.
+        let shoulder = if self.s.rail_shoulder_height() > 0.0 && self.s.base.shoulder_side == DatumSide::Inward {
+            datum_width(self.s.base.shoulder_kind)
+        } else { 0.0 };
+        let y = self.guide_offset() - self.block.foot - shoulder - 7.5;
         let rows = if self.s.split_guide() {
             // Leave the full width of the support clear, especially on an SBR guide.
             let (lo, hi) = (-y, 0.5 * self.d.base_width - 8.0);
@@ -2428,7 +2578,17 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     let scale = if s.low_load() { 2.0 } else { 1.0 };
     let specified = s.guide.spacing * scale;
     let dimension = if s.low_load() { "軌心至螺桿距離" } else { "導軌間距" };
-    let mut need = 2.0 * (half + 1.5 + 0.5 * block.width);
+    let rail_datum = if s.rail_shoulder_height() > 0.0 { datum_width(s.base.shoulder_kind) } else { 0.0 };
+    let rise = if s.base.shoulder_side == DatumSide::Inward { s.rail_shoulder_height() } else { 0.0 };
+    let block_datum = if s.block_shoulder_height() > 0.0 { datum_width(s.carriage.shoulder_kind) } else { 0.0 };
+    let inboard = if s.carriage.shoulder_side == DatumSide::Inward { block_datum } else { 0.0 };
+    let mut need = 2.0 * (half + 1.5 + 0.5 * block.width + inboard);
+    // A high SBR carriage can put the drive well above the shoulders. Keep the
+    // original rail pitch unless the strip actually reaches the drive's height.
+    let under_nut = || zc - 0.5 * screw(s.drive.screw).flange[1];
+    if rise > 0.0 && (s.drive.kind != DriveKind::Screw || rise + 0.5 > under_nut()) {
+        need = need.max(2.0 * (half + 1.5 + block.foot + rail_datum));
+    }
     if s.drive.kind == DriveKind::Screw {
         let keeper = match s.drive.units() {
             // only the holes in the end plates, which those for the shafts must not meet
@@ -2436,7 +2596,14 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
             Some(_) => 0.0,
             None => 0.5 * screw(s.drive.screw).bearing.outer + 8.5,
         };
-        let own = if held { 0.5 * s.guide.shaft_diameter + 1.0 } else { block.foot };
+        let keeper_bottom = zc - 0.5 * screw(s.drive.screw).bearing.outer - 1.0;
+        let own = if held {
+            0.5 * s.guide.shaft_diameter + 1.0
+        } else if rise > 0.0 && rise + 0.5 > keeper_bottom {
+            block.foot + rail_datum
+        } else {
+            block.foot
+        };
         need = need.max(2.0 * (keeper + own));
     }
     if specified > 0.0 && specified < need - 1e-9 {
@@ -2551,10 +2718,11 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     let screw_y = if split { gap - rail_offset } else { 0.0 };
     let outer = if split { envelope(rail_offset) } else { 0.5 * (spacing + block.width) };
     if s.base.kind == BaseKind::Plate {
+        let edge = if s.base.shoulder_side == DatumSide::Outward { (rail_datum + 1.0).max(3.0) } else { 3.0 };
         let least = if split {
-            2.0 * ((rail_offset + block.foot).max(screw_y + 0.5 * screw(s.drive.screw).d) + 3.0)
+            2.0 * (rail_offset + block.foot + edge).max(screw_y + 0.5 * screw(s.drive.screw).d + 3.0)
         } else {
-            spacing + 2.0 * block.foot + 6.0
+            spacing + 2.0 * (block.foot + edge)
         };
         width = if s.base.width > 0.0 { s.base.width } else {
             // large pulleys leave less room for the screws at the ends of the plate
@@ -2566,6 +2734,12 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         }
     }
     let mut y1 = (0.5 * width).max(outer + 1.0);
+    let row = if split { rail_offset } else { 0.5 * spacing };
+    let block_edge = if block_datum > 0.0 {
+        row + 0.5 * block.width + 1.0 + block_datum - inboard
+    } else { 0.0 };
+    // The side switch brackets end 5 mm inboard of the edge of the carriage.
+    y1 = y1.max(block_edge);
     let least = if any {
         2.0 * (y1 + 5.0)
     } else if split {
@@ -2573,6 +2747,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     } else {
         spacing + block.holes[0] + 10.0
     };
+    let least = least.max(2.0 * block_edge);
     // Without limit switches the block outline alone can be too narrow for the counterbores.
     let mut wc = (2.0 * outer).max(least);
     if !any && s.low_load() {
@@ -2589,9 +2764,10 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     let mut shim = 0.0;
     if let Some(q) = &pinion {
         let r = rack_of(&s.drive);
-        // guide blocks that are wider than the base must not meet the pinion
-        if outer + 0.5 > 0.5 * width {
-            shim = up_to(outer + 0.5 - 0.5 * width, 1.0).max(3.0);
+        // Keep the pinion clear of the blocks and any datum on the rack side.
+        let rack_edge = outer + if s.block_datum_rail() == s.motor.face { block_datum - inboard } else { 0.0 };
+        if rack_edge + 0.5 > 0.5 * width {
+            shim = up_to(rack_edge + 0.5 - 0.5 * width, 1.0).max(3.0);
         }
         // screws come in certain lengths
         if !rack_screw_fits(s, &r, shim) {
@@ -2679,6 +2855,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
         spacing: spacing / scale,
         screw_y: k * screw_y,
         carriage: [lc, wc, tc],
+        block_datum_drop: if block_datum > 0.0 { z - block.least + s.block_shoulder_height() } else { 0.0 },
         carriage_z: z,
         drive_z: zc,
         reach: 0.5 * usable_travel + s.crash(),
@@ -2722,7 +2899,7 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     l.end_plates()?;
     l.a.motion = Motion::Slide;
     l.a.stock = s.carriage.material;
-    l.carriage = l.a.block("滑台板", TABLE, V3::Z, v3(-0.5 * lc, -0.5 * wc, z), v3(0.5 * lc, 0.5 * wc, z + tc), 4.0)?;
+    l.carriage = l.carriage_plate()?;
     l.a.stock = s.plates;
     l.a.motion = Motion::Fixed;
     l.guides()?;
@@ -2741,9 +2918,11 @@ pub fn layout_on(s: &AxisSpec, tol: f64, pads: &dyn Fn(&Dims) -> Result<Vec<Pad>
     l.tightener()?;
     l.stops()?;
     l.mounting_holes()?;
-    l.payload_holes()?;
     let seats = l.seats(&pads)?;
-    crate::cover::install(&mut l.a, s, &mut l.d, l.ends, &mut l.notes)?;
+    // The dowels must touch the blocks. Let the adjustable payload grid avoid them.
+    l.locating_pins()?;
+    l.payload_holes()?;
+    crate::cover::install(&mut l.a, s, &mut l.d, l.ends, l.carriage, &mut l.notes)?;
     let (seat_screw, seat_layer) = l.seat();
     let own = |all: &[V3]| all.iter().map(|p| v3(k * p.x, k * p.y, p.z)).collect::<Vec<V3>>();
     let turned = |p: V3| v3(k * p.x, k * p.y, p.z);

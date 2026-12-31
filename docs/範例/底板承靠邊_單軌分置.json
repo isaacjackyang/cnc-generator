@@ -1,0 +1,5 @@
+{
+  "base": {"kind": "plate", "rail_shoulder": true, "shoulder_height": 1.5},
+  "guide": {"kind": "rail", "rail": "mgn12h", "low_load": true, "split": true},
+  "motor": {"side": "left"}
+}

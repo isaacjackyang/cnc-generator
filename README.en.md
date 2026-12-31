@@ -101,6 +101,25 @@ When the two X axes of the H type have the same settings, are both on their side
 
 The front is −Y and the right side is +X. Dimensions set to "automatic" (自動) are calculated from the other parts. If a combination does not fit, the program explains why and does not generate a wrong model.
 
+### Locating the rails and blocks
+
+For [SBR guides](docs/範例/上下承靠_SBR.json) and [linear rails](docs/範例/上下承靠_線性滑軌.json), set the base and carriage independently. Both options are off by default. Each defaults to an **inward-facing shoulder with a 2 mm projection**. Choose an integral shoulder (凸邊) or dowel pins (PIN), then the inner (靠內) or outer (靠外) side. On a single rail, the inner side faces the screw.
+
+| Setting | Location | Dowel option |
+|---|---|---|
+| [Base plate · 導軌承靠邊](docs/window_rail_shoulder.png) under ② 底座 | One side of each rail or SBR support foot. Measure up from the rail seat. | 2 pins per rail |
+| [Carriage · 滑塊承靠邊](docs/window_block_shoulder.png) under ③ 導軌 | Locate the blocks on one rail only. With two rails, choose the front (前排) or rear (後排) row. Measure down from the top of the block. | 2 pins per block in the selected row |
+
+![SBR and linear rail end views showing two rail datums and one row of located blocks](docs/rail_shoulder.svg)
+
+The total projection below the carriage equals the spacer thickness plus the effective projection. Only integral shoulders add to the required plate stock thickness. Each Ø4 mm pin seats 6 mm into a 6.5 mm deep hole. With MGN9H, set the base pin projection to 1.8 mm or less to clear the block.
+
+### Mounting a telescopic cover or bellows
+
+Each [cover](docs/window_cover_mounts.png) has **eight fastening points**. Two tabs at each end carry two through holes apiece. The fixed end bolts to the end plate or extension brackets. The moving end bolts to the carriage plate. The [mounting example](docs/範例/護罩鎖付_端板與延伸支架.json) uses an end plate for the peaked cover at the tail and brackets for the bellows at the motor.
+
+The generator tries M4 low-head screws with Ø4.5 mm clearance holes first, then M3 with Ø3.4 mm holes where space is tight. Check the hole spacing, thread sizes and screw lengths in the parts list or calculation report against the supplier’s end frame before machining.
+
 ### Screw support units
 
 ![Support units](docs/support_units.png)
@@ -185,7 +204,7 @@ The material affects weight, motor load, deflection of the Y axis base plate, th
 
 - `linear_axis.step`: the complete assembly, with every part named
 - `linear_axis.stl`
-- `加工件\`: a STEP file for each machined part, plus a DXF for plates. Layers: `OUTLINE` for the outline, `THRU` for through features, `BLIND_深度` and `CBORE_深度` with the depth (深度) in the name, and `_BACK` appended for holes on the back. Holes in the side faces are not in the DXF; see the STEP file
+- `加工件\`: a STEP file for each machined part, plus a DXF for plates. Layers: `OUTLINE` for the outline, `THRU` for through features, `BLIND_深度` and `CBORE_深度` with the depth (深度) in the name, and `_BACK` appended for holes on the back. DXF notes give entry coordinates and drilling directions for side holes. See the STEP file for the full geometry.
 - `零件表.xlsx` (BOM: specification, material, quantity, unit weight, total weight, drawing file name and notes, with formulas for the totals) and the same content in `零件表.csv`
 - `設計計算書.docx`: summary of checks, design conditions, the formula and substituted values for every step, warnings, assumptions and data sources; the last chapter lists the meaning and unit of every symbol; the designer, checker and date fields are left blank
 - Two images, front and rear, and `linear_axis.json` (which can be reopened)

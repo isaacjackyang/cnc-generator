@@ -194,7 +194,7 @@ fn axis_report(m: &Model) -> Value {
         let end = |i: usize, input: Option<f64>| {
             let enabled = spec.enabled(i);
             let kind = spec.installed_kind(i);
-            json!({
+            let mut data = json!({
                 "enabled": enabled,
                 "kind": kind,
                 "count": k.counts[i],
@@ -231,7 +231,31 @@ fn axis_report(m: &Model) -> Value {
                 "depth_mode": bellows(i).then(|| depth_mode(i)),
                 "depth_input_mm": bellows(i).then(|| spec.depth_at(i)),
                 "depth_mm": bellows(i).then(|| spec.resolved_depth(i)),
-            })
+            });
+            if enabled {
+                let connection = |j: usize, target: &str| {
+                    let holes: Vec<_> = crate::book::COVER_HOLE_IDS.into_iter().zip(&k.mounts[i][j]).filter_map(|(id, hole)| {
+                        let b = hole.as_ref()?;
+                        Some(json!({
+                            "id": id,
+                            "thread": format!("M{}", b.diameter),
+                            "clearance_diameter_mm": r(b.clearance),
+                            "tap_drill_depth_mm": r(b.depth),
+                            "through": b.through,
+                            "screw_length_mm": r(b.length),
+                            "entry_xyz_mm": list(&[b.at.x, b.at.y, b.at.z]),
+                            "drill_direction": list(&[b.dir.x, b.dir.y, b.dir.z]),
+                        }))
+                    }).collect();
+                    json!({ "target": target, "holes": holes })
+                };
+                data["mounts"] = json!({
+                    "frame": "axis_at_midstroke",
+                    "fixed": connection(0, if k.extension[i] > 0.0 { "extension_arm" } else { "end_plate" }),
+                    "carriage": connection(1, "carriage_plate"),
+                });
+            }
+            data
         };
         json!({
             "kind": kind,
@@ -273,7 +297,7 @@ fn axis_report(m: &Model) -> Value {
             "depth_mm": shared_cover_field(bellows, |i| spec.resolved_depth(i)),
         })
     });
-    json!({
+    let mut out = json!({
         "guide": {
             "low_load": m.spec.low_load(),
             "split": m.spec.split_guide(),
@@ -358,7 +382,40 @@ fn axis_report(m: &Model) -> Value {
             "screw_stiffness_N_per_um": r(c.screw_stiffness),
             "time_for_travel_s": r(c.travel_time),
         },
-    })
+    });
+    let s = &m.spec;
+    let shoulder = |kind: DatumKind, side: DatumSide, count: u32, height: f64, pins: u32| {
+        let direction = match (s.low_load(), side) {
+            (true, DatumSide::Inward) => "toward_screw",
+            (true, DatumSide::Outward) => "away_from_screw",
+            (false, DatumSide::Inward) => "inward",
+            (false, DatumSide::Outward) => "outward",
+        };
+        let mut datum = json!({"kind": kind, "side": side, "count": count, "direction": direction, "height_mm": height});
+        if kind == DatumKind::Pin {
+            datum["pin_count"] = json!(pins);
+            datum["pin_diameter_mm"] = json!(crate::layout::DATUM_PIN_DIAMETER);
+        }
+        datum
+    };
+    // Keep the seating planes in size_mm.base[2] and carriage[2], and report the stock separately.
+    let [base_stock, carriage_stock] = crate::book::plate_thicknesses(s, d);
+    let rise = s.rail_shoulder_height();
+    if rise > 0.0 {
+        out["guide"]["rail_shoulder"] = shoulder(s.base.shoulder_kind, s.base.shoulder_side, s.guide_count(), rise, 2 * s.guide_count());
+        out["size_mm"]["base_total_height"] = r(base_stock);
+    }
+    let contact = s.block_shoulder_height();
+    if contact > 0.0 {
+        let mut block = shoulder(s.carriage.shoulder_kind, s.carriage.shoulder_side, 1, contact, 2 * s.guide.blocks);
+        block["datum_rail"] = json!(s.block_datum_rail());
+        block["blocks"] = json!(s.guide.blocks);
+        block["drop_mm"] = r(d.block_datum_drop);
+        block["spacer_height_mm"] = r((d.block_datum_drop - contact).max(0.0));
+        out["guide"]["block_shoulder"] = block;
+        out["size_mm"]["carriage_total_thickness"] = r(carriage_stock);
+    }
+    out
 }
 
 pub fn absolute(p: &Path) -> String {

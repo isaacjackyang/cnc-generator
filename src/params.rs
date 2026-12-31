@@ -32,6 +32,20 @@ choices! {
     }
 }
 choices! {
+    /// How the guide or block is located against its mounting plate.
+    DatumKind {
+        Rib = "凸邊",
+        Pin = "PIN",
+    }
+}
+choices! {
+    /// Inward is towards the drive even on a split single-guide axis.
+    DatumSide {
+        Inward = "靠內",
+        Outward = "靠外",
+    }
+}
+choices! {
     /// Aluminium profiles. `s…` have the slots that are usual in Europe, `j…` those of Japanese frames (NIC and alike); the nuts of both do
     /// not fit each other. The number is the grid in mm.
     Series {
@@ -1264,6 +1278,12 @@ pub struct Base {
     pub width: f64,
     /// Plate: countersunk holes to bolt the axis onto a machine.
     pub mounting_holes: bool,
+    /// Locate every profile rail or SBR foot on the base plate.
+    pub rail_shoulder: bool,
+    pub shoulder_kind: DatumKind,
+    pub shoulder_side: DatumSide,
+    /// Projection of the rib or pins above the rail seating plane [mm].
+    pub shoulder_height: f64,
     /// Plate: its material.
     pub material: Stock,
     /// Extrusion: type and grid of the profile.
@@ -1735,7 +1755,7 @@ pub struct Stops {
     pub length: f64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Carriage {
     /// Along the axis [mm]; 0 = automatic.
@@ -1745,6 +1765,24 @@ pub struct Carriage {
     /// [mm]; 0 = automatic.
     pub thickness: f64,
     pub material: Stock,
+    /// Locate only the blocks on one reference guide.
+    pub block_shoulder: bool,
+    pub shoulder_kind: DatumKind,
+    pub shoulder_side: DatumSide,
+    /// Effective projection below the top of the block, excluding spacers [mm].
+    pub shoulder_height: f64,
+    /// Reference row in the assembled axis. A single guide is always the reference.
+    pub datum_rail: Face,
+}
+
+impl Default for Carriage {
+    fn default() -> Self {
+        Self {
+            length: 0.0, width: 0.0, thickness: 0.0, material: Stock::default(),
+            block_shoulder: false, shoulder_kind: DatumKind::Rib, shoulder_side: DatumSide::Inward,
+            shoulder_height: 2.0, datum_rail: Face::Front,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1784,7 +1822,11 @@ impl Default for AxisSpec {
 
 impl Default for Base {
     fn default() -> Self {
-        Base { kind: BaseKind::Plate, thickness: 12.0, width: 0.0, mounting_holes: true, material: Stock::A6061, series: Series::S20, wide: 0, high: 1, count: 0 }
+        Base {
+            kind: BaseKind::Plate, thickness: 12.0, width: 0.0, mounting_holes: true, rail_shoulder: false, shoulder_height: 2.0,
+            shoulder_kind: DatumKind::Rib, shoulder_side: DatumSide::Inward,
+            material: Stock::A6061, series: Series::S20, wide: 0, high: 1, count: 0,
+        }
     }
 }
 
@@ -2022,6 +2064,7 @@ pub mod limits {
     pub const MECHANICAL_TRAVEL: RangeInclusive<f64> = 20.0..=10000.0;
     pub const MARGIN: RangeInclusive<f64> = 5.0..=100.0;
     pub const THICKNESS: RangeInclusive<f64> = 10.0..=50.0;
+    pub const SHOULDER_HEIGHT: RangeInclusive<f64> = 0.1..=7.0;
     pub const WIDTH: RangeInclusive<f64> = 40.0..=600.0;
     pub const CELLS: RangeInclusive<u32> = 1..=4;
     pub const HIGH: RangeInclusive<u32> = 1..=2;
@@ -2118,6 +2161,28 @@ impl AxisSpec {
         self.low_load() && self.guide.split
     }
 
+    pub fn supports_rail_shoulder(&self) -> bool {
+        self.base.kind == BaseKind::Plate && self.supports_block_shoulder()
+    }
+
+    pub fn supports_block_shoulder(&self) -> bool {
+        self.guide.active_mount() != Some(ShaftMount::Ends)
+    }
+
+    pub fn block_shoulder_height(&self) -> f64 {
+        if self.carriage.block_shoulder && self.supports_block_shoulder() { self.carriage.shoulder_height } else { 0.0 }
+    }
+
+    pub fn block_datum_rail(&self) -> Face {
+        if !self.low_load() { self.carriage.datum_rail }
+        else if self.motor.side == Side::Right { Face::Front } else { Face::Back }
+    }
+
+    /// Retain both inputs while an extrusion or an end-supported shaft is selected.
+    pub fn rail_shoulder_height(&self) -> f64 {
+        if self.base.rail_shoulder && self.supports_rail_shoulder() { self.base.shoulder_height } else { 0.0 }
+    }
+
     pub fn guide_count(&self) -> u32 {
         if self.low_load() { 1 } else { 2 }
     }
@@ -2199,6 +2264,18 @@ impl AxisSpec {
             }
         }
         within("底板厚度", "base.thickness", self.base.thickness, &THICKNESS)?;
+        if self.base.rail_shoulder && self.supports_rail_shoulder() {
+            within("承靠邊凸高", "base.shoulder_height", self.base.shoulder_height, &SHOULDER_HEIGHT)?;
+        }
+        if self.carriage.block_shoulder && self.supports_block_shoulder() {
+            within("滑塊有效凸高", "carriage.shoulder_height", self.carriage.shoulder_height, &SHOULDER_HEIGHT)?;
+            if self.guide.kind == GuideKind::Rail {
+                let bevel = 0.025 * crate::catalog::rail(self.guide.rail).w;
+                if self.carriage.shoulder_height <= bevel {
+                    return Err(format!("滑塊承靠需超過頂部倒角 {bevel} mm，請加大滑塊有效凸高（carriage.shoulder_height）"));
+                }
+            }
+        }
         within("鋁擠型高度格數", "base.high", self.base.high, &HIGH)?;
         within("速度", "load.speed", self.load.speed, &(1.0..=5000.0))?;
         within("加速度", "load.acceleration", self.load.acceleration, &(1.0..=50000.0))?;
