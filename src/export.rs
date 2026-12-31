@@ -32,10 +32,16 @@ pub enum What {
     Png,
     /// The parameters, which the program can open again.
     Spec,
+    /// A3 dimensioned shop drawings (PDF and SVG).
+    Drawings,
+    /// A4 dimensioned shop drawings (PDF and SVG).
+    A4,
+    /// Individual STEP solids, poses and Windows Inventor conversion script.
+    Inventor,
 }
 
 impl What {
-    pub const ALL: [What; 7] = [What::Step, What::Stl, What::Parts, What::Bom, What::Book, What::Png, What::Spec];
+    pub const ALL: [What; 8] = [What::Step, What::Stl, What::Parts, What::Bom, What::Book, What::Png, What::Spec, What::Drawings];
     pub fn label_zh(self) -> &'static str {
         match self {
             What::Step => "STEP 組合件",
@@ -45,6 +51,9 @@ impl What {
             What::Book => "設計計算書 Word",
             What::Png => "圖片 PNG",
             What::Spec => "參數 JSON",
+            What::Drawings => "工程圖 A3 · PDF＋SVG",
+            What::A4 => "工程圖 A4 · PDF＋SVG",
+            What::Inventor => "Inventor 轉檔包",
         }
     }
 }
@@ -83,8 +92,47 @@ pub fn step(m: &Machine, out: &mut dyn Write) -> std::io::Result<()> {
 const HEAD: [(&str, f64); 10] =
     [("項次", 6.0), ("類別", 10.0), ("名稱", 22.0), ("規格／型號（尺寸 mm）", 38.0), ("材料", 9.0), ("數量 (件)", 9.0), ("單重 (kg)", 10.0), ("總重 (kg)", 10.0), ("圖檔", 26.0), ("備註", 34.0)];
 
+/// The same dowel can be bought for several axes with different drilling positions.
+fn shoulder_notes(m: &Machine, r: &Row, prefix: &str, name: &str) -> String {
+    let mut notes = Vec::new();
+    for (axis, model) in m.named() {
+        // table::share labels separate plates X1 and X2, or X when both share a plate design.
+        if !prefix.is_empty() && prefix != axis && !(prefix == "X1" && axis == "X") { continue; }
+        if !model.layout.parts.iter().any(|p| p.name == name && p.spec == r.spec) { continue; }
+        let (s, d) = (&model.spec, &model.layout.dims);
+        let text = match name {
+            "底板" => {
+                let Some(rib) = d.rail_rib else { continue };
+                let mut text = crate::book::rib_span_text(s.base.rib.mode, rib);
+                if let Some(relief) = crate::book::rail_relief_text(s) {
+                    text += &format!("，{relief}");
+                }
+                text
+            }
+            "滑台板" => {
+                let Some(rib) = d.block_rib else { continue };
+                crate::book::rib_span_text(s.carriage.rib.mode, rib)
+            }
+            "導軌定位銷" | "滑塊定位銷" => {
+                let blocks = name == "滑塊定位銷";
+                let (depth, clearance) = if blocks { (s.carriage.pin_depth, s.carriage.pin_clearance) } else { (s.base.pin_depth, s.base.pin_clearance) };
+                let mut details = vec![crate::book::pin_hole_text(depth, clearance)];
+                details.extend(crate::book::pin_offsets_text(s, d, blocks));
+                details.join("，")
+            }
+            _ => continue,
+        };
+        notes.push(if axis.is_empty() || !prefix.is_empty() { text } else { format!("{axis} 軸 {text}") });
+    }
+    notes.join(" / ")
+}
+
 /// Name of the file and a remark for a line of the parts list.
 fn remarks(m: &Machine, r: &Row) -> (String, String) {
+    let (prefix, name) = r.name.split_once(" 軸 ").unwrap_or(("", &r.name));
+    if matches!(name, "底板" | "滑台板" | "導軌定位銷" | "滑塊定位銷") {
+        return (r.file.clone(), shoulder_notes(m, r, prefix, name));
+    }
     // the axis from which the part comes
     let axes = m.axes();
     let m = axes.iter().find(|m| m.layout.parts.iter().any(|p| p.name == r.name && p.spec == r.spec)).unwrap_or(&axes[0]);
@@ -244,6 +292,10 @@ pub fn made_names(parts: &[Part], items: &[Item]) -> Vec<Option<String>> {
 
 /// Writes the wanted files into a folder, which is created if necessary. Returns their paths.
 pub fn export(m: &Machine, folder: &Path, what: &[What]) -> Result<Vec<PathBuf>, String> {
+    crate::delivery::publish(m, folder, what, None)
+}
+
+pub(crate) fn write_batch(m: &Machine, folder: &Path, what: &[What]) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut files = Vec::new();
     for w in what {
@@ -272,6 +324,8 @@ pub fn export(m: &Machine, folder: &Path, what: &[What]) -> Result<Vec<PathBuf>,
                 crate::agent::write_spec(&m.spec(), &path)?;
                 files.push(path);
             }
+            What::Drawings | What::A4 => files.extend(crate::drawing::sheets(m, folder, *w == What::Drawings)?),
+            What::Inventor => files.extend(crate::inventor::kit(m,folder)?),
             What::Parts => {
                 let dir = folder.join("加工件");
                 std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -304,6 +358,7 @@ mod tests {
             let edge = &report["guide"]["rail_shoulder"];
             assert_eq!(edge["kind"], "rib");
             assert_eq!(edge["side"], "inward");
+            assert_eq!(edge["shoulder_width_mm"], 3.0);
             assert!(edge.get("pin_count").is_none());
             assert!(report["guide"].get("block_shoulder").is_none());
             assert_eq!(edge["count"], count);
@@ -320,8 +375,28 @@ mod tests {
     }
 
     #[test]
+    fn shoulder_reference_rows_round_trip_and_honor_legacy_files() {
+        for (legacy, row, contact) in [("front", "left", "right"), ("back", "right", "left")] {
+            let input = serde_json::json!({
+                "motor": {"side": "left", "face": "back"},
+                "carriage": {"block_shoulder": true, "datum_rail": legacy}
+            });
+            let spec = Spec::parse(&input.to_string()).unwrap();
+            let saved = serde_json::to_value(&spec).unwrap();
+            assert_eq!(saved["carriage"]["datum_rail"], row);
+            assert_eq!(saved["motor"]["face"], "back");
+            assert_eq!(Spec::parse(&saved.to_string()).unwrap(), spec);
+            let m = Machine::build(&spec, 0.1).unwrap();
+            let guide = &crate::agent::report(&m)["guide"]["block_shoulder"];
+            assert_eq!(guide["datum_rail"], row);
+            assert_eq!(guide["contact_side"], contact);
+            assert_eq!(guide["side"], "inward");
+        }
+    }
+
+    #[test]
     fn block_shoulder_reports_include_the_spacer_but_only_ribs_increase_plate_thickness() {
-        for (kind, rail, row) in [("pin", "back", "後排"), ("rib", "front", "前排")] {
+        for (kind, rail, row) in [("pin", "right", "右側一排"), ("rib", "left", "左側一排")] {
             let input = serde_json::json!({
                 "base": {"rail_shoulder": true, "shoulder_kind": "pin", "shoulder_side": "outward"},
                 "carriage": {"block_shoulder": true, "shoulder_kind": kind, "shoulder_side": "outward", "datum_rail": rail},
@@ -336,11 +411,15 @@ mod tests {
             assert_eq!(base["side"], "outward");
             assert_eq!(base["pin_count"], 4);
             assert_eq!(base["pin_diameter_mm"], 4.0);
+            assert_eq!(base["pin_depth_mm"], 6.0);
+            assert_eq!(base["pin_hole_depth_mm"], 6.5);
+            assert_eq!(base["pin_length_mm"], 8.0);
             assert_eq!(size["base_total_height"], d.base_height);
             assert_eq!(block["kind"], kind);
             assert_eq!(block["side"], "outward");
             assert_eq!(block["count"], 1);
             assert_eq!(block["datum_rail"], rail);
+            assert_eq!(block["contact_side"], rail);
             assert_eq!(block["blocks"], 3);
             assert_eq!(block["height_mm"], 2.0);
             assert!(d.block_datum_drop > 2.0);
@@ -358,11 +437,138 @@ mod tests {
             if kind == "pin" {
                 assert_eq!(block["pin_count"], 6);
                 assert_eq!(block["pin_diameter_mm"], 4.0);
+                assert_eq!(block["pin_depth_mm"], 6.0);
+                assert_eq!(block["pin_hole_depth_mm"], 6.5);
+                assert_eq!(block["pin_length_mm"], d.block_datum_drop + 6.0);
                 assert!(upper.contains("共 6 支"));
                 assert_eq!(size["carriage_total_thickness"], d.carriage[2]);
             } else {
                 assert!(block.get("pin_count").is_none() && upper.contains("一體式凸邊"));
+                assert_eq!(block["shoulder_width_mm"], 3.0);
                 assert_eq!(size["carriage_total_thickness"], d.carriage[2] + d.block_datum_drop);
+            }
+        }
+    }
+
+    #[test]
+    fn shoulder_reports_use_each_plates_own_pin_and_rib_sizes() {
+        for kind in ["pin", "rib"] {
+            let input = serde_json::json!({
+                "base": {"rail_shoulder": true, "shoulder_kind": kind, "shoulder_side": "outward",
+                    "pin_diameter": 3.5, "pin_depth": 5.25, "shoulder_width": 2.5},
+                "carriage": {"block_shoulder": true, "shoulder_kind": kind, "shoulder_side": "outward",
+                    "pin_diameter": 3, "pin_depth": 4.5, "shoulder_width": 2.75}
+            });
+            let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+            let axis = m.axis().unwrap();
+            let report = crate::agent::report(&m);
+            let doc = format!("{:?}", crate::book::blocks(axis, None));
+            let about = sheet(&m).about;
+            let csv = bom(&m);
+            for (key, edge, pins, diameter, depth, projection, width) in [
+                ("rail_shoulder", "導軌承靠邊", "導軌定位銷", 3.5, 5.25, 2.0, 2.5),
+                ("block_shoulder", "滑塊承靠邊", "滑塊定位銷", 3.0, 4.5, axis.layout.dims.block_datum_drop, 2.75),
+            ] {
+                let datum = &report["guide"][key];
+                let text = |label: &str| about.iter().find(|(k, _)| k == label).unwrap().1.as_str();
+                if kind == "pin" {
+                    let hole = depth + 0.5;
+                    let length = depth + projection;
+                    assert_eq!(datum["pin_diameter_mm"], diameter);
+                    assert_eq!(datum["pin_depth_mm"], depth);
+                    assert_eq!(datum["pin_hole_depth_mm"], hole);
+                    assert_eq!(datum["pin_length_mm"], length);
+                    assert!(datum.get("shoulder_width_mm").is_none());
+                    assert_eq!(text(pins), format!("Ø{diameter} mm，全長 {length} mm，埋入 {depth} mm，孔底間隙 0.5 mm，銷孔深 {hole} mm"));
+                    assert!(doc.contains(text(pins)));
+                    let row = csv.lines().find(|line| line.contains(pins)).unwrap();
+                    assert!(row.contains(&format!("Ø{diameter}×{length}")) && row.contains(&format!("銷孔深 {hole} mm")), "{row}");
+                } else {
+                    assert_eq!(datum["shoulder_width_mm"], width);
+                    assert!(datum.get("pin_diameter_mm").is_none() && datum.get("pin_depth_mm").is_none());
+                    assert!(text(edge).contains(&format!("寬 {width} mm")) && doc.contains(text(edge)));
+                    assert!(!about.iter().any(|(name, _)| name == pins));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shoulder_reports_use_resolved_rib_lengths_setbacks_and_relief() {
+        let input = serde_json::json!({
+            "travel": 120, "guide": {"rail": "mgn9h"}, "motor": {"side": "left"},
+            "base": {"rail_shoulder": true, "shoulder_land": 0.25, "shoulder_clearance": 0.3,
+                "rib": {"mode": "ends", "tail": 10, "motor": 15}},
+            "carriage": {"block_shoulder": true, "length": 105,
+                "rib": {"mode": "length", "length": 80, "offset": 3}}
+        });
+        let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+        let axis = m.axis().unwrap();
+        let report = crate::agent::report(&m);
+        let rail = &report["guide"]["rail_shoulder"];
+        assert_eq!(rail["rib_mode"], "ends");
+        assert_eq!(rail["rib_length_mm"], axis.layout.dims.base_length - 25.0);
+        assert_eq!(rail["rib_offset_mm"], -2.5);
+        assert_eq!(rail["shoulder_land_mm"], 0.25);
+        assert_eq!(rail["shoulder_clearance_mm"], 0.3);
+        assert_eq!(rail["relief_height_mm"], 1.7);
+        let block = &report["guide"]["block_shoulder"];
+        assert_eq!(block["rib_mode"], "length");
+        assert_eq!(block["rib_length_mm"], 80.0);
+        assert_eq!(block["rib_offset_mm"], 3.0);
+        assert_eq!(block["rib_tail_mm"], 15.5);
+        assert_eq!(block["rib_motor_mm"], 9.5);
+        assert!(block.get("shoulder_land_mm").is_none());
+        let about = sheet(&m).about;
+        let doc = format!("{:?}", crate::book::blocks(axis, None));
+        let csv = bom(&m);
+        for (label, expected) in [
+            ("底板凸邊長度", "中心向尾端偏移 2.5 mm，尾端退縮 10 mm，馬達端退縮 15 mm"),
+            ("底板凸邊避讓", "貼軌保留寬 0.25 mm，滑塊底部間隙至少 0.3 mm，避讓面高 1.7 mm"),
+            ("滑台凸邊長度", "長 80 mm，中心向馬達端偏移 3 mm，尾端退縮 15.5 mm，馬達端退縮 9.5 mm"),
+        ] {
+            let (_, text) = about.iter().find(|(k, _)| k == label).unwrap();
+            assert!(text.contains(expected) && doc.contains(text) && csv.contains(text), "{label} {text}");
+        }
+    }
+
+    #[test]
+    fn shoulder_reports_give_actual_pin_centers_and_independent_hole_clearances() {
+        let input = serde_json::json!({
+            "base": {"rail_shoulder": true, "shoulder_kind": "pin", "pin_motor": 25, "pin_clearance": 0.3},
+            "carriage": {"block_shoulder": true, "shoulder_kind": "pin", "pin_tail": 6, "pin_clearance": 0.75}
+        });
+        let m = Machine::build(&Spec::parse(&input.to_string()).unwrap(), 0.1).unwrap();
+        let axis = m.axis().unwrap();
+        let d = &axis.layout.dims;
+        let report = crate::agent::report(&m);
+        let about = sheet(&m).about;
+        let doc = format!("{:?}", crate::book::blocks(axis, None));
+        let csv = bom(&m);
+        for (key, name, positions, input, clearance, projection) in [
+            ("rail_shoulder", "導軌銷位置", &d.rail_pin_offsets, [0.0, 25.0], 0.3, 2.0),
+            ("block_shoulder", "滑塊銷位置", &d.block_pin_offsets, [6.0, 0.0], 0.75, d.block_datum_drop),
+        ] {
+            let datum = &report["guide"][key];
+            assert_eq!(datum["pin_clearance_mm"], clearance);
+            assert_eq!(datum["pin_hole_depth_mm"], 6.0 + clearance);
+            assert_eq!(datum["pin_length_mm"], 6.0 + projection);
+            assert_eq!(datum["pin_tail_input_mm"], input[0]);
+            assert_eq!(datum["pin_motor_input_mm"], input[1]);
+            let hole = format!("孔底間隙 {clearance} mm，銷孔深 {} mm", 6.0 + clearance);
+            assert!(doc.contains(&hole) && csv.contains(&hole));
+            let rows: Vec<_> = about.iter().filter(|(label, _)| label == name).collect();
+            assert!(!positions.is_empty());
+            assert_eq!(rows.len(), positions.len());
+            assert_eq!(datum["pin_offsets_mm"].as_array().unwrap().len(), positions.len());
+            for (i, pair) in positions.iter().enumerate() {
+                let text = &rows[i].1;
+                assert!(doc.contains(text) && csv.contains(text), "{text}");
+                for (end, label) in ["尾端", "馬達端"].iter().enumerate() {
+                    let mode = if input[end] == 0.0 { "自動" } else { "指定" };
+                    assert!((datum["pin_offsets_mm"][i][end].as_f64().unwrap() - pair[end]).abs() < 1e-4);
+                    assert!(text.contains(&format!("{label} {} mm（{mode}）", plain(pair[end], 4))));
+                }
             }
         }
     }

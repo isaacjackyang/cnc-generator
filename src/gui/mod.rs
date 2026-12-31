@@ -3,12 +3,13 @@
 mod editor;
 mod icons;
 mod view3d;
+mod studio;
 mod window;
 
 use crate::capacity::{Capacity, hertz};
 use crate::failure::Weak;
 use crate::agent;
-use crate::export::{What, export};
+use crate::export::What;
 use crate::geom::plain;
 use crate::machine::{Machine, Spec};
 use crate::model::{Model, TOLERANCE};
@@ -116,6 +117,7 @@ pub struct App {
     tx: mpsc::Sender<Built>,
     rx: mpsc::Receiver<Built>,
     view: View3D,
+    studio: studio::Studio,
     /// Whether what fails first is red, and the entry of the ranking that is red instead.
     show_weak: bool,
     chosen_weak: Option<String>,
@@ -200,6 +202,7 @@ impl App {
             tx,
             rx,
             view: View3D::default(),
+            studio: studio::Studio::default(),
             show_weak: true,
             chosen_weak: None,
             looked_at: None,
@@ -240,6 +243,8 @@ impl App {
     /// Pause the preview at each axis's relative position, from -1 to +1, with 0 in the middle.
     pub fn set_preview_position(&mut self, pos: [f64; 3]) {
         self.playing = false;
+        self.studio.clear_location();
+        self.view.points.clear();
         self.pos = pos.map(|v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
         self.ctx.request_repaint();
     }
@@ -260,6 +265,7 @@ impl App {
             Spec::Xyz(s) => (self.xyz, self.page) = (*s, Page::Xyz),
         }
         self.edited[self.page as usize] = false;
+        self.studio.reset_history(self.page);
         self.on_change();
     }
 
@@ -302,11 +308,18 @@ impl App {
 
     fn on_change(&mut self) {
         self.version += 1;
+        self.studio.invalidate();
+        self.checked.store(self.version,Ordering::Relaxed);
         self.changed_at = Some(Instant::now());
     }
 
     fn poll(&mut self) {
-        if let Some(done) = self.writing.as_ref().and_then(|w| w.try_recv().ok()) {
+        self.studio.poll();
+        if let Some(done) = self.writing.as_ref().and_then(|w| match w.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("輸出作業中斷，請檢查目的地並重新輸出".into())),
+        }) {
             self.writing = None;
             match done {
                 Ok(text) => self.set_status(text, false),
@@ -509,22 +522,43 @@ impl App {
     }
 
     /// Asks for a folder and writes files into it.
-    fn export(&mut self, what: &[What]) {
+    fn export(&mut self, what: &[What], native: bool) {
         if let Some(folder) = rfd::FileDialog::new().set_title("選擇輸出資料夾").pick_folder() {
-            self.export_to(&folder, what);
+            self.export_job(&folder, what, native);
         }
     }
 
-    /// Writes files in the background. Files of the same names are replaced.
+    /// Writes one revision at a time into a fresh directory.
     pub fn export_to(&mut self, folder: &Path, what: &[What]) {
+        self.export_job(folder, what, false);
+    }
+
+    fn export_job(&mut self, folder: &Path, what: &[What], native: bool) {
+        if self.is_writing() { return; }
         let Some(model) = self.machine().cloned() else { return };
+        let review = match self.export_check() {
+            Ok(r) => r,
+            Err(e) => { self.set_status(e, true); return; }
+        };
         let (tx, rx) = mpsc::channel();
         let (folder, what, ctx) = (folder.to_path_buf(), what.to_vec(), self.ctx.clone());
         self.writing = Some(rx);
         self.set_status(format!("正在輸出到 {} …", folder.display()), false);
         std::thread::spawn(move || {
-            let (files, _) = timed(|| export(&model, &folder, &what));
-            let _ = tx.send(files.map(|f| format!("已輸出 {} 個檔案到 {}", f.len(), folder.display())));
+            let (result, _) = timed(|| {
+                let files = crate::delivery::publish(&model, &folder, &what, review.as_deref())?;
+                if native {
+                    let script = files.iter().find(|p| p.ends_with("Build.ps1")).ok_or("缺少 Inventor 轉檔腳本")?;
+                    let assembly = crate::inventor::convert(script)?;
+                    return Ok(format!("已輸出 Inventor 組立件 {}", assembly.display()));
+                }
+                let mut dir = files.first().and_then(|p| p.parent()).unwrap_or(&folder);
+                if matches!(dir.file_name().and_then(|s| s.to_str()), Some("加工件" | "工程圖" | "Inventor")) {
+                    dir = dir.parent().unwrap_or(dir);
+                }
+                Ok(format!("已輸出 {} 個檔案到 {}", files.len(), dir.display()))
+            });
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
@@ -540,7 +574,7 @@ impl App {
     // ---------------------------------------------------------------- panels
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(4.0);
             ui.label(RichText::new("CNC 產生器").size(20.0).strong());
             ui.add_space(4.0);
@@ -576,7 +610,8 @@ impl App {
             ui.separator();
             ui.add_enabled_ui(self.machine().is_some() && self.writing.is_none(), |ui| {
                 let mut what = None;
-                if ui.button(RichText::new("輸出全部…").strong()).on_hover_text("把 STEP、STL、DXF、BOM 零件表、設計計算書、圖片與參數存到一個資料夾").clicked() {
+                let mut native = false;
+                if ui.button(RichText::new("輸出全部…").strong()).on_hover_text("輸出 STEP、STL、DXF、A3 工程圖、BOM、計算書、圖片、參數與出圖清單").clicked() {
                     what = Some(What::ALL.to_vec());
                 }
                 if ui.button("BOM 零件表…").on_hover_text("Excel (xlsx) 與 CSV").clicked() {
@@ -586,15 +621,21 @@ impl App {
                     what = Some(vec![What::Book]);
                 }
                 ui.menu_button("只輸出… ⏷", |ui| {
-                    for w in What::ALL {
+                    for w in What::ALL.into_iter().chain([What::A4, What::Inventor]) {
                         if ui.button(w.label_zh()).clicked() {
                             what = Some(vec![w]);
                             ui.close();
                         }
                     }
+                    if cfg!(windows) && ui.button("Inventor 原生 IPT＋IAM…")
+                        .on_hover_text("本機須安裝 Inventor。轉入實體並在行程中點固定每個零件。").clicked() {
+                        what = Some(vec![What::Inventor]);
+                        native = true;
+                        ui.close();
+                    }
                 });
                 if let Some(w) = what {
-                    self.export(&w);
+                    self.export(&w, native);
                 }
             });
         });
@@ -603,7 +644,11 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let color = if self.status_err { ERR } else { ui.visuals().text_color() };
-            ui.label(RichText::new(&self.status).color(color));
+            // Reserve the right end for the model status even with long export paths.
+            let available = (ui.available_width() - 330.0).max(80.0);
+            ui.allocate_ui(vec2(available, ui.spacing().interact_size.y), |ui| {
+                ui.add(egui::Label::new(RichText::new(&self.status).color(color)).truncate()).on_hover_text(&self.status);
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
                 if !self.settled() {
@@ -611,13 +656,18 @@ impl App {
                     ui.add(egui::Spinner::new());
                 } else if let Some(m) = self.machine() {
                     let text = format!("✔ 模型就緒：{} 種零件、共 {} 件 · {:.2} s", m.parts().len(), m.items().len(), self.build_secs);
-                    ui.label(RichText::new(text).color(OK));
+                    match m.known_clashes() {
+                        None=>{ui.colored_label(WARN,"模型就緒，快檢中…");}
+                        Some([])=>{ui.label(RichText::new(text).color(OK));}
+                        Some(hits)=>{ui.colored_label(ERR,format!("快檢發現 {} 處干涉",hits.len()));}
+                    }
                 }
             });
         });
     }
 
     fn view_ui(&mut self, ui: &mut egui::Ui) {
+        self.prepare_inspection();
         let width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("3D 預覽").size(15.0).strong());
@@ -643,10 +693,17 @@ impl App {
             }
         });
         let half = self.model.as_ref().map_or([0.0; 3], |m| m.reach());
-        self.view.marked = self.weak_items();
+        self.view.marked = if !self.studio.hits.is_empty() {self.studio.hits.clone()}
+            else if let Some(id)=self.view.selected {vec![id]} else if self.view.picking {Vec::new()} else {self.weak_items()};
         let size = vec2(width, ui.available_height() - 4.0 - 28.0 * half.iter().filter(|h| **h > 0.0).count().max(1) as f32);
-        let rect = self.view.ui(ui, size, std::array::from_fn(|k| self.pos[k] * half[k]), self.playing).rect;
-        self.play_bar(ui, half);
+        let where_at=self.studio.witness.unwrap_or_else(||std::array::from_fn(|k|self.pos[k]*half[k]));
+        let rect=self.view.ui(ui,size,where_at,self.playing).rect;
+        let was=self.pos;
+        self.play_bar(ui,half);
+        if self.playing || self.pos!=was {
+            self.view.points.clear();
+            self.studio.clear_location();
+        }
         let painter = ui.painter_at(rect);
         let weak = ui.visuals().weak_text_color();
         if self.view.scene().is_some() {
@@ -686,6 +743,13 @@ impl App {
         let l = ui.label(label);
         ui.spacing_mut().slider_width = (ui.available_width() - 110.0).clamp(60.0, 620.0);
         // counted from the left, front or lower end of the travel
+        if let Some(pos) = self.studio.witness && pos[k].abs() > half + 1e-7 {
+            let label = RichText::new(format!("額外行程 {:.2} mm", pos[k] + half)).color(WARN);
+            if ui.button(label).on_hover_text("相對可用行程起點。按一下回到可用行程端點。").clicked() {
+                self.studio.clear_location();
+            }
+            return;
+        }
         let mut at = (self.pos[k] + 1.0) * half;
         // The animated position has more precision than the readout. Rounding
         // it on every frame makes the slider report a user edit and stop playback.
@@ -773,7 +837,15 @@ impl App {
     }
 
     fn results_panel(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(ui.available_width());
+        egui::ScrollArea::both().id_salt(("results", self.page as usize)).auto_shrink([false, false]).show(ui, |ui| {
+            let width = (ui.available_width() - 8.0).max(1.0);
+            ui.set_max_width(width);
+            self.result_details(ui, width);
+            ui.add_space(10.0);
+        });
+    }
+
+    fn result_details(&mut self, ui: &mut egui::Ui, panel_width: f32) {
         let Some(m) = self.shown().cloned() else { return };
         ui.horizontal(|ui| {
             ui.label(RichText::new("建議負載").size(15.0).strong());
@@ -812,6 +884,7 @@ impl App {
             });
         }
         let Some(one) = m.nth(if alone { 0 } else { self.chosen }).or_else(|| m.nth(0)) else { return };
+        crate::engineering::results(ui, one);
         let mut sizes = axis_sizes(one);
         if alone && let Some(b) = crate::capacity::bridge(one) {
             sizes.push(("只鎖兩端時下垂", format!("{} mm（自然頻率約 {:.0} Hz）", plain(b.sag, 3), b.hertz)));
@@ -819,24 +892,16 @@ impl App {
         if alone {
             sizes.push(("總重（不含負載）", format!("{:.2} kg", m.mass())));
         }
-        // the numbers of several axes need more room than those of an axis
-        let scroll = |ui: &mut egui::Ui| {
-            pairs(ui, "dims", sizes);
-            ui.separator();
-            ui.label(RichText::new("計算").size(15.0).strong());
-            pairs(ui, "calc", axis_numbers(one));
-        };
-        if !alone {
-            egui::ScrollArea::vertical().id_salt("numbers").max_height(0.36 * ui.available_height()).auto_shrink([false, true]).show(ui, scroll);
-        } else {
-            scroll(ui);
-        }
+        pairs(ui, "dims", sizes);
+        ui.separator();
+        ui.label(RichText::new("計算").size(15.0).strong());
+        pairs(ui, "calc", axis_numbers(one));
         for n in m.warnings().iter().chain(m.notes()) {
             ui.colored_label(WARN, format!("⚠ {n}"));
         }
         match m.known_clashes() {
             None => ui.weak("干涉檢查中…"),
-            Some([]) => ui.colored_label(OK, "✔ 零件之間沒有干涉"),
+            Some([]) => ui.colored_label(OK, "✔ 中央與兩端快檢未發現干涉"),
             Some(all) => {
                 let names: Vec<String> = all.iter().take(4).map(|c| format!("{} × {}", c.parts[0], c.parts[1])).collect();
                 ui.colored_label(ERR, format!("✖ {} 處干涉：{}", all.len(), names.join("、")))
@@ -845,20 +910,27 @@ impl App {
         ui.separator();
         ui.label(RichText::new("零件表").size(15.0).strong()).on_hover_text("規格裡沒有寫單位的尺寸都是 mm：板材是長×寬×厚，螺絲是牙徑×長度");
         ui.weak("規格的尺寸單位：mm");
-        egui::ScrollArea::vertical().id_salt("parts").auto_shrink([false, false]).show(ui, |ui| {
+        ui.push_id("parts", |ui| {
             let mut group = None;
-            let width = (ui.available_width() - 175.0).max(100.0);
-            egui::Grid::new("bom").num_columns(3).striped(true).spacing([8.0, 3.0]).show(ui, |ui| {
+            // Keep the column sum inside this viewport. A long cover name must
+            // wrap here, never make the next frame's resizable panel wider.
+            let width = (panel_width - 16.0 - 52.0).max(120.0);
+            let name_width = (width * 0.44).min(155.0).floor();
+            let spec_width = width - name_width;
+            egui::Grid::new("bom").num_columns(3).min_col_width(0.0).striped(true).spacing([8.0, 3.0]).show(ui, |ui| {
                 for r in m.rows() {
                     if group != Some(r.source) {
                         group = Some(r.source);
                         ui.label(RichText::new(r.source.label_zh()).strong().color(ACCENT));
                         ui.end_row();
                     }
-                    ui.label(&r.name);
                     ui.scope(|ui| {
-                        ui.set_width(width);
-                        ui.add(egui::Label::new(&r.spec).truncate()).on_hover_text(&r.spec);
+                        ui.set_width(name_width);
+                        ui.add(egui::Label::new(&r.name).wrap());
+                    });
+                    ui.scope(|ui| {
+                        ui.set_width(spec_width);
+                        ui.add(egui::Label::new(&r.spec).wrap()).on_hover_text(&r.spec);
                     });
                     ui.label(format!("{} 件", r.count));
                     ui.end_row();
@@ -869,6 +941,11 @@ impl App {
 
     /// Keeps the window open until the user has decided about parameters that are not saved.
     fn ask_first(&mut self) {
+        if self.is_writing() && self.ctx.input(|i| i.viewport().close_requested()) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.set_status("輸出完成後才能關閉視窗", false);
+            return;
+        }
         if !self.careless && self.screenshot.is_none() && self.at_risk(Step::Close) && self.ctx.input(|i| i.viewport().close_requested()) {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.asked = Some(Step::Close);
@@ -976,6 +1053,13 @@ fn meaning(name: &str) -> &'static str {
         "兩端實際預留" => "可用行程的每一端到機械極限保留的距離",
         "底座 長×寬×高" => "長度沿著行程方向。板材高度量到導軌安裝面，不含凸邊或定位銷的凸高",
         "底板承靠" => "每支導軌各靠一側，凸高從底板的導軌安裝面向上量",
+        "底板凸邊寬" | "滑台凸邊寬" => "凸邊寬度垂直於導軌，長度沿著導軌",
+        "底板兩端退縮" | "滑台兩端退縮" => "分別從板件尾端及馬達端往內量到凸邊端面",
+        "底板凸邊避讓" => "貼軌處保留全高的寬度，以及避讓面與滑塊底面之間要求的最小間隙",
+        "底板定位銷" | "滑台定位銷" => "定位銷直徑、埋入板內的長度及銷孔加工深度，孔深含孔底預留量",
+        "底板銷孔底隙" | "滑台銷孔底隙" => "定位銷埋入後，銷底至孔底的間隙",
+        "底板銷心端距" => "從底板兩端量至銷軸心。各軌距離不同時列出最小值到最大值",
+        "滑塊銷心端距" => "從每個滑塊的兩端量至銷軸心。各滑塊距離不同時列出最小值到最大值",
         "底板總高" | "底板含銷總高" => "從底板底面量到凸邊或定位銷頂面，等於板厚加上凸高",
         "滑塊承靠" => "只選一排滑塊作定位基準，所列有效凸高從滑塊頂面往下量，不含墊塊",
         "滑台下凸總高" => "從滑台底面量到凸邊或定位銷末端，等於滑塊墊塊厚度加上有效凸高",
@@ -1036,11 +1120,19 @@ fn meaning(name: &str) -> &'static str {
 }
 
 fn pairs(ui: &mut egui::Ui, id: &str, rows: Pairs) {
+    let width = (ui.available_width().min(ui.clip_rect().width() - 16.0) - 12.0).max(120.0);
+    let name_width = (width * 0.41).min(144.0).floor();
     egui::Grid::new(id).num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
         for (name, value) in rows {
             let hint = meaning(name);
-            ui.label(name).on_hover_text(hint);
-            ui.label(RichText::new(value).strong()).on_hover_text(hint);
+            ui.scope(|ui| {
+                ui.set_width(name_width);
+                ui.add(egui::Label::new(name).wrap()).on_hover_text(hint);
+            });
+            ui.scope(|ui| {
+                ui.set_width(width - name_width);
+                ui.add(egui::Label::new(RichText::new(value).strong()).wrap()).on_hover_text(hint);
+            });
             ui.end_row();
         }
     });
@@ -1122,6 +1214,25 @@ fn xyz_sizes(t: &Xyz) -> Pairs {
     rows
 }
 
+fn rib_sizes(rows: &mut Pairs, [size, ends]: [&'static str; 2], width: f64, span: Option<crate::layout::RibDims>) {
+    if let Some(r) = span {
+        rows.push((size, format!("{} mm，長 {} mm", plain(width, 3), plain(r.length, 3))));
+        rows.push((ends, format!("尾端 {}／馬達端 {} mm", plain(r.tail, 3), plain(r.motor, 3))));
+    }
+}
+
+fn pin_sizes(rows: &mut Pairs, [pin, gap, ends]: [&'static str; 3], diameter: f64, depth: f64, clearance: f64, offsets: &[[f64; 2]]) {
+    rows.push((pin, format!("Ø{}，埋入 {}，孔深 {} mm", plain(diameter, 3), plain(depth, 3), plain(depth + clearance, 3))));
+    rows.push((gap, format!("{} mm", plain(clearance, 3))));
+    if let Some(first) = offsets.first() {
+        let range = |i: usize| {
+            let (lo, hi) = offsets.iter().fold((first[i], first[i]), |(a, b), p| (a.min(p[i]), b.max(p[i])));
+            if hi - lo < 1e-6 { plain(lo, 3) } else { format!("{}–{}", plain(lo, 3), plain(hi, 3)) }
+        };
+        rows.push((ends, format!("尾端 {}／馬達端 {} mm", range(0), range(1))));
+    }
+}
+
 fn axis_sizes(m: &Model) -> Pairs {
     let d = &m.layout.dims;
     let mut rows = vec![
@@ -1137,13 +1248,26 @@ fn axis_sizes(m: &Model) -> Pairs {
         let rails = if m.spec.low_load() { "單軌" } else { "雙軌" };
         let total = if b.shoulder_kind == DatumKind::Pin { "底板含銷總高" } else { "底板總高" };
         rows.push(("底板承靠", format!("{rails}{}，{} {} mm", b.shoulder_side.label_zh(), b.shoulder_kind.label_zh(), plain(shoulder, 3))));
+        match b.shoulder_kind {
+            DatumKind::Rib => {
+                rib_sizes(&mut rows, ["底板凸邊寬", "底板兩端退縮"], b.shoulder_width, d.rail_rib);
+                if m.spec.guide.kind == GuideKind::Rail {
+                    rows.push(("底板凸邊避讓", format!("保留寬 {}，間隙 {} mm", plain(b.shoulder_land, 3), plain(b.shoulder_clearance, 3))));
+                }
+            }
+            DatumKind::Pin => pin_sizes(&mut rows, ["底板定位銷", "底板銷孔底隙", "底板銷心端距"], b.pin_diameter, b.pin_depth, b.pin_clearance, &d.rail_pin_offsets),
+        }
         rows.push((total, format!("{} mm", plain(d.base_height + shoulder, 3))));
     }
     let effective = m.spec.block_shoulder_height();
     if effective > 0.0 {
         let c = &m.spec.carriage;
-        let row = if m.spec.block_datum_rail() == Face::Front { "前排" } else { "後排" };
-        rows.push(("滑塊承靠", format!("{row}{}，{} 有效 {} mm", c.shoulder_side.label_zh(), c.shoulder_kind.label_zh(), plain(effective, 3))));
+        let row = m.spec.block_datum_rail().label_zh();
+        rows.push(("滑塊承靠", format!("{row}一排{}，{} 有效 {} mm", c.shoulder_side.label_zh(), c.shoulder_kind.label_zh(), plain(effective, 3))));
+        match c.shoulder_kind {
+            DatumKind::Rib => rib_sizes(&mut rows, ["滑台凸邊寬", "滑台兩端退縮"], c.shoulder_width, d.block_rib),
+            DatumKind::Pin => pin_sizes(&mut rows, ["滑台定位銷", "滑台銷孔底隙", "滑塊銷心端距"], c.pin_diameter, c.pin_depth, c.pin_clearance, &d.block_pin_offsets),
+        }
         let spacer = d.block_datum_drop - effective;
         if spacer > 1e-6 {
             rows.push(("滑台下凸總高", format!("{} mm（含墊塊 {} mm）", plain(d.block_datum_drop, 3), plain(spacer, 3))));
@@ -1284,6 +1408,7 @@ impl eframe::App for App {
         egui::Panel::top("top").show_inside(ui, |ui| {
             ui.add_space(4.0);
             self.top_bar(ui);
+            self.toolbar(ui);
             ui.add_space(2.0);
         });
         egui::Panel::bottom("status").show_inside(ui, |ui| {
@@ -1293,13 +1418,19 @@ impl eframe::App for App {
         });
         let before = self.current();
         let w = ui.available_width();
-        egui::Panel::left("params").resizable(true).default_size(370.0).min_size(350.0).show_inside(ui, |ui| self.editor_panel(ui));
-        egui::Panel::right("results").resizable(true).default_size((0.24 * w).clamp(300.0, 400.0)).min_size(280.0).show_inside(ui, |ui| self.results_panel(ui));
+        // Keep the preview and its controls reachable when restoring wide panels on a smaller monitor.
+        let editor = egui::Panel::left("params").resizable(true).default_size(370.0).size_range(350.0..=(w - 610.0).max(350.0))
+            .show_inside(ui, |ui| self.editor_panel(ui));
+        let right_max = (ui.available_width() - 330.0).max(280.0);
+        egui::Panel::right("results").resizable(true).default_size((0.24 * w).clamp(300.0, 400.0)).size_range(280.0..=right_max)
+            .show_inside(ui, |ui| self.results_panel(ui));
         egui::CentralPanel::default().show_inside(ui, |ui| self.view_ui(ui));
         if self.current() != before {
+            self.studio.remember(self.page,before,ui.input(|i|i.pointer.any_down()));
             self.edited[self.page as usize] = true;
             self.on_change();
         }
+        self.tools(&ctx, editor.response.rect);
         self.ask_first();
         self.question(&ctx);
         self.schedule();

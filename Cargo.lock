@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "cnc-gen"
-version = "0.3.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "eframe",
@@ -703,6 +703,8 @@ dependencies = [
  "serde",
  "serde_json",
  "spade",
+ "tempfile",
+ "ttf-parser",
 ]
 
 [[package]]

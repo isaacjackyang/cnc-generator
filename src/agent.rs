@@ -1,6 +1,8 @@
 //! Interfaces for AI agents and scripts: parameter files, a report as JSON, and an MCP server over stdio.
 
-use crate::export::{What, export};
+use crate::export::What;
+#[cfg(test)]
+use crate::export::export;
 use crate::machine::{Machine, Spec};
 use crate::model::{Model, TOLERANCE};
 use crate::params::*;
@@ -46,7 +48,7 @@ pub fn read_spec(path: &Path) -> Result<Spec, String> {
 
 pub fn write_spec(s: &Spec, p: &Path) -> Result<(), String> {
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    std::fs::write(p, text + "\n").map_err(|e| format!("{}: {e}", p.display()))
+    crate::delivery::save(p, (text + "\n").as_bytes())
 }
 
 pub fn schema_of<T: JsonSchema>() -> Value {
@@ -121,7 +123,7 @@ pub fn report(m: &Machine) -> Value {
     let more = json!({
         "checks": m.checks().iter().map(|c| json!({ "name": c.name, "value": c.value, "limit": c.limit, "ok": c.ok })).collect::<Vec<_>>(),
         "failure_ranking": m.failures().iter().map(|w| json!({ "place": w.name, "failure": w.mode, "safety": r(w.safety.min(1e4)), "wanted_safety": w.wanted, "detail": w.detail, "ok": w.ok() })).collect::<Vec<_>>(),
-        "recommended_load": m.capacity().iter().map(|c| json!({ "place": c.name, "meaning": c.hint, "now_kg": c.now.map(r), "recommended_kg": c.advised.map(r), "largest_kg": r(c.most), "limited_by": c.limit, "note": c.note, "ok": c.ok() })).collect::<Vec<_>>(),
+        "recommended_load": m.capacity().iter().map(|c| json!({ "place": c.name, "meaning": c.hint, "now_kg": c.now.map(r), "recommended_kg": c.advised.map(r), "largest_kg": r(c.most), "no_load_failed": c.no_load_failed, "limited_by": c.limit, "note": c.note, "ok": c.ok() })).collect::<Vec<_>>(),
         "mass_kg_without_load": r(m.mass()),
         "warnings": m.warnings(),
         "notes": m.notes(),
@@ -298,7 +300,13 @@ fn axis_report(m: &Model) -> Value {
         })
     });
     let mut out = json!({
+        "engineering": crate::engineering::report(m),
+        "machining": &m.spec.machining,
         "guide": {
+            "sbr_support_mm": (m.spec.guide.active_mount()==Some(ShaftMount::Supported)).then(||{
+                let s=m.spec.guide.sbr_support();
+                json!({"width":s.b,"hole_spacing":s.c,"hole_pitch":s.pitch})
+            }),
             "low_load": m.spec.low_load(),
             "split": m.spec.split_guide(),
             "count": m.spec.guide_count(),
@@ -384,31 +392,69 @@ fn axis_report(m: &Model) -> Value {
         },
     });
     let s = &m.spec;
-    let shoulder = |kind: DatumKind, side: DatumSide, count: u32, height: f64, pins: u32| {
+    let shoulder = |kind: DatumKind, side: DatumSide, count: u32, height: f64| {
         let direction = match (s.low_load(), side) {
             (true, DatumSide::Inward) => "toward_screw",
             (true, DatumSide::Outward) => "away_from_screw",
             (false, DatumSide::Inward) => "inward",
             (false, DatumSide::Outward) => "outward",
         };
-        let mut datum = json!({"kind": kind, "side": side, "count": count, "direction": direction, "height_mm": height});
-        if kind == DatumKind::Pin {
-            datum["pin_count"] = json!(pins);
-            datum["pin_diameter_mm"] = json!(crate::layout::DATUM_PIN_DIAMETER);
+        json!({"kind": kind, "side": side, "count": count, "direction": direction, "height_mm": height})
+    };
+    let rib = |datum: &mut Value, width: f64, mode: RibMode, resolved: Option<crate::layout::RibDims>| {
+        datum["shoulder_width_mm"] = json!(width);
+        datum["rib_mode"] = json!(mode);
+        if let Some(k) = resolved {
+            datum["rib_length_mm"] = r(k.length);
+            datum["rib_offset_mm"] = r(0.5 * (k.tail - k.motor));
+            datum["rib_tail_mm"] = r(k.tail);
+            datum["rib_motor_mm"] = r(k.motor);
         }
-        datum
+    };
+    let pins = |datum: &mut Value, diameter: f64, depth: f64, clearance: f64, projection: f64, input: [f64; 2], offsets: &[[f64; 2]]| {
+        datum["pin_count"] = json!(2 * offsets.len());
+        datum["pin_diameter_mm"] = json!(diameter);
+        datum["pin_depth_mm"] = json!(depth);
+        datum["pin_clearance_mm"] = json!(clearance);
+        datum["pin_hole_depth_mm"] = r(depth + clearance);
+        datum["pin_length_mm"] = r(depth + projection);
+        datum["pin_tail_input_mm"] = json!(input[0]);
+        datum["pin_motor_input_mm"] = json!(input[1]);
+        // Each pair is [tail, motor], in final left-to-right rail order or tail-to-motor block order.
+        datum["pin_offsets_mm"] = Value::Array(offsets.iter().map(|pair| list(pair)).collect());
     };
     // Keep the seating planes in size_mm.base[2] and carriage[2], and report the stock separately.
     let [base_stock, carriage_stock] = crate::book::plate_thicknesses(s, d);
     let rise = s.rail_shoulder_height();
     if rise > 0.0 {
-        out["guide"]["rail_shoulder"] = shoulder(s.base.shoulder_kind, s.base.shoulder_side, s.guide_count(), rise, 2 * s.guide_count());
+        let b = &s.base;
+        let mut rail = shoulder(b.shoulder_kind, b.shoulder_side, s.guide_count(), rise);
+        match b.shoulder_kind {
+            DatumKind::Rib => {
+                rib(&mut rail, b.shoulder_width, b.rib.mode, d.rail_rib);
+                if s.guide.kind == GuideKind::Rail {
+                    rail["shoulder_land_mm"] = json!(b.shoulder_land);
+                    rail["shoulder_clearance_mm"] = json!(b.shoulder_clearance);
+                    if let Some(height) = crate::book::rail_relief_height(s) {
+                        rail["relief_height_mm"] = r(height);
+                    }
+                }
+            }
+            DatumKind::Pin => pins(&mut rail, b.pin_diameter, b.pin_depth, b.pin_clearance, rise, [b.pin_tail, b.pin_motor], &d.rail_pin_offsets),
+        }
+        out["guide"]["rail_shoulder"] = rail;
         out["size_mm"]["base_total_height"] = r(base_stock);
     }
     let contact = s.block_shoulder_height();
     if contact > 0.0 {
-        let mut block = shoulder(s.carriage.shoulder_kind, s.carriage.shoulder_side, 1, contact, 2 * s.guide.blocks);
+        let plate = &s.carriage;
+        let mut block = shoulder(plate.shoulder_kind, plate.shoulder_side, 1, contact);
+        match plate.shoulder_kind {
+            DatumKind::Rib => rib(&mut block, plate.shoulder_width, plate.rib.mode, d.block_rib),
+            DatumKind::Pin => pins(&mut block, plate.pin_diameter, plate.pin_depth, plate.pin_clearance, d.block_datum_drop, [plate.pin_tail, plate.pin_motor], &d.block_pin_offsets),
+        }
         block["datum_rail"] = json!(s.block_datum_rail());
+        block["contact_side"] = json!(s.block_datum_rail().contact_side(plate.shoulder_side));
         block["blocks"] = json!(s.guide.blocks);
         block["drop_mm"] = r(d.block_datum_drop);
         block["spacer_height_mm"] = r((d.block_datum_drop - contact).max(0.0));
@@ -489,8 +535,11 @@ struct RenderArgs<S> {
 #[serde(deny_unknown_fields)]
 struct ExportArgs<S> {
     spec: S,
-    /// Folder for the files; `~` stands for the home folder. Files of the same names are replaced.
+    /// Existing folders receive a separate revision. ~ stands for the home folder.
     folder: String,
+    /// Require successful engineering checks and full travel scan before export.
+    #[serde(default)]
+    strict: bool,
     /// What to write; everything if it is missing.
     what: Option<Vec<What>>,
 }
@@ -502,6 +551,9 @@ Read size_mm.usable_travel (also size_mm.travel), mechanical_travel and cover_ex
 guide.kind rail/shaft (for SBR use the plate_sbr_screw example or set base.kind plate, guide.kind shaft, guide.shaft_mount supported, guide.shaft_diameter 16/20/25/30), \
 guide.low_load true for one guide beside one screw (example plate_single_screw, guide.spacing is then the center distance to the screw, 0 automatic). Belts use two guides. \
 With guide.low_load true, use guide.split true (example plate_split_screw) to place the guide and screw on opposite sides for a narrower automatic base and carriage. \
+For linear rails and SBR set base.rail_shoulder (plate only) and carriage.block_shoulder independently. Each has shoulder_kind rib/pin, shoulder_side inward/outward and shoulder_height (default 2 mm). carriage.datum_rail selects left (-Y) or right (+Y) viewed from +X toward -X. Single rails use the only row. \
+For ribs set shoulder_width and rib.mode auto, length (rib.length and rib.offset, positive toward the motor) or ends (rib.tail and rib.motor setbacks from the plate ends). Linear rails also use base.shoulder_land and base.shoulder_clearance for relief under the blocks. \
+For pins set pin_diameter, pin_depth, pin_clearance (extra bore depth), pin_tail and pin_motor (0 automatic, otherwise distance to the pin center from each end of the base plate or each selected block). Read guide.rail_shoulder and guide.block_shoulder for resolved dimensions. Each pin_offsets_mm pair is [tail, motor], in left-to-right rail order or tail-to-motor block order. \
 drive.kind screw/belt/rack. drive.screw selects a ball screw (sfu…/sfb…), a trapezoidal screw (t8…/tr…) or a square screw (sq…, sizes after IS 4694, nut made to order). \
 For rack and pinion (example: {\"drive\":{\"kind\":\"rack\",\"rack\":\"srfd2\",\"rack_teeth\":\"helical\"}}) drive.rack srfk1/srfd1_5/srfd2/srfd2_5/srfd3 gives the module, \
 drive.rack_teeth straight/helical/herringbone, drive.helix 8 to 30 degrees (0 = 15), drive.pinion_teeth (0 automatic) and drive.pinion_hard. Only straight racks and helical ones of srfd2 and srfd3 with 15 degrees are in stock; \
@@ -596,7 +648,8 @@ fn work<S: DeserializeOwned>(what: &str, a: Value, of: fn(S) -> Spec) -> ToolRes
         _ => {
             let a: ExportArgs<S> = args(a)?;
             let m = build(a.spec)?;
-            let files = export(&m, &agent_path(&a.folder), &a.what.unwrap_or(What::ALL.into()))?;
+            let scan = if a.strict { Some(crate::sweep::scan(&m,Default::default(), |_| true)?) } else { None };
+            let files = crate::delivery::publish(&m, &agent_path(&a.folder), &a.what.unwrap_or(What::ALL.into()), scan.as_ref())?;
             Ok(vec![text(&json!({ "files": files.iter().map(|f| absolute(f)).collect::<Vec<_>>(), "report": report(&m) }))])
         }
     }

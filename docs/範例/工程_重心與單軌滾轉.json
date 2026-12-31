@@ -1,0 +1,8 @@
+{
+  "travel": 120,
+  "guide": { "kind": "rail", "rail": "mgn12h", "low_load": true, "split": true, "blocks": 2 },
+  "load": {
+    "mass": 1.0,
+    "engineering": { "center_mm": [8.0, 5.0, 30.0], "roll_limit_nm": 3.0 }
+  }
+}

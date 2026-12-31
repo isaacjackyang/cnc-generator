@@ -34,6 +34,9 @@ pub struct Calc {
     pub force_inertia: f64,
     pub force_friction: f64,
     pub force_weight: f64,
+    /// Drag from installed covers and longitudinal working force [N].
+    pub force_cover: f64,
+    pub force_work: f64,
     pub force: f64,
     /// Mass on a second axis that this motor moves as well [kg], and what the motor has to push for both axes: all of it, and its share for
     /// the acceleration [N].
@@ -109,6 +112,7 @@ pub struct Calc {
     pub screw_stretch: f64,
     pub screw_twist: f64,
     pub screw_stiffness: f64,
+    pub engineering: crate::engineering::Results,
     pub warnings: Vec<String>,
 }
 
@@ -250,12 +254,15 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
     let blocks = s.block_count() as f64;
     c.force_friction = if vertical { 0.0 } else { FRICTION * mass * G } + SEAL * blocks;
     c.force_weight = if vertical { mass * G } else { 0.0 };
-    c.force = c.force_inertia + c.force_friction + c.force_weight + s.load.force;
+    c.force_cover = crate::engineering::cover_drag(s).iter().sum();
+    // Both fields can describe the same cutting load. Do not count it twice.
+    c.force_work = s.load.force.max(s.cutting.x.abs());
+    c.force = c.force_inertia + c.force_friction + c.force_weight + c.force_work + c.force_cover;
     (c.motor_force, c.motor_inertia_force) = (c.force, c.force_inertia);
     if let Some(t) = twin {
         c.twin_mass = t.mass;
         c.motor_inertia_force += t.mass * a;
-        c.motor_force += t.mass * a + FRICTION * t.mass * G + SEAL * blocks;
+        c.motor_force += t.mass * a + FRICTION * t.mass * G + SEAL * blocks + c.force_cover;
     }
     c.efficiency = twin.map_or(1.0, |t| t.efficiency) * screw_model.as_ref().map_or(0.95, |k| k.efficiency) * if s.motor.coupling == Coupling::Direct { 1.0 } else { 0.95 };
     // way of the carriage per radian of the motor [m]
@@ -395,8 +402,18 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
             ));
         }
     }
-    let pressing = if vertical { 0.0 } else { mass * G } + s.load.force;
-    c.block_load = SHOCK * (pressing / blocks + c.rack_tilt);
+    // Screw compliance is needed for the positioning budget in evaluate().
+    if let Some(k) = &screw_model {
+        let per_newton = d.free_length / (E_STEEL * PI / 4.0 * k.root.powi(2));
+        let twist = k.lead * k.lead / (TAU * TAU * k.efficiency) * d.free_length / (G_STEEL * PI / 32.0 * k.root.powi(4));
+        (c.screw_stretch, c.screw_twist) = (c.force * per_newton, c.force * twist);
+        c.screw_stiffness = 1e-3 / (per_newton + twist);
+    }
+    c.engineering = crate::engineering::evaluate(s, d, &c);
+    for check in c.engineering.checks().into_iter().filter(|k| !k.ok) {
+        warn(format!("{} {}，容許 {}", check.name, check.value, check.limit));
+    }
+    c.block_load = c.engineering.blocks.iter().map(|b| b.equivalent_n).fold(0.0, f64::max);
     if c.block_load > 0.0 {
         c.block_life = 50.0 * (1e3 * rating(s) / c.block_load).powi(3);
         if c.block_life < LIFE {
@@ -405,7 +422,8 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
     }
     if s.guide.active_mount() == Some(ShaftMount::Ends) {
         let i = PI / 64.0 * s.guide.shaft_diameter.powi(4);
-        c.deflection = pressing / s.guide_count() as f64 * d.free_length.powi(3) / (48.0 * E_STEEL * i);
+        let worst_rail = c.engineering.worst_rail(s);
+        c.deflection = worst_rail * d.free_length.powi(3) / (48.0 * E_STEEL * i);
         if c.deflection > BENDING {
             warn(format!("光軸在行程中央下垂約 {} mm，請加粗光軸、縮短行程，或改用 SBR 導軌或線性滑軌", plain(c.deflection, 2)));
         }
@@ -428,14 +446,7 @@ pub fn calc(s: &AxisSpec, l: &Layout, twin: Option<&Twin>) -> Calc {
         parts.push((c.offset_pull * 1e-3 * parts::pulley_radii(&belt(m.belt), d.offset_teeth[0].max(1))[0] * per_torque, "偏置皮帶拉力"));
     }
     (c.thrust_drive, c.thrust_part) = parts.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default();
-    c.thrust_free = (c.thrust_motor.min(c.thrust_drive) - c.force_friction - c.force_weight).max(0.0);
-    if let Some(k) = &screw_model {
-        // one end holds the screw along its axis; the torque comes from the other force and the lead
-        let per_newton = d.free_length / (E_STEEL * PI / 4.0 * k.root.powi(2));
-        let twist = k.lead * k.lead / (TAU * TAU * k.efficiency) * d.free_length / (G_STEEL * PI / 32.0 * k.root.powi(4));
-        (c.screw_stretch, c.screw_twist) = (c.force * per_newton, c.force * twist);
-        c.screw_stiffness = 1e-3 / (per_newton + twist);
-    }
+    c.thrust_free = (c.thrust_motor.min(c.thrust_drive) - c.force_friction - c.force_weight - c.force_cover).max(0.0);
     if vertical && !holding(s, &m).1 {
         warn("垂直安裝而且傳動不會自鎖：斷電時滑台會掉下來，馬達要有煞車".into());
     }

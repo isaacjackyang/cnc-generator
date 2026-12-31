@@ -105,6 +105,9 @@ pub struct Bearing {
     pub lever: [f64; 3],
     /// Moments about the travel, about the direction across the guides, and about the direction away from the base [N·m].
     pub moment: [f64; 3],
+    /// Maximum absolute roll over the evaluated assembly positions [N·m].
+    /// This need not occur at the position with the greatest direct load.
+    pub peak_roll_nm: f64,
     /// Straight share, share of the moments, and the largest load on one block with the factor for shocks [N].
     pub direct: f64,
     pub tilting: f64,
@@ -114,6 +117,29 @@ pub struct Bearing {
 }
 
 impl Bearing {
+    pub(crate) fn worst(self, other: Self) -> Self {
+        let peak_roll_nm = self.peak_roll_nm.max(other.peak_roll_nm);
+        let mut b = if other.load > self.load { other } else { self };
+        b.peak_roll_nm = peak_roll_nm;
+        b
+    }
+
+    pub(crate) fn roll_check(&self, name: &str, s: &AxisSpec) -> Option<Check> {
+        let limit = s.load.engineering.roll_limit_nm;
+        if !s.low_load() || limit == 0.0 { return None; }
+        let roll = SHOCK * self.peak_roll_nm / s.block_count() as f64;
+        Some(Check {
+            name: format!("{name} 軸整機偏載每顆滑塊滾轉力矩"),
+            value: format!("{} N·m", plain(roll, 5)),
+            limit: format!("≤ {} N·m", plain(limit, 5)),
+            margin: limit / roll.max(1e-12), ok: roll <= limit,
+        })
+    }
+
+    pub(crate) fn roll_warning(&self, name: &str, s: &AxisSpec) -> Option<String> {
+        self.roll_check(name, s).filter(|c| !c.ok).map(|c| format!("{} {} 超過容許值 {}", c.name, c.value, c.limit))
+    }
+
     pub(crate) fn life_check(&self, name: &str, s: &AxisSpec) -> Check {
         let scope = if s.low_load() { "未計滾轉" } else { "含偏心" };
         Check { name: format!("{name} 軸滑塊壽命（{scope}）"), value: km(self.life), limit: format!("≥ {LIFE:.0} km"), margin: self.life.min(1e9) / LIFE, ok: self.life >= LIFE }
@@ -175,11 +201,12 @@ pub(crate) fn bearing(s: &AxisSpec, d: &Dims, at: &Frame, guide: V3, mass: f64, 
     let roll = if s.low_load() { 0.0 } else { m.x.abs() / (s.guide.blocks as f64 * d.spacing) };
     let along = arm(s.guide.blocks, s.guide_count(), d);
     // the push of a rack beside the middle
-    let push = crate::calc::rack_tilt(s, d, mass * (1e-3 * s.load.acceleration + crate::calc::FRICTION * G) + s.load.force);
+    let drag = crate::engineering::cover_drag(s).iter().sum::<f64>();
+    let push = crate::calc::rack_tilt(s, d, mass * (1e-3 * s.load.acceleration + crate::calc::FRICTION * G) + s.load.force + drag);
     let tilting = roll + (m.y.abs() + m.z.abs()) / along + push;
     let load = SHOCK * (direct + tilting);
     let life = if load > 0.0 { 50.0 * (1e3 * rating(s) / load).powi(3) } else { f64::INFINITY };
-    Bearing { mass, lever: [l.x, l.y, l.z], moment: [m.x, m.y, m.z].map(|v| 1e-3 * v), direct, tilting, load, life }
+    Bearing { mass, lever: [l.x, l.y, l.z], moment: [m.x, m.y, m.z].map(|v| 1e-3 * v), peak_roll_nm: 1e-3 * m.x.abs(), direct, tilting, load, life }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,9 +222,7 @@ pub(crate) fn loads(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: 
     let mut out = all.next().unwrap_or_default();
     for l in all {
         for (a, b) in out.bearings.iter_mut().zip(l.bearings) {
-            if b.load > a.load {
-                *a = b;
-            }
+            *a = std::mem::take(a).worst(b);
         }
     }
     out
@@ -250,9 +275,7 @@ fn loads_of(s: &TableSpec, parts: &[Part], items: &[Item], first_joint: usize, d
             if mass > l.carried {
                 (l.carried, l.share) = (mass, mass / total);
             }
-            if worst.as_ref().is_none_or(|w| b.load > w.load) {
-                worst = Some(b);
-            }
+            worst = Some(match worst { Some(w) => w.worst(b), None => b });
         }
     }
     let mut y = bearing(&s.y, own, &d.upper, d.upper.point(v3(0.0, 0.0, 0.5 * own.carriage_z)), l.upper_moving, {
@@ -290,6 +313,7 @@ pub fn table_checks(t: &Table) -> Vec<Check> {
     let mut all = Vec::new();
     for ((name, s), b) in [("X", &t.spec.x), ("Y", &t.spec.y)].into_iter().zip(&t.loads.bearings) {
         all.push(b.life_check(name, s));
+        all.extend(b.roll_check(name, s));
     }
     let v = t.loads.bending;
     let what = if t.dims.legs > 0.0 { "橫樑下垂" } else { "Y 軸懸臂下垂" };
@@ -320,6 +344,7 @@ pub fn table_warnings(t: &Table) -> Vec<String> {
     let mut out = Vec::new();
     for ((name, s), b) in [("X", &t.spec.x), ("Y", &t.spec.y)].into_iter().zip(&t.loads.bearings) {
         out.extend(b.life_warning(name, s));
+        out.extend(b.roll_warning(name, s));
     }
     if t.loads.bending > BENDING {
         let how = if t.spec.y_pose == Pose::Flat && t.loads.section_other > 1.5 * t.loads.section { "把 Y 軸改成立著" } else { "加高底座" };

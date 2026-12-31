@@ -1,0 +1,16 @@
+{
+  "travel": 120,
+  "guide": { "kind": "shaft", "shaft_mount": "supported", "shaft_diameter": 16 },
+  "base": {
+    "kind": "plate", "rail_shoulder": true,
+    "shoulder_kind": "pin", "shoulder_side": "inward",
+    "pin_diameter": 5, "pin_depth": 7, "pin_clearance": 0.3,
+    "pin_tail": 20, "pin_motor": 25
+  },
+  "carriage": {
+    "block_shoulder": true, "datum_rail": "left",
+    "shoulder_kind": "pin", "shoulder_side": "inward",
+    "pin_diameter": 4, "pin_depth": 6, "pin_clearance": 0.75,
+    "pin_tail": 6, "pin_motor": 7
+  }
+}

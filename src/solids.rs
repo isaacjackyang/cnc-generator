@@ -306,6 +306,107 @@ pub fn plate(outline: &Path, holes: &[Path], z: [f64; 2], tol: f64) -> Result<So
     finished(s)
 }
 
+/// Integral ribs running along X. Each open YZ profile goes from low Y to high Y
+/// on the seating plane. A rib may terminate inside the plate or flush with an end.
+pub(crate) fn ribbed_plate(outline: &Path, z: [f64; 2], top: bool, x: [f64; 2], profiles: &[Vec<V3>], tol: f64) -> Result<Solid, String> {
+    let mut s = Solid::default();
+    let rims = walls(&mut s, outline, z, true, tol);
+    let seat = usize::from(top);
+    // A flush rib shares an edge with the end wall. Split only the edge on the
+    // seat, keeping one continuous wall for the end-plate mounting holes.
+    let mut flush = false;
+    for (i, seg) in outline.0.iter().enumerate() {
+        if let Seg::Line { a, b } = *seg {
+            if (a.x - b.x).abs() < 1e-8 && x.iter().any(|v| (a.x - v).abs() < 1e-8) {
+                let mut ys = vec![a.y, b.y];
+                for p in profiles {
+                    ys.extend([p[0].x, p[p.len() - 1].x]);
+                }
+                ys.sort_by(f64::total_cmp);
+                ys.dedup_by(|a, b| (*a - *b).abs() < 1e-8);
+                if a.y > b.y { ys.reverse(); }
+                if (ys[0] - a.y).abs() > 1e-8 || (ys[ys.len()-1] - b.y).abs() > 1e-8 {
+                    return Err("凸邊超出滑台端部直邊，請增加退縮量或滑台寬度".into());
+                }
+                let id = rims[seat][i].0;
+                let last = s.edges[id].v1;
+                let mut edges = vec![(id, true)];
+                let mut prev = id;
+                for &y in &ys[1..ys.len() - 1] {
+                    let point = v3(a.x, y, z[seat]);
+                    let v = s.vertex(point);
+                    s.edges[prev].v1 = v;
+                    s.edges[prev].poly[1] = point;
+                    prev = s.line(v, last);
+                    edges.push((prev, true));
+                }
+                let face = &mut s.faces[i];
+                let rim = &mut face.loops[0];
+                let pos = rim.iter().position(|e| e.0 == id).unwrap();
+                if !rim[pos].1 { edges = flipped(edges); }
+                rim.splice(pos..=pos, edges);
+                face.mesh = FaceMesh::Planar;
+                flush = true;
+            }
+        }
+    }
+    flat(&mut s, z[1 - seat], !top, vec![rims[1 - seat].clone()]);
+
+    // Reuse lines along adjoining faces, including the split perimeter above.
+    fn panel(s: &mut Solid, ids: &[usize], normal: V3) {
+        let mut rim = Vec::new();
+        for i in 0..ids.len() {
+            let (a, b) = (ids[i], ids[(i + 1) % ids.len()]);
+            let edge = s.edges.iter().position(|e| (e.v0 == a && e.v1 == b) || (e.v0 == b && e.v1 == a))
+                .unwrap_or_else(|| s.line(a, b));
+            rim.push((edge, s.edges[edge].v0 == a));
+        }
+        let xdir = if normal.x.abs() > 0.5 { V3::Y } else { V3::X };
+        s.face(Surface::Plane { origin: s.vertices[ids[0]], normal, xdir }, true, vec![rim], FaceMesh::Planar);
+    }
+    for profile in profiles {
+        let ends = x.map(|at| {
+            profile.iter().map(|p| {
+                let v = v3(at, p.x, p.y);
+                s.vertices.iter().position(|q| (*q - v).norm() < 1e-8).unwrap_or_else(|| s.vertex(v))
+            }).collect::<Vec<_>>()
+        });
+        panel(&mut s, &ends[0], -V3::X);
+        panel(&mut s, &ends[1], V3::X);
+        for i in 1..profile.len() {
+            let (a, b) = (&ends[0], &ends[1]);
+            let delta = s.vertices[a[i]] - s.vertices[a[i - 1]];
+            let normal = V3::X.cross(delta).normalized() * if top { 1.0 } else { -1.0 };
+            panel(&mut s, &[a[i-1], a[i], b[i], b[i-1]], normal);
+        }
+    }
+    // The remaining open edges bound the horizontal seat. An inset rib leaves
+    // an inner loop. Ribs spanning the full length split it into separate faces.
+    let mut uses = vec![0; s.edges.len()];
+    for f in &s.faces {
+        for &(edge, _) in f.loops.iter().flatten() { uses[edge] += 1; }
+    }
+    let mut open: Vec<_> = uses.iter().enumerate().filter_map(|(k, &n)| (n == 1).then_some(k)).collect();
+    let mut loops = Vec::new();
+    while !open.is_empty() {
+        let first = open.remove(0);
+        let mut rim = vec![(first, true)];
+        let mut v = s.edges[first].v1;
+        while v != s.edges[first].v0 {
+            let next = open.iter().position(|&k| s.edges[k].v0 == v || s.edges[k].v1 == v)
+                .ok_or("凸邊與安裝面的交界未封閉，請檢查兩端退縮量")?;
+            let k = open.remove(next);
+            let edge = &s.edges[k];
+            let forward = edge.v0 == v;
+            rim.push((k, forward));
+            v = if forward { edge.v1 } else { edge.v0 };
+        }
+        if flush { flat(&mut s, z[seat], top, vec![rim]); } else { loops.push(rim); }
+    }
+    if !flush { flat(&mut s, z[seat], top, loops); }
+    finished(s)
+}
+
 /// Solid of revolution around Z. `profile`: radii and heights of its edges, from the lower to the upper end face.
 pub fn revolve(profile: &[(f64, f64)], tol: f64) -> Result<Solid, String> {
     let mut s = Solid::default();
@@ -473,7 +574,7 @@ fn distance_to(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 }
 
 /// Smallest wall between two holes, and between a hole and the edge of the face it starts from [mm].
-const WALL: f64 = 0.6;
+pub(crate) const WALL: f64 = 0.6;
 
 /// Whether an outline lies inside of a plane face, with some room to all its edges.
 fn fits(s: &Solid, face: &Face, outline: &[V3]) -> bool {
@@ -537,6 +638,8 @@ pub struct Cut {
     pub through: bool,
     /// A precision locating bore, not a clearance or tapping drill.
     pub locating_pin: bool,
+    /// Nominal ISO metric thread diameter. The solid uses the tapping drill.
+    pub thread_mm: Option<f64>,
 }
 
 impl Cut {
@@ -582,8 +685,13 @@ pub struct Body {
     pub inner: Vec<Path>,
     /// Optional YZ end view of a plate profiled along X. The main view and drilling datum stay in XY.
     pub end_section: Option<Path>,
+    /// X limits of the raised features projected from the base section.
+    pub rib_x: Option<[f64; 2]>,
     /// Raised strip on the back of a plate, in drawing XY and projection below the seating plane.
     pub back_rib: Option<(Path, f64)>,
+    /// Drawing annotations and actual root undercuts, in machining coordinates.
+    pub machining_notes: Vec<String>,
+    pub reliefs: Vec<crate::machining::Relief>,
     /// Frame of the outline, whose Z is the direction of the thickness.
     pub frame: Frame,
     pub z: [f64; 2],
@@ -612,7 +720,8 @@ impl Body {
             return Err("零件的厚度或長度太小 (a part is too thin or too short)".into());
         }
         let solid = plate(&outline, &inner, z, tol)?.mapped(&frame);
-        Ok(Body { solid, outline, inner, end_section: None, back_rib: None, frame, z, cuts: Vec::new(), tol })
+        Ok(Body { solid, outline, inner, end_section: None, rib_x: None, back_rib: None,
+            machining_notes: Vec::new(), reliefs: Vec::new(), frame, z, cuts: Vec::new(), tol })
     }
 
     /// The hole that these steps give, or nothing if it does not fit. `through`: the last step goes to the other side.
@@ -635,16 +744,17 @@ impl Body {
             }
             all.last_mut()?.1[1] = depth;
             exit = Some(i);
-        } else if z > depth - WALL {
+        } else if z > depth - WALL + 1e-9 {
             return None;
         }
-        let cut = Cut { at, dir, steps: all, through, locating_pin: false };
+        let cut = Cut { at, dir, steps: all, through, locating_pin: false, thread_mm: None };
         self.cuts.iter().all(|c| cut.clear_of(c)).then_some((cut, entry, exit))
     }
 
     /// A finished solid that gets holes.
     pub fn of(solid: Solid, tol: f64) -> Body {
-        Body { solid, outline: Path(Vec::new()), inner: Vec::new(), end_section: None, back_rib: None, frame: across(V3::Z), z: [0.0; 2], cuts: Vec::new(), tol }
+        Body { solid, outline: Path(Vec::new()), inner: Vec::new(), end_section: None, rib_x: None, back_rib: None,
+            machining_notes: Vec::new(), reliefs: Vec::new(), frame: across(V3::Z), z: [0.0; 2], cuts: Vec::new(), tol }
     }
 
     /// The next face that looks away from a point, and how far it is. A slanted face counts only if there is no other one, and with

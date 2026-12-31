@@ -45,6 +45,81 @@ choices! {
         Outward = "靠外",
     }
 }
+
+choices! {
+    /// How the length of an integral locating rib is specified.
+    RibMode {
+        Auto = "自動",
+        Length = "指定長度",
+        Ends = "兩端退縮",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RibSpan {
+    pub mode: RibMode,
+    /// Length along travel in length mode [mm].
+    pub length: f64,
+    /// Center shift towards the motor in length mode [mm].
+    pub offset: f64,
+    /// Setback from the tail end of the plate in ends mode [mm].
+    pub tail: f64,
+    /// Setback from the motor end of the plate in ends mode [mm].
+    pub motor: f64,
+}
+
+impl Default for RibSpan {
+    fn default() -> Self {
+        Self { mode: RibMode::Auto, length: 80.0, offset: 0.0, tail: 0.0, motor: 0.0 }
+    }
+}
+
+impl DatumKind {
+    pub(crate) fn width(self, shoulder_width: f64, pin_diameter: f64) -> f64 {
+        match self {
+            Self::Rib => shoulder_width,
+            Self::Pin => pin_diameter,
+        }
+    }
+
+    fn check_sizes(self, plate: &str, width: f64, span: RibSpan, pin: [f64; 5], thickness: f64) -> Result<(), String> {
+        let name = if plate == "base" { "底板" } else { "滑台板" };
+        let check = |label: &str, key: &str, v: f64, range: std::ops::RangeInclusive<f64>| {
+            within(&format!("{name}{label}"), &format!("{plate}.{key}"), v, &range)
+        };
+        match self {
+            Self::Rib => {
+                check("凸邊寬度", "shoulder_width", width, limits::SHOULDER_WIDTH)?;
+                match span.mode {
+                    RibMode::Auto => Ok(()),
+                    RibMode::Length => {
+                        check("凸邊長度", "rib.length", span.length, limits::RIB_LENGTH)?;
+                        check("凸邊偏移", "rib.offset", span.offset, limits::RIB_OFFSET)
+                    }
+                    RibMode::Ends => {
+                        check("凸邊尾端退縮", "rib.tail", span.tail, limits::RIB_END)?;
+                        check("凸邊馬達端退縮", "rib.motor", span.motor, limits::RIB_END)
+                    }
+                }
+            }
+            Self::Pin => {
+                let [diameter, depth, gap, tail, motor] = pin;
+                check(" PIN 直徑", "pin_diameter", diameter, limits::PIN_DIAMETER)?;
+                check(" PIN 埋入深度", "pin_depth", depth, limits::PIN_DEPTH)?;
+                check(" PIN 孔底間隙", "pin_clearance", gap, limits::PIN_CLEARANCE)?;
+                if tail != 0.0 { check("尾端 PIN 位置", "pin_tail", tail, limits::PIN_OFFSET)?; }
+                if motor != 0.0 { check("馬達端 PIN 位置", "pin_motor", motor, limits::PIN_OFFSET)?; }
+                let wall = crate::solids::WALL;
+                let required = depth + gap + wall;
+                if required > thickness + 1e-9 {
+                    return Err(format!("{name} PIN 埋入 {depth} mm，孔底需留 {gap} mm 間隙及 {wall} mm 肉厚，板厚至少要 {} mm，請縮短埋入深度或增加板厚（{plate}.pin_depth、{plate}.pin_clearance）", crate::geom::plain(required, 4)));
+                }
+                Ok(())
+            }
+        }
+    }
+}
 choices! {
     /// Aluminium profiles. `s…` have the slots that are usual in Europe, `j…` those of Japanese frames (NIC and alike); the nuts of both do
     /// not fit each other. The number is the grid in mm.
@@ -507,6 +582,35 @@ choices! {
     }
 }
 choices! {
+    /// Reference row seen from the +X end towards -X, independent of the motor end.
+    DatumRail {
+        /// Left row (-Y), formerly front.
+        #[serde(alias = "front")]
+        Left = "左側",
+        /// Right row (+Y), formerly back.
+        #[serde(alias = "back")]
+        Right = "右側",
+    }
+}
+
+impl DatumRail {
+    /// The same physical row expressed in the axis frame used by the rack and switches.
+    pub fn face(self) -> Face {
+        match self {
+            Self::Left => Face::Front,
+            Self::Right => Face::Back,
+        }
+    }
+
+    /// Side of the selected block touched by the rib or pins in the same end view.
+    pub fn contact_side(self, direction: DatumSide) -> Self {
+        match (self, direction) {
+            (Self::Left, DatumSide::Inward) | (Self::Right, DatumSide::Outward) => Self::Right,
+            _ => Self::Left,
+        }
+    }
+}
+choices! {
     /// How the motor drives the screw or the belt pulley.
     Coupling {
         /// In line, with a coupling (screw), or with the pulley on the motor shaft (belt).
@@ -662,6 +766,8 @@ pub struct AxisSpec {
     /// A pair of way covers between the carriage and the end plates.
     pub cover: Cover,
     pub carriage: Carriage,
+    #[serde(skip_serializing_if = "crate::machining::Machining::is_default")]
+    pub machining: crate::machining::Machining,
     pub load: Load,
     /// Material of the end plates, motor plate, brackets and other small plates.
     pub plates: Stock,
@@ -1284,6 +1390,23 @@ pub struct Base {
     pub shoulder_side: DatumSide,
     /// Projection of the rib or pins above the rail seating plane [mm].
     pub shoulder_height: f64,
+    /// Width of each integral rail shoulder across the plate [mm].
+    pub shoulder_width: f64,
+    pub rib: RibSpan,
+    /// Width of the full-height locating land when relieved for a low block [mm].
+    pub shoulder_land: f64,
+    /// Gap under the sliding block beyond the locating land [mm].
+    pub shoulder_clearance: f64,
+    /// Diameter of the pins locating the rail feet [mm].
+    pub pin_diameter: f64,
+    /// Length of each locating pin inside the base, excluding bore clearance [mm].
+    pub pin_depth: f64,
+    /// Pin center from the tail edge of the base [mm], 0 = automatic.
+    pub pin_tail: f64,
+    /// Pin center from the motor edge of the base [mm], 0 = automatic.
+    pub pin_motor: f64,
+    /// Extra blind-hole depth beyond the seated pin [mm].
+    pub pin_clearance: f64,
     /// Plate: its material.
     pub material: Stock,
     /// Extrusion: type and grid of the profile.
@@ -1309,6 +1432,12 @@ pub struct Guide {
     pub shaft_mount: ShaftMount,
     /// 6, 8, 10, 12, 13, 16, 20, 25 or 30 mm; supported shafts: 16, 20, 25 or 30 mm.
     pub shaft_diameter: f64,
+    /// SBR mounting hole centers across the shaft [mm]. 0 uses the catalog.
+    pub sbr_hole_spacing: f64,
+    /// SBR mounting hole pitch along travel [mm]. 0 uses the catalog.
+    pub sbr_hole_pitch: f64,
+    /// Overall width of the SBR mounting foot [mm]. 0 uses the catalog.
+    pub sbr_width: f64,
     /// Guide center distance [mm]. With one guide, measured from its center to the screw. 0 = automatic.
     pub spacing: f64,
     /// Bearing blocks on every rail or shaft, 1 to 8, evenly spaced. The carriage and the base become longer with their number.
@@ -1771,8 +1900,21 @@ pub struct Carriage {
     pub shoulder_side: DatumSide,
     /// Effective projection below the top of the block, excluding spacers [mm].
     pub shoulder_height: f64,
-    /// Reference row in the assembled axis. A single guide is always the reference.
-    pub datum_rail: Face,
+    /// Width of the integral shoulder under the carriage [mm].
+    pub shoulder_width: f64,
+    pub rib: RibSpan,
+    /// Diameter of the pins locating the reference row of blocks [mm].
+    pub pin_diameter: f64,
+    /// Length of each locating pin inside the carriage, excluding bore clearance [mm].
+    pub pin_depth: f64,
+    /// Pin center from each block's tail edge [mm], 0 = automatic.
+    pub pin_tail: f64,
+    /// Pin center from each block's motor edge [mm], 0 = automatic.
+    pub pin_motor: f64,
+    /// Extra blind-hole depth beyond the seated pin [mm].
+    pub pin_clearance: f64,
+    /// Reference row seen from +X towards -X. A single guide is always the reference.
+    pub datum_rail: DatumRail,
 }
 
 impl Default for Carriage {
@@ -1780,7 +1922,8 @@ impl Default for Carriage {
         Self {
             length: 0.0, width: 0.0, thickness: 0.0, material: Stock::default(),
             block_shoulder: false, shoulder_kind: DatumKind::Rib, shoulder_side: DatumSide::Inward,
-            shoulder_height: 2.0, datum_rail: Face::Front,
+            shoulder_height: 2.0, shoulder_width: 3.0, pin_diameter: 4.0, pin_depth: 6.0, datum_rail: DatumRail::Left,
+            rib: RibSpan::default(), pin_tail: 0.0, pin_motor: 0.0, pin_clearance: 0.5,
         }
     }
 }
@@ -1797,6 +1940,9 @@ pub struct Load {
     /// Force against the movement, for example from cutting [N].
     pub force: f64,
     pub mounting: Mounting,
+    /// Load application points, guide moment rating, cover resistance and optional accuracy budget.
+    #[serde(skip_serializing_if = "crate::engineering::Inputs::is_default")]
+    pub engineering: crate::engineering::Inputs,
 }
 
 impl Default for AxisSpec {
@@ -1813,6 +1959,7 @@ impl Default for AxisSpec {
             stops: Stops::default(),
             cover: Cover::default(),
             carriage: Carriage::default(),
+            machining: crate::machining::Machining::default(),
             load: Load::default(),
             plates: Stock::A6061,
             cutting: Cutting::default(),
@@ -1825,6 +1972,9 @@ impl Default for Base {
         Base {
             kind: BaseKind::Plate, thickness: 12.0, width: 0.0, mounting_holes: true, rail_shoulder: false, shoulder_height: 2.0,
             shoulder_kind: DatumKind::Rib, shoulder_side: DatumSide::Inward,
+            shoulder_width: 3.0, pin_diameter: 4.0, pin_depth: 6.0,
+            rib: RibSpan::default(), shoulder_land: 0.3, shoulder_clearance: 0.2,
+            pin_tail: 0.0, pin_motor: 0.0, pin_clearance: 0.5,
             material: Stock::A6061, series: Series::S20, wide: 0, high: 1, count: 0,
         }
     }
@@ -1832,11 +1982,37 @@ impl Default for Base {
 
 impl Default for Guide {
     fn default() -> Self {
-        Guide { low_load: false, split: false, kind: GuideKind::Rail, rail: RailModel::Mgn12h, shaft_mount: ShaftMount::Ends, shaft_diameter: 12.0, spacing: 0.0, blocks: 2 }
+        Guide { low_load: false, split: false, kind: GuideKind::Rail, rail: RailModel::Mgn12h, shaft_mount: ShaftMount::Ends, shaft_diameter: 12.0,
+            sbr_hole_spacing: 0.0, sbr_hole_pitch: 0.0, sbr_width: 0.0, spacing: 0.0, blocks: 2 }
     }
 }
 
 impl Guide {
+    /// A supplier's supported shaft may have a different mounting pattern.
+    pub fn sbr_support(&self) -> crate::catalog::Support {
+        let mut p = crate::catalog::support(self.shaft_diameter);
+        if self.active_mount() == Some(ShaftMount::Supported) {
+            if self.sbr_hole_spacing != 0.0 { p.c = self.sbr_hole_spacing; }
+            if self.sbr_hole_pitch != 0.0 { p.pitch = self.sbr_hole_pitch; }
+            if self.sbr_width != 0.0 { p.b = self.sbr_width; }
+        }
+        p
+    }
+
+    fn check_sbr(&self) -> Result<(), String> {
+        if self.active_mount() != Some(ShaftMount::Supported) { return Ok(()); }
+        let p = self.sbr_support();
+        let margin = p.screw.head[0] + 2.0 * crate::solids::WALL;
+        within("SBR 支撐座寬", "guide.sbr_width", p.b, &limits::SBR_WIDTH)?;
+        within("SBR 縱向孔距", "guide.sbr_hole_pitch", p.pitch, &limits::SBR_PITCH)?;
+        let (lo, hi) = (p.neck[0] + margin, p.b - margin);
+        if !(lo..=hi).contains(&p.c) {
+            let needed = crate::geom::plain(p.c.max(lo) + margin, 3);
+            return Err(format!("SBR 橫向孔距 {} mm 放不下螺絲頭，孔距至少 {} mm，支撐座寬至少 {needed} mm（guide.sbr_hole_spacing、guide.sbr_width）", p.c, crate::geom::plain(lo, 3)));
+        }
+        Ok(())
+    }
+
     /// Profile rails ignore the saved shaft settings.
     pub fn active_mount(&self) -> Option<ShaftMount> {
         (self.kind == GuideKind::Shaft).then_some(self.shaft_mount)
@@ -2005,7 +2181,7 @@ impl AxisSpec {
 
 impl Default for Load {
     fn default() -> Self {
-        Load { mass: 3.0, speed: 50.0, acceleration: 500.0, force: 0.0, mounting: Mounting::Horizontal }
+        Load { mass: 3.0, speed: 50.0, acceleration: 500.0, force: 0.0, mounting: Mounting::Horizontal, engineering: Default::default() }
     }
 }
 
@@ -2065,10 +2241,22 @@ pub mod limits {
     pub const MARGIN: RangeInclusive<f64> = 5.0..=100.0;
     pub const THICKNESS: RangeInclusive<f64> = 10.0..=50.0;
     pub const SHOULDER_HEIGHT: RangeInclusive<f64> = 0.1..=7.0;
+    pub const SHOULDER_WIDTH: RangeInclusive<f64> = 0.5..=50.0;
+    pub const PIN_DIAMETER: RangeInclusive<f64> = 1.0..=25.0;
+    pub const PIN_DEPTH: RangeInclusive<f64> = 0.5..=50.0;
+    pub const RIB_LENGTH: RangeInclusive<f64> = 1.0..=20000.0;
+    pub const RIB_OFFSET: RangeInclusive<f64> = -10000.0..=10000.0;
+    pub const RIB_END: RangeInclusive<f64> = 0.0..=20000.0;
+    pub const PIN_OFFSET: RangeInclusive<f64> = 0.1..=10000.0;
+    pub const PIN_CLEARANCE: RangeInclusive<f64> = 0.0..=20.0;
+    pub const SHOULDER_LAND: RangeInclusive<f64> = 0.05..=0.5;
+    pub const SHOULDER_CLEARANCE: RangeInclusive<f64> = 0.0..=10.0;
     pub const WIDTH: RangeInclusive<f64> = 40.0..=600.0;
     pub const CELLS: RangeInclusive<u32> = 1..=4;
     pub const HIGH: RangeInclusive<u32> = 1..=2;
     pub const SPACING: RangeInclusive<f64> = 30.0..=500.0;
+    pub const SBR_WIDTH: RangeInclusive<f64> = 30.0..=120.0;
+    pub const SBR_PITCH: RangeInclusive<f64> = 20.0..=1000.0;
     pub const SINGLE_SPACING: RangeInclusive<f64> = 15.0..=250.0;
     /// Bearing blocks on every rail or shaft.
     pub const BLOCKS: RangeInclusive<u32> = 1..=8;
@@ -2173,9 +2361,9 @@ impl AxisSpec {
         if self.carriage.block_shoulder && self.supports_block_shoulder() { self.carriage.shoulder_height } else { 0.0 }
     }
 
-    pub fn block_datum_rail(&self) -> Face {
+    pub fn block_datum_rail(&self) -> DatumRail {
         if !self.low_load() { self.carriage.datum_rail }
-        else if self.motor.side == Side::Right { Face::Front } else { Face::Back }
+        else if self.motor.side == Side::Right { DatumRail::Left } else { DatumRail::Right }
     }
 
     /// Retain both inputs while an extrusion or an end-supported shaft is selected.
@@ -2199,6 +2387,8 @@ impl AxisSpec {
             TravelMode::Mechanical => within("機械行程", "travel", self.travel, &MECHANICAL_TRAVEL)?,
         }
         within("行程餘量", "margin", self.margin, &MARGIN)?;
+        self.machining.check(self)?;
+        self.guide.check_sbr()?;
         self.cutting.check()?;
         let c = self.cover;
         for i in 0..2 {
@@ -2265,10 +2455,19 @@ impl AxisSpec {
         }
         within("底板厚度", "base.thickness", self.base.thickness, &THICKNESS)?;
         if self.base.rail_shoulder && self.supports_rail_shoulder() {
-            within("承靠邊凸高", "base.shoulder_height", self.base.shoulder_height, &SHOULDER_HEIGHT)?;
+            let b = &self.base;
+            within("承靠邊凸高", "base.shoulder_height", b.shoulder_height, &SHOULDER_HEIGHT)?;
+            b.shoulder_kind.check_sizes("base", b.shoulder_width, b.rib, [b.pin_diameter, b.pin_depth, b.pin_clearance, b.pin_tail, b.pin_motor], b.thickness)?;
+            if b.shoulder_kind == DatumKind::Rib && self.guide.kind == GuideKind::Rail {
+                within("凸邊定位面寬", "base.shoulder_land", b.shoulder_land, &SHOULDER_LAND)?;
+                within("滑塊下方避讓間隙", "base.shoulder_clearance", b.shoulder_clearance, &SHOULDER_CLEARANCE)?;
+            }
         }
         if self.carriage.block_shoulder && self.supports_block_shoulder() {
-            within("滑塊有效凸高", "carriage.shoulder_height", self.carriage.shoulder_height, &SHOULDER_HEIGHT)?;
+            let c = &self.carriage;
+            within("滑塊有效凸高", "carriage.shoulder_height", c.shoulder_height, &SHOULDER_HEIGHT)?;
+            let thickness = if c.thickness == 0.0 { *CARRIAGE_THICKNESS.end() } else { c.thickness };
+            c.shoulder_kind.check_sizes("carriage", c.shoulder_width, c.rib, [c.pin_diameter, c.pin_depth, c.pin_clearance, c.pin_tail, c.pin_motor], thickness)?;
             if self.guide.kind == GuideKind::Rail {
                 let bevel = 0.025 * crate::catalog::rail(self.guide.rail).w;
                 if self.carriage.shoulder_height <= bevel {
@@ -2281,6 +2480,7 @@ impl AxisSpec {
         within("加速度", "load.acceleration", self.load.acceleration, &(1.0..=50000.0))?;
         within("負載重量", "load.mass", self.load.mass, &(0.0..=1000.0))?;
         within("外力", "load.force", self.load.force, &(0.0..=50000.0))?;
+        self.load.engineering.check(self)?;
         within("極限開關的觸發位置", "limits.overtravel", self.limits.overtravel, &OVERTRAVEL)?;
         within("每軌滑塊數", "guide.blocks", self.guide.blocks, &BLOCKS)?;
         within("鋁擠型支數", "base.count", self.base.count, &(0..=2))?;

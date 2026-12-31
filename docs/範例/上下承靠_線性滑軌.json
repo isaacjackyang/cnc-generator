@@ -6,7 +6,7 @@
     "shoulder_kind": "pin", "shoulder_side": "outward", "shoulder_height": 2
   },
   "carriage": {
-    "block_shoulder": true, "datum_rail": "back",
+    "block_shoulder": true, "datum_rail": "right",
     "shoulder_kind": "rib", "shoulder_side": "inward", "shoulder_height": 2
   },
   "limits": { "left": { "face": "back" }, "right": { "face": "back" } }

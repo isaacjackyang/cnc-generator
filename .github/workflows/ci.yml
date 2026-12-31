@@ -1,0 +1,51 @@
+name: CNC generator
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run geometry, export and interface tests
+        run: cargo test --locked --no-fail-fast -- --test-threads=3
+      - name: Build the two Windows executables
+        run: cargo build --locked --release
+      - name: Check all parameter files and a complete export
+        shell: pwsh
+        run: |
+          $cnc = '.\target\release\cnc-gen.exe'
+          foreach ($sample in Get-ChildItem 'docs/範例' -Filter '*.json') {
+            & $cnc calculate $sample.FullName > $null
+            if ($LASTEXITCODE -ne 0) { throw $sample.Name }
+          }
+          & $cnc export 'docs/範例/加工_清角槽與孔陣.json' --strict -o target/check
+          if ($LASTEXITCODE -ne 0) { throw 'Formal export failed' }
+          $review = Get-Content -Raw -Encoding utf8 'target/check/出圖清單.json' | ConvertFrom-Json
+          if ($review.review -ne 'checked' -or $review.sweep.poses -le 0) { throw 'Invalid review' }
+          foreach ($file in $review.files) {
+            if (!(Test-Path -LiteralPath (Join-Path 'target/check' $file) -PathType Leaf)) { throw $file }
+          }
+      - name: Scan the full stroke of every built-in example
+        shell: pwsh
+        run: |
+          $cnc = '.\target\release\cnc-gen.exe'
+          foreach ($group in 'example', 'table-example', 'xyz-example') {
+            $helpText = & $cnc $group --help | Out-String
+            $names = [regex]::Matches($helpText, ' - ([a-z0-9_]+):')
+            if (!$names.Count) { throw "No examples discovered for $group" }
+            foreach ($entry in $names) {
+              $name = $entry.Groups[1].Value
+              $spec = & $cnc $group $name | Out-String
+              if ($LASTEXITCODE -ne 0) { throw $name }
+              $result = $spec | & $cnc sweep - | ConvertFrom-Json
+              if ($LASTEXITCODE -ne 0 -or $result.ok -ne $true) { throw "$name $($result.report.hits | ConvertTo-Json -Depth 6)" }
+              Write-Output "$name $($result.report.poses)"
+            }
+          }

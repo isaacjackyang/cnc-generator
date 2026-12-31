@@ -1,4 +1,6 @@
-# CNC Generator
+# CNC Generator 1.0.1
+
+[Version 1 guide in Traditional Chinese](docs/V1.md) covers machining options, motion checks, section views, load and positioning estimates, supplier costs, configuration search, A3/A4 drawings and Inventor export. Select 正式出圖 to require a full stroke scan including overtravel. Existing output folders get a new revision for each export.
 
 [繁體中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
@@ -6,17 +8,25 @@
 
 Choose the base, guides, drive and motor position, and the program generates the complete mechanism: 3D model, bill of materials (BOM), machining drawings and design calculation report. Switch between three pages at the top: **single-axis actuator** (單軸致動器), **two-axis stage** (雙軸平台) and **three-axis stage** (三軸平台).
 
-![Single axis](docs/window.png)
+## What's new in 1.0.1
 
-![Two axes](docs/window_h.png)
+The 3D preview keeps its width when you switch covers or play through the stroke. Long part names and specifications wrap in the right panel. Scroll down past the calculations and warnings to see the bill of materials.
 
-![Coupling by long shaft](docs/window_link.png)
+![Both U-shaped covers and scissor linkages enabled in a 1024 × 650 window](docs/window_cover_preview.png)
 
-![Three axes](docs/window_xyz.png)
+Open the [U-shaped cover example](docs/範例/護罩_雙端ㄇ型與剪刀機構.json) with 開啟參數… to try it. The 300 mm usable stroke, two 10 mm margins and two 120 mm compressed covers add up to **560 mm of mechanical travel**.
+
+Tools such as the [parts tree](docs/window_parts_tree.png) and section view (剖面與量測) open over the left panel to keep the model and playback controls visible. Drag the window to move it or click the same toolbar button again to close it.
+
+![The section tool on the left and an X section through the carriage in the center](docs/window_v1_section.png)
 
 ## Getting started
 
-Run `target\release\cnc-gen-gui.exe` directly (a single file, no installation needed). To rebuild it: `cargo build --release`.
+Run `cnc-gen-gui.exe` directly on Windows. To build from source, run `cargo build --locked --release` from the project root, then open `target\release\cnc-gen-gui.exe`.
+
+| Single axis | Two axes | Long shaft coupling | Three axes |
+| --- | --- | --- | --- |
+| [![Single axis](docs/window.png)](docs/window.png) | [![Two axes](docs/window_h.png)](docs/window_h.png) | [![Long shaft](docs/window_link.png)](docs/window_link.png) | [![Three axes](docs/window_xyz.png)](docs/window_xyz.png) |
 
 ## Two-axis stage
 
@@ -108,11 +118,23 @@ For [SBR guides](docs/範例/上下承靠_SBR.json) and [linear rails](docs/範�
 | Setting | Location | Dowel option |
 |---|---|---|
 | [Base plate · 導軌承靠邊](docs/window_rail_shoulder.png) under ② 底座 | One side of each rail or SBR support foot. Measure up from the rail seat. | 2 pins per rail |
-| [Carriage · 滑塊承靠邊](docs/window_block_shoulder.png) under ③ 導軌 | Locate the blocks on one rail only. With two rails, choose the front (前排) or rear (後排) row. Measure down from the top of the block. | 2 pins per block in the selected row |
+| [Carriage · 滑塊承靠邊](docs/window_block_shoulder.png) under ③ 導軌 | Under 滑塊承靠排, choose the left (左側) or right (右側) row. Only the selected row has a locating feature. Measure down from the top of the block. | 2 pins per block in the selected row |
 
-![SBR and linear rail end views showing two rail datums and one row of located blocks](docs/rail_shoulder.svg)
+In the single-axis preview, select **Right (右)** to look from +X toward −X. The left row is at −Y and the right row at +Y, regardless of motor position. On the left row, the inner face is the right face of each block. On the right row, it is the left face. With a single rail the program selects the only row automatically. You can still choose which face contacts the shoulder or pins.
 
-The total projection below the carriage equals the spacer thickness plus the effective projection. Only integral shoulders add to the required plate stock thickness. Each Ø4 mm pin seats 6 mm into a 6.5 mm deep hole. With MGN9H, set the base pin projection to 1.8 mm or less to clear the block.
+![Right view showing outer contact on the left row of SBR blocks and inner contact on the right row of linear guide blocks](docs/rail_shoulder.svg)
+
+New JSON files use `left` or `right` for `carriage.datum_rail`. Existing files using `front` (left) or `back` (right) still open. The contact face uses `carriage.shoulder_side` with `inward` or `outward`.
+
+Set the shoulder width, pin diameter and insertion depth independently for the base plate and carriage. The defaults are **3 mm wide shoulders**, **Ø4 mm pins** and **6 mm insertion depth**.
+
+- [Pin positions and hole clearance](docs/範例/承靠細節_PIN位置與孔底間隙.json). Measure to the pin center from each end of the base plate for rail pins, or from each end of **each block** in the selected row for carriage pins. Set `pin_tail` and `pin_motor` independently. Zero lets the program find a clear position at that end. Hole depth equals insertion depth plus `pin_clearance` (default 0.5 mm), giving a default hole depth of 6.5 mm.
+- A pin can be placed past the midpoint. Keep the tail pin closer to the tail than the motor pin, with enough material between bores. In this example the base bores are 7.3 mm deep and the carriage bores are 6.75 mm deep.
+- [Shoulder length and relief](docs/範例/承靠細節_凸邊長度與避讓.json). Set `mode` separately in `base.rib` and `carriage.rib`. The default `auto` spans the whole base plate or follows the selected blocks on the carriage. Use `length` to set the length and center `offset` (positive toward the motor), or `ends` for individual `tail` and `motor` setbacks from the plate ends.
+- A zero setback puts the shoulder flush with the plate end. Automatic rail spacing allows for the bearing retainer and screw heads near an inward shoulder. Automatic carriage width keeps outward shoulders clear of rounded corners.
+- On linear rails, the program lowers the base shoulder when necessary to clear the blocks. It keeps a full-height strip against the rail (`base.shoulder_land`, default 0.3 mm wide) and leaves at least `base.shoulder_clearance` under the blocks (default 0.2 mm).
+
+The total projection below the carriage equals the spacer thickness plus the effective projection. Plate stock includes integral shoulders. With automatic carriage thickness, the plate can also grow to accommodate deeper pin holes. With MGN9H, set the base pin projection to 1.8 mm or less to clear the block.
 
 ### Mounting a telescopic cover or bellows
 
@@ -233,7 +255,7 @@ claude mcp add cnc-gen -- C:\path\to\cnc-gen.exe mcp
 - End stops: the motor is assumed to be off, with all impact energy absorbed by the stops and shared equally by both. Thrust from a motor that keeps driving, heating from repeated impacts and the strength of the end plate screws are not calculated. When only part of the area is compressed the shape factor is approximate, so actual compression will differ
 - Block life, round shaft deflection, coupling torque, drop protection for vertical axes on power loss, and part interference
 
-The single-axis page treats the load as pressing on the exact center of the carriage. With several blocks per rail, the carriage is assumed to be rigid: load is shared equally, and moments are distributed by distance from the center. A very long carriage will flex, so the blocks nearest the load actually carry more. These are estimates for selecting components, not proof of strength.
+The single-axis page defaults to a centered load. Use `load.engineering.center_mm` for an offset center of mass and `point_xy_mm` for the cutting force location. With several blocks per rail, the carriage is assumed to be rigid: load is shared equally, and moments are distributed by distance from the center. A very long carriage will flex, so the blocks nearest the load actually carry more. These are estimates for selecting components, not proof of strength.
 
 For a two-axis stage, the program also calculates the thrust and torque of the X axis carrying the Y axis and load, block life under offset center of gravity and acceleration moments, and deflection of the Y axis base. When coupled, the motor drives both X axes, and the program also checks the long belt's tension, or the long shaft's critical speed, torsion and coupling torque. Stretch of the long belt is not calculated. Connecting plates, upright plates, feet and screws are only estimated in the failure ranking. The cutting force of each axis is included in the thrust only; its moments are considered in the failure ranking.
 

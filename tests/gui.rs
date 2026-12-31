@@ -94,6 +94,54 @@ fn travel_modes_keep_the_selected_length_when_changing_covers() {
 }
 
 #[test]
+fn ui_fix_cover_cannot_resize_the_results_panel_during_playback() {
+    for [w, height] in [[1024.0, 650.0], [1480.0, 920.0]] {
+        let mut h = Harness::builder().with_size([w, height]).with_theme(eframe::egui::Theme::Light)
+            .build_eframe(move |cc| App::new(&cc.egui_ctx, Options { spec: Some(AxisSpec::default().into()), screenshot: None }));
+        let ready = |a: &App| a.machine().is_some_and(|m| {
+            m.known_clashes().is_some() && m.known_capacity().is_some() && m.known_failures().is_some()
+        });
+        wait(&mut h, ready);
+        let widths = |h: &Window| {
+            let left = h.get_by_label("3D 預覽").rect().left();
+            let right = h.get_by_label("建議負載").rect().left();
+            (w - right, right - left)
+        };
+        let initial = widths(&h);
+        assert!(initial.1 >= 300.0, "{w}: missing preview {initial:?}");
+        let editor_right = h.get_by_label("3D 預覽").rect().left() - 8.0;
+        for choice in ["線性滑軌", "風琴罩"] {
+            let button = h.get_by_role_and_label(Role::RadioButton, choice).rect();
+            assert!(button.left() >= 0.0 && button.right() <= editor_right, "{w}: clipped {choice} {button:?}");
+        }
+        for (name, spec) in [
+            ("bellows", AxisSpec { cover: Cover {kind: CoverKind::Bellows, ..Default::default()}, ..Default::default() }),
+            ("roof", AxisSpec { cover: Cover {kind: CoverKind::Roof, ..Default::default()}, ..Default::default() }),
+            ("scissors", AxisSpec { cover: Cover {kind: CoverKind::UShape, scissors: true, ..Default::default()}, ..Default::default() }),
+            ("mixed", mixed_covers()),
+            ("off", AxisSpec::default()),
+        ] {
+            h.state_mut().set_spec(Spec::Axis(spec));
+            wait(&mut h, ready);
+            h.get_by_label("▶ 播放").click();
+            for frame in 0..32 {
+                h.step();
+                let current = widths(&h);
+                assert!((current.0 - initial.0).abs() < 1.1 && (current.1 - initial.1).abs() < 1.1,
+                    "cover {name}, {w}x{height} frame {frame}, right / 3D {initial:?} -> {current:?}");
+            }
+            h.get_by_label("⏸ 暫停").click();
+            h.run_steps(3);
+            if let Some(dir) = std::env::var_os("CNC_UI_FIX_PICTURES") {
+                let path = std::path::Path::new(&dir).join(format!("cover_{name}_{w}.png"));
+                h.render().unwrap().save(path).unwrap();
+            }
+            println!("{w} {name}: frame 32 right / 3D {:?}", widths(&h));
+        }
+    }
+}
+
+#[test]
 fn cover_styles_switch_and_keep_the_travel() {
     let mut h = open(small());
     let base_length = |h: &Window| h.state().model().unwrap().layout.dims.base_length;
@@ -1040,19 +1088,24 @@ fn rail_shoulder_follows_plate_and_guide_selection() {
 #[test]
 fn rail_shoulder_and_block_shoulder_are_independent() {
     let mut h = open(small());
-    let choose_row = |h: &Window| h.query_by_role_and_label(Role::RadioButton, "滑塊承靠排 後排").is_some();
+    let choose_row = |h: &Window| h.query_by_role_and_label(Role::RadioButton, "滑塊承靠排 右側").is_some();
     assert!(!choose_row(&h));
     toggle_cover(&mut h, "滑塊承靠邊");
     assert!(choose_row(&h));
     assert_eq!(h.state().spec().block_shoulder_height(), 2.0);
     assert_eq!(h.state().spec().rail_shoulder_height(), 0.0);
-    click(&mut h, "滑塊承靠排 後排");
-    click(&mut h, "滑台承靠方向 靠外");
+    assert_eq!(h.state().spec().block_datum_rail(), DatumRail::Left);
+    click(&mut h, "滑塊承靠面 左面（靠外）");
+    assert_eq!(h.state().spec().carriage.shoulder_side, DatumSide::Outward);
+    click(&mut h, "滑塊承靠面 右面（靠內）");
+    click(&mut h, "滑塊承靠排 右側");
+    assert_eq!(h.state().spec().carriage.shoulder_side, DatumSide::Inward);
+    click(&mut h, "滑塊承靠面 右面（靠外）");
     click(&mut h, "滑台承靠方式 PIN");
     enter_cover_value(&mut h, "滑塊有效凸高", "1.5");
-    assert!(h.query_by_label("後排靠外，PIN 有效 1.5 mm").is_some());
+    assert!(h.query_by_label("右側一排靠外，PIN 有效 1.5 mm").is_some());
     let upper = h.state().spec().carriage.clone();
-    assert_eq!(upper.datum_rail, Face::Back);
+    assert_eq!(upper.datum_rail, DatumRail::Right);
     assert_eq!(upper.shoulder_kind, DatumKind::Pin);
     assert_eq!(upper.shoulder_side, DatumSide::Outward);
     assert_eq!(upper.shoulder_height, 1.5);
@@ -1066,9 +1119,15 @@ fn rail_shoulder_and_block_shoulder_are_independent() {
     assert!(h.query_by_label("底板含銷總高").is_some());
     click(&mut h, "單軌（低負載）");
     assert!(!choose_row(&h));
-    assert_eq!(h.state().spec().block_datum_rail(), Face::Front);
+    assert_eq!(h.state().spec().block_datum_rail(), DatumRail::Left);
+    click(&mut h, "滑塊承靠面 右面（靠內）");
+    assert_eq!(h.state().spec().carriage.shoulder_side, DatumSide::Inward);
+    click(&mut h, "滑塊承靠面 左面（靠外）");
     click(&mut h, "雙軌");
-    assert_eq!(h.state().spec().block_datum_rail(), Face::Back);
+    assert_eq!(h.state().spec().block_datum_rail(), DatumRail::Right);
+    click(&mut h, "滑塊承靠排 左側");
+    assert_eq!(h.state().spec().block_datum_rail(), DatumRail::Left);
+    click(&mut h, "滑塊承靠排 右側");
     click(&mut h, "光軸");
     assert!(h.query_by_label("滑塊承靠邊").is_none());
     click(&mut h, "SBR 導軌");
@@ -1076,6 +1135,128 @@ fn rail_shoulder_and_block_shoulder_are_independent() {
     toggle_cover(&mut h, "滑塊承靠邊");
     assert!(!has(&h, "滑塊定位銷") && has(&h, "導軌定位銷"));
     assert!(!choose_row(&h));
+}
+
+#[test]
+fn rail_shoulder_pin_sizes_and_rib_widths_are_independent() {
+    let mut s = small();
+    s.base.rail_shoulder = true;
+    s.carriage.block_shoulder = true;
+    s.carriage.shoulder_side = DatumSide::Outward;
+    let mut h = open(s);
+    let values = |h: &Window| {
+        let s = h.state().spec();
+        let (b, c) = (&s.base, &s.carriage);
+        [[b.shoulder_width, b.pin_diameter, b.pin_depth], [c.shoulder_width, c.pin_diameter, c.pin_depth]]
+    };
+    let fields = |h: &Window, plate: &str, pins: bool| {
+        let shown = |label: &str| h.query_by_role_and_label(Role::SpinButton, &format!("{plate}{label}")).is_some();
+        assert_eq!(shown("凸邊寬度"), !pins);
+        assert_eq!(shown(" PIN 直徑"), pins);
+        assert_eq!(shown(" PIN 埋入深度"), pins);
+    };
+    assert_eq!(values(&h), [[3.0, 4.0, 6.0]; 2]);
+    fields(&h, "底板", false);
+    fields(&h, "滑台", false);
+    enter_cover_value(&mut h, "底板凸邊寬度", "3.5");
+    enter_cover_value(&mut h, "滑台凸邊寬度", "2.5");
+    click(&mut h, "底板承靠方式 PIN");
+    fields(&h, "底板", true);
+    fields(&h, "滑台", false);
+    enter_cover_value(&mut h, "底板 PIN 直徑", "5");
+    enter_cover_value(&mut h, "底板 PIN 埋入深度", "7");
+    click(&mut h, "滑台承靠方式 PIN");
+    enter_cover_value(&mut h, "滑台 PIN 直徑", "3");
+    enter_cover_value(&mut h, "滑台 PIN 埋入深度", "5");
+    let expected = [[3.5, 5.0, 7.0], [2.5, 3.0, 5.0]];
+    assert_eq!(values(&h), expected);
+    assert!(h.query_by_label("Ø5，埋入 7，孔深 7.5 mm").is_some());
+    assert!(h.query_by_label("Ø3，埋入 5，孔深 5.5 mm").is_some());
+    click(&mut h, "底板承靠方式 凸邊");
+    fields(&h, "底板", false);
+    fields(&h, "滑台", true);
+    assert!(h.query_by_label("底板凸邊寬").is_some());
+    assert!(h.query_by_label("Ø5，埋入 7，孔深 7.5 mm").is_none());
+    click(&mut h, "滑台承靠方式 凸邊");
+    fields(&h, "滑台", false);
+    assert!(h.query_by_label("滑台凸邊寬").is_some());
+    assert_eq!(values(&h), expected);
+}
+
+#[test]
+fn rail_shoulder_spans_start_at_the_actual_geometry_and_keep_inactive_settings() {
+    let mut s = small();
+    s.base.rail_shoulder = true;
+    s.carriage.block_shoulder = true;
+    let mut h = open(s);
+    let visible = |h: &Window, label| h.query_by_role_and_label(Role::SpinButton, label).is_some();
+    let d = &h.state().model().unwrap().layout.dims;
+    let (plate_length, base, slide) = (d.base_length, d.rail_rib.unwrap(), d.block_rib.unwrap());
+    assert!(!visible(&h, "底板凸邊長度") && !visible(&h, "滑台尾端退縮"));
+    click(&mut h, "底板凸邊範圍 指定長度");
+    assert_eq!(h.state().spec().base.rib.length, base.length);
+    click(&mut h, "滑台凸邊範圍 兩端退縮");
+    let saved = h.state().spec().carriage.rib;
+    assert_eq!((saved.tail, saved.motor), (slide.tail, slide.motor));
+    assert!(visible(&h, "滑台尾端退縮") && !visible(&h, "滑台中心偏移"));
+    enter_cover_value(&mut h, "底板凸邊長度", "205");
+    enter_cover_value(&mut h, "底板中心偏移", "4");
+    click(&mut h, "底板凸邊範圍 兩端退縮");
+    let b = h.state().spec().base.rib;
+    assert!((b.tail + 205.0 + b.motor - plate_length).abs() < 1e-6);
+    assert!((0.5 * (b.tail - b.motor) - 4.0).abs() < 1e-6);
+    enter_cover_value(&mut h, "底板尾端退縮", "12");
+    enter_cover_value(&mut h, "底板馬達端退縮", "8");
+    assert!(h.query_by_label("尾端 12／馬達端 8 mm").is_some());
+    assert_eq!(h.state().spec().carriage.rib, saved);
+    enter_cover_value(&mut h, "貼軌保留寬", "0.35");
+    enter_cover_value(&mut h, "滑塊底部間隙", "0.4");
+    assert!(h.query_by_label("保留寬 0.35，間隙 0.4 mm").is_some());
+    let stored = h.state().spec().base.clone();
+    toggle_cover(&mut h, "導軌承靠邊");
+    assert!(!visible(&h, "底板馬達端退縮"));
+    toggle_cover(&mut h, "導軌承靠邊");
+    assert_eq!(h.state().spec().base, stored);
+    click(&mut h, "滑台凸邊範圍 自動");
+    click(&mut h, "SBR 導軌");
+    assert!(!visible(&h, "貼軌保留寬") && !visible(&h, "滑塊底部間隙"));
+    assert_eq!(h.state().spec().base, stored);
+}
+
+#[test]
+fn rail_shoulder_pin_offsets_and_bore_clearances_are_per_plate() {
+    let mut s = small();
+    s.base.rail_shoulder = true;
+    s.base.shoulder_kind = DatumKind::Pin;
+    s.base.shoulder_side = DatumSide::Outward;
+    s.carriage.block_shoulder = true;
+    s.carriage.shoulder_kind = DatumKind::Pin;
+    s.carriage.shoulder_side = DatumSide::Outward;
+    let mut h = open(s);
+    let d = &h.state().model().unwrap().layout.dims;
+    let (rail, block) = (d.rail_pin_offsets[0], d.block_pin_offsets[0]);
+    assert!(h.query_by_label("貼軌保留寬").is_none());
+    toggle_cover(&mut h, "底板 PIN 尾端距 自動");
+    assert_eq!(h.state().spec().base.pin_tail, rail[0]);
+    assert_eq!(h.state().spec().base.pin_motor, 0.0);
+    toggle_cover(&mut h, "滑台 PIN 馬達端距 自動");
+    assert_eq!(h.state().spec().carriage.pin_motor, block[1]);
+    assert_eq!(h.state().spec().carriage.pin_tail, 0.0);
+    enter_cover_value(&mut h, "底板 PIN 尾端距", "20");
+    enter_cover_value(&mut h, "滑台 PIN 馬達端距", "6");
+    enter_cover_value(&mut h, "底板 PIN 孔底間隙", "0.75");
+    enter_cover_value(&mut h, "滑台 PIN 孔底間隙", "0.25");
+    assert!(h.query_by_label("Ø4，埋入 6，孔深 6.75 mm").is_some());
+    assert!(h.query_by_label("Ø4，埋入 6，孔深 6.25 mm").is_some());
+    let d = &h.state().model().unwrap().layout.dims;
+    assert!(d.rail_pin_offsets.iter().all(|p| (p[0] - 20.0).abs() < 1e-6));
+    assert!(d.block_pin_offsets.iter().all(|p| (p[1] - 6.0).abs() < 1e-6));
+    click(&mut h, "滑台承靠方式 凸邊");
+    assert!(h.query_by_label("滑台 PIN 馬達端距 自動").is_none());
+    click(&mut h, "滑台承靠方式 PIN");
+    assert_eq!(h.state().spec().carriage.pin_motor, 6.0);
+    toggle_cover(&mut h, "底板 PIN 尾端距 自動");
+    assert_eq!(h.state().spec().base.pin_tail, 0.0);
 }
 
 #[test]
@@ -1258,6 +1439,108 @@ fn problems_are_shown() {
     (spec.load.speed, spec.load.mass) = (400.0, 20.0);
     let h = open(spec);
     assert!(h.query_all_by_label_contains("馬達轉速").count() > 1);
+}
+
+#[test]
+fn ui_fix_tools_open_clear_of_the_preview_and_toggle_closed() {
+    use eframe::egui::{Event, Id, Modifiers, PointerButton};
+    let spec = AxisSpec { cover: Cover { kind: CoverKind::UShape, scissors: true, ..Default::default() }, ..Default::default() };
+    let mut h = Harness::builder().with_size([1000.0, 600.0]).with_theme(eframe::egui::Theme::Light)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, Options { spec: Some(spec.into()), screenshot: None }));
+    wait(&mut h, App::settled);
+    let preview = h.get_by_label("3D 預覽").rect().left() - 8.0;
+    for (tab, (tool, command)) in [
+        ("全行程干涉", "開始全行程檢查"),
+        ("零件樹", "顯示全部並清除選取"),
+        ("剖面與量測", "清除量測"),
+        ("零件庫與成本", "匯入零件庫"),
+        ("自動選型", "候選方案另做全行程檢查（較慢）"),
+    ].into_iter().enumerate() {
+        let pos = h.get_by_label(tool).rect().center();
+        h.get_by_label(tool).click();
+        h.run_steps(8);
+        let rect = h.ctx.memory(|m| m.area_rect(Id::new(("cnc_inspection", tab)))).unwrap();
+        assert!(rect.right() <= preview && rect.top() > pos.y && rect.bottom() <= 600.0, "{tool}: {rect:?}, preview {preview}");
+        assert!(h.query_by_label(command).is_some(), "{tool}: missing {command}");
+        if let Some(dir) = std::env::var_os("CNC_UI_FIX_PICTURES") {
+            h.render().unwrap().save(std::path::Path::new(&dir).join(format!("tool_{tab}.png"))).unwrap();
+        }
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(8);
+        assert!(h.query_by_label(command).is_none(), "{tool} should close when clicked again");
+    }
+}
+
+#[test]
+fn v1_inspection_tools_and_revision_history() {
+    let mut h = open(small());
+    let original = h.state().spec().clone();
+    click(&mut h, "梅花");
+    let changed = h.state().spec().clone();
+    assert_ne!(original, changed);
+    for (button, expected) in [("復原", &original), ("重做", &changed)] {
+        h.get_by_label(button).click();
+        wait(&mut h, App::settled);
+        assert_eq!(h.state().spec(), expected);
+    }
+    for (window, control) in [
+        ("零件樹", "顯示全部並清除選取"),
+        ("剖面與量測", "清除量測"),
+        ("零件庫與成本", "匯入零件庫"),
+        ("自動選型", "候選方案另做全行程檢查（較慢）"),
+        ("全行程干涉", "開始全行程檢查"),
+    ] {
+        h.get_by_label(window).click();
+        h.run_steps(5);
+        assert!(h.query_by_label(control).is_some(), "{window} / {control}");
+    }
+}
+
+#[test]
+fn v1_studio_picture() {
+    let Some(dir) = std::env::var_os("CNC_V1_PICTURES") else { return };
+    let spec = Spec::parse(include_str!("../docs/範例/加工_清角槽與孔陣.json")).unwrap();
+    let mut h = Harness::builder().with_size([1600.0, 1050.0]).with_theme(eframe::egui::Theme::Light)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, Options { spec: Some(spec.into()), screenshot: None }));
+    wait(&mut h, |a| a.machine().is_some_and(|m| m.known_clashes().is_some()));
+    h.get_by_label("剖面與量測").click();
+    h.run_steps(5);
+    h.get_by_label("X 剖面").click();
+    h.run_steps(6);
+    h.render().unwrap().save(std::path::Path::new(&dir).join("window_v1_section.png")).unwrap();
+}
+
+#[test]
+fn v1_formal_export_requires_a_current_full_sweep() {
+    let mut h = open(small());
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("checked");
+    h.get_by_label("正式出圖").click();
+    h.run_steps(3);
+    h.state_mut().export_to(&out, &[What::Spec]);
+    assert!(h.state().status().1 && !out.exists());
+    h.run_steps(5);
+    h.get_by_label("開始全行程檢查").click();
+    let start = Instant::now();
+    h.run_steps(3);
+    while h.query_by_label("掃描 0 處干涉，0 處間隙提示").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(60), "sweep did not complete");
+        std::thread::sleep(Duration::from_millis(15));
+        h.step();
+    }
+    h.state_mut().export_to(&out, &[What::Spec]);
+    wait(&mut h, |app| !app.is_writing());
+    assert!(out.join("出圖清單.json").exists(), "{:?}", h.state().status());
+    let mut modified = small();
+    modified.travel += 100.;
+    h.state_mut().set_spec(Spec::Axis(modified));
+    wait(&mut h, App::settled);
+    h.state_mut().export_to(&out, &[What::Spec]);
+    assert!(!h.state().is_writing() && h.state().status().1);
+    assert!(!out.join("Rev-001").exists());
 }
 
 #[test]
@@ -1566,4 +1849,57 @@ fn screws_and_racks_can_be_chosen() {
     click(&mut h, "皮帶");
     click(&mut h, "梯形螺桿");
     assert!(has(&h, "梯形螺帽") && !has(&h, "齒條"));
+}
+
+#[test]
+fn ui_fix_scroll_to_bom_and_switch_pages_at_desktop_sizes() {
+    use eframe::egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, pos2, vec2};
+
+    // A touchpad gesture avoids wheel inertia carrying over to the other panel.
+    fn scroll(h: &mut Window, x: f32, y: f32, distance: f32) {
+        h.hover_at(pos2(x, y));
+        h.step();
+        for (phase, dy) in [(TouchPhase::Start, 0.0), (TouchPhase::Move, -distance), (TouchPhase::End, 0.0)] {
+            h.event(Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, dy), phase, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(2);
+    }
+
+    for [w, height] in [[1024.0, 650.0], [1480.0, 920.0]] {
+        let spec = Spec::parse(include_str!("../docs/範例/加工_清角槽與孔陣.json")).unwrap();
+        let mut h = Harness::builder().with_size([w, height]).with_theme(eframe::egui::Theme::Light)
+            .build_eframe(move |cc| App::new(&cc.egui_ctx, Options { spec: Some(spec.into()), screenshot: None }));
+        wait(&mut h, |a| a.machine().is_some_and(|m| m.known_clashes().is_some()));
+        let picture = |h: &mut Window, name: &str| {
+            if let Some(dir) = std::env::var_os("CNC_UI_FIX_PICTURES") {
+                let file = std::path::Path::new(&dir).join(format!("ui_{w}x{height}_{name}.png"));
+                h.render().unwrap().save(file).unwrap();
+            }
+        };
+        let top = h.get_by_label("建議負載").rect().top();
+        let editor_top = h.get_by_role_and_label(Role::RadioButton, "可用行程").rect().top();
+        let bom_visible = |h: &Window| {
+            h.query_by_label("零件表").is_some_and(|node| {
+                let r = node.rect();
+                r.left() > w * 0.5 && r.right() <= w && r.top() >= top - 1.0 && r.bottom() < height - 95.0
+            })
+        };
+        picture(&mut h, "top");
+        assert!(!bom_visible(&h), "fixture must initially put the parts list below the fold");
+        for _ in 0..16 {
+            scroll(&mut h, w - 105.0, height * 0.5, 120.0);
+            if bom_visible(&h) {
+                break;
+            }
+        }
+        assert!(bom_visible(&h), "{w}×{height}: scrolling results must reveal the parts list and room for its rows");
+        picture(&mut h, "bom");
+        scroll(&mut h, 150.0, height * 0.5, 400.0);
+        assert!(h.query_by_role_and_label(Role::RadioButton, "可用行程").is_none_or(|n| n.rect().top() < editor_top - 100.0));
+        click(&mut h, "雙軸平台");
+        assert!((h.get_by_label("平台型式").rect().top() - editor_top).abs() < 15.0, "{w}: editor should start at the top");
+        assert!((h.get_by_label("建議負載").rect().top() - top).abs() < 15.0, "{w}: results should start at the top");
+        picture(&mut h, "table");
+    }
 }

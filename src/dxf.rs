@@ -1,12 +1,12 @@
 //! Drawings of the machined plates as DXF files (R12), one plate per file, in mm.
 //!
 //! Every depth has a layer of its own, so that a CAM program can take them apart: OUTLINE, THRU, `BLIND_<depth>` and `CBORE_<depth>`,
-//! with `_BACK` for holes from the lower side. Raised guide datums have projection
-//! lines on `SHOULDER_<height>` and a separate YZ end view on `SECTION`.
+//! with `_BACK` for holes from the lower side. Taps and dowels use TAP_M… and PIN_… layers.
+//! Raised guide datums have projection lines on `SHOULDER_<height>`, root clearance on
+//! `RELIEF_<height>` and a separate YZ end view on `SECTION`.
 //! Edge drilling is located on NOTES, never projected as a face cut.
 
 use crate::asm::Part;
-use crate::catalog::*;
 use crate::geom::*;
 use crate::solids::*;
 use std::collections::BTreeMap;
@@ -88,15 +88,6 @@ impl Dxf {
     }
 }
 
-/// What a hole is for, from its diameter: a thread or a plain hole.
-fn meaning(r: f64) -> String {
-    let d = 2.0 * r;
-    match [M2, M3, M4, M5, M6, M8].iter().find(|m| (m.tap - d).abs() < 1e-6) {
-        Some(m) => format!("M{}", m.d),
-        None => format!("Ø{}", plain(d, 2)),
-    }
-}
-
 /// Entry coordinates in the drawing's own axes, including plates drawn on YZ or XZ.
 fn side_entry(frame: Frame, back: f64, at: V3, dir: V3) -> String {
     let p = at - frame.o;
@@ -125,14 +116,16 @@ pub fn drawing(part: &Part) -> Option<String> {
             let deep = z[1];
             let what = if c.locating_pin {
                 format!("定位銷 PIN Ø{}", plain(2.0 * bore.r, 3))
+            } else if i == last && let Some(thread) = c.thread_mm {
+                format!("M{} 攻牙，底孔 Ø{}", plain(thread, 3), plain(2.0 * bore.r, 4))
             } else if bore.wide != V3::ZERO {
                 format!("{}×{} R{}", plain(2.0 * (bore.half.norm() + bore.r), 2), plain(2.0 * (bore.wide.norm() + bore.r), 2), bore.r)
             } else if bore.half != V3::ZERO {
                 format!("長孔 {}×{}", plain(2.0 * bore.r, 2), plain(2.0 * (bore.half.norm() + bore.r), 2))
             } else {
-                meaning(bore.r)
+                format!("Ø{}", plain(2.0 * bore.r, 4))
             };
-            if i == last && c.through { format!("{what} 貫穿") } else { format!("{what} 深 {}", plain(deep, 2)) }
+            if i == last && c.through { format!("{what} 貫穿") } else { format!("{what} 深 {}", plain(deep, 4)) }
         };
         let text = c.steps.iter().enumerate().map(|(i, s)| describe(i, s)).collect::<Vec<_>>().join(" ＋ ");
         if along.abs() < 0.5 {
@@ -147,11 +140,14 @@ pub fn drawing(part: &Part) -> Option<String> {
         let back = if along > 0.0 { "_BACK" } else { "" };
         for (i, (bore, z)) in c.steps.iter().enumerate() {
             let layer = if c.locating_pin {
-                format!("PIN_{}{back}", plain(z[1], 3).replace('.', "_"))
+                format!("PIN_{}{back}", plain(z[1], 4).replace('.', "_"))
+            } else if i == last && let Some(thread) = c.thread_mm {
+                let depth = if c.through { "THRU".into() } else { plain(z[1], 4).replace('.', "_") };
+                format!("TAP_M{thread}_{depth}{back}")
             } else if i == last && c.through {
                 "THRU".into()
             } else {
-                format!("{}_{}{back}", if i == last { "BLIND" } else { "CBORE" }, plain(z[1], 2).replace('.', "_"))
+                format!("{}_{}{back}", if i == last { "BLIND" } else { "CBORE" }, plain(z[1], 4).replace('.', "_"))
             };
             d.path(&layer, &bore.path(&b.frame).moved(at));
         }
@@ -162,15 +158,21 @@ pub fn drawing(part: &Part) -> Option<String> {
     let h = 3.5;
     if let Some(section) = &b.end_section {
         let right = points.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        let [start, end] = b.rib_x.unwrap_or([left, right]);
         let high = points.iter().map(|p| p.y).fold(f64::MIN, f64::max);
         let top = section.0.iter().map(|s| s.start().y).fold(0.0, f64::max);
         let layer = format!("SHOULDER_{}", plain(top, 3).replace('.', "_"));
-        // Only project the raised edges, keeping the drill coordinates and outer cut unmodified.
-        let mut edges: Vec<_> = section.0.iter().map(Seg::start).filter(|p| p.y > 0.0).map(|p| p.x).collect();
-        edges.sort_by(f64::total_cmp);
-        edges.dedup();
-        for y in edges {
-            d.path(&layer, &Path(vec![Seg::Line { a: v2(left, y), b: v2(right, y) }]));
+        // Project each full raised span. An undercut narrows the foot, not the visible shoulder.
+        let profile: Vec<_> = section.0.iter().map(Seg::start).collect();
+        for raised in profile.split(|p| p.y <= 0.0).filter(|span| !span.is_empty()) {
+            let (a, b) = raised.iter().fold((high, low), |(a, b), p| (a.min(p.x), b.max(p.x)));
+            for y in [a, b] {
+                d.path(&layer, &Path(vec![Seg::Line { a: v2(start, y), b: v2(end, y) }]));
+            }
+            for x in [start, end] {
+                if (x - left).abs() < 1e-8 || (x - right).abs() < 1e-8 { continue; }
+                d.path(&layer, &Path(vec![Seg::Line { a: v2(x, a), b: v2(x, b) }]));
+            }
         }
         let datum = high + 15.0 - b.z[0];
         d.path("SECTION", &section.clone().moved(v2(0.0, datum)));
@@ -183,14 +185,33 @@ pub fn drawing(part: &Part) -> Option<String> {
         let y = high + 15.0 + drop;
         let top = y + b.z[1] - b.z[0];
         let (a, c) = rib.0.iter().map(|s| s.start().y).fold((high, low), |(a, b), v| (a.min(v), b.max(v)));
-        d.path("SECTION", &Path::polygon(&[v2(low, y), v2(a, y), v2(a, y - drop), v2(c, y - drop),
-            v2(c, y), v2(high, y), v2(high, top), v2(low, top)]));
+        let mut section = vec![v2(low, y)];
+        if let Some(relief) = b.reliefs.first() {
+            let [contact, root] = relief.y;
+            let far = if root > contact { c } else { a };
+            let mut profile = [v2(root, y), v2(root, y - relief.height), v2(contact, y - relief.height),
+                v2(contact, y - drop), v2(far, y - drop), v2(far, y)];
+            if root < contact { profile.reverse(); }
+            section.extend(profile);
+        } else {
+            section.extend([v2(a, y), v2(a, y - drop), v2(c, y - drop), v2(c, y)]);
+        }
+        section.extend([v2(high, y), v2(high, top), v2(low, top)]);
+        d.path("SECTION", &Path::polygon(&section));
         d.text(v2(low, top + 4.0), h, "滑台板 Y-Z 剖面（孔省略）  背面保留滑塊承靠凸邊，背面孔深自滑台底面起算");
+    }
+    for relief in &b.reliefs {
+        let back = if relief.back { "_BACK" } else { "" };
+        let layer = format!("RELIEF_{}{back}", plain(relief.height, 4).replace('.', "_"));
+        let [start, end] = relief.x;
+        let [a, c] = relief.y;
+        d.path(&layer, &Path::polygon(&[v2(start, a), v2(start, c), v2(end, c), v2(end, a)]));
     }
     let thickness = if b.end_section.is_some() { "安裝面以下厚" } else if b.back_rib.is_some() { "本體厚" } else { "厚" };
     let title = format!("{}  {}  {thickness} {}", part.name, part.spec, plain(b.z[1] - b.z[0], 2));
     let datum = (!side_holes.is_empty()).then(|| "側孔入口（mm）  X、Y 採圖面座標，Z 從背面朝正面量".to_string());
-    let lines = std::iter::once(title).chain(notes.iter().map(|(t, n)| format!("{n}× {t}"))).chain(datum).chain(side_holes);
+    let lines = std::iter::once(title).chain(b.machining_notes.iter().cloned())
+        .chain(notes.iter().map(|(t, n)| format!("{n}× {t}"))).chain(datum).chain(side_holes);
     for (i, line) in lines.enumerate() {
         d.text(v2(left, low - (i as f64 + 2.0) * 1.7 * h), h, &line);
     }

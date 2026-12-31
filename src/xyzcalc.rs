@@ -267,7 +267,7 @@ pub(crate) fn split_loads(s: &XyzSpec, x: &Layout, y: &Layout, at: &Frame, top: 
     let low = blocks_of(bed, x, &world, &[(bed.load.mass, work)]);
     let own = (beam.load.mass, at.point(V3::Z * face(&y.dims)));
     let all = top.centers.iter().map(|c| blocks_of(beam, y, at, &[own, (top.mass, *c)]));
-    let high = all.max_by(|a, b| a.load.total_cmp(&b.load)).unwrap_or_default();
+    let high = all.reduce(Bearing::worst).unwrap_or_default();
 
     if let Some(f) = &stand.frame {
         let sag = sag_in_front(s, y, at, top, stand, f, pads, &high);
@@ -306,6 +306,7 @@ fn frame_row(k: &Sag) -> Vec<(String, crate::office::Tone)> {
 /// Checks of everything that concerns more than one axis, then those of the axes.
 pub fn xyz_checks(m: &Xyz) -> Vec<Check> {
     let mut all = vec![m.loads.bearing.life_check("Z", &m.spec.z)];
+    all.extend(m.loads.bearing.roll_check("Z", &m.spec.z));
     if let Some(l) = &m.loads.sag {
         let v = l.total();
         all.push(Check { name: sag_name(m), value: format!("{} mm", plain(v, 3)), limit: format!("≤ {BENDING} mm"), margin: BENDING / v.max(1e-6), ok: v <= BENDING });
@@ -316,6 +317,8 @@ pub fn xyz_checks(m: &Xyz) -> Vec<Check> {
         None => {
             let [x, y, _] = m.bearings();
             all.extend([x.life_check("X", &m.spec.table.x), y.life_check("Y", &m.spec.table.y)]);
+            all.extend(x.roll_check("X", &m.spec.table.x));
+            all.extend(y.roll_check("Y", &m.spec.table.y));
             for (name, a) in m.named().into_iter().filter(|n| n.0 != "Z") {
                 all.extend(own(name, a));
             }
@@ -334,8 +337,11 @@ pub fn xyz_warnings(m: &Xyz) -> Vec<String> {
     if m.table.is_none() {
         out.extend(x.life_warning("X", &m.spec.table.x));
         out.extend(y.life_warning("Y", &m.spec.table.y));
+        out.extend(x.roll_warning("X", &m.spec.table.x));
+        out.extend(y.roll_warning("Y", &m.spec.table.y));
     }
     out.extend(z.life_warning("Z", &m.spec.z));
+    out.extend(z.roll_warning("Z", &m.spec.z));
     if let Some(l) = m.loads.sag.as_ref().filter(|l| l.total() > BENDING) {
         let mut how = Vec::new();
         let behind = m.spec.mount == ZMount::YzApart;

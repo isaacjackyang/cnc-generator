@@ -1,0 +1,17 @@
+{
+  "travel": 300,
+  "base": {
+    "kind": "plate",
+    "rail_shoulder": true,
+    "shoulder_kind": "rib",
+    "shoulder_side": "inward"
+  },
+  "guide": {
+    "kind": "shaft",
+    "shaft_mount": "supported",
+    "shaft_diameter": 25,
+    "sbr_hole_spacing": 40,
+    "sbr_hole_pitch": 160,
+    "sbr_width": 55
+  }
+}
