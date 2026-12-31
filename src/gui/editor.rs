@@ -297,6 +297,22 @@ fn keep_guide_offset(s: &mut AxisSpec, change: impl FnOnce(&mut AxisSpec)) {
     }
 }
 
+/// The guide and the blocks have independent locating features.
+fn datum_rows(ui: &mut Ui, plate: &str, kind: &mut DatumKind, side: &mut DatumSide) {
+    ui.label("承靠方式");
+    switch_of(ui, &format!("{plate}承靠方式 "), kind, &[
+        (DatumKind::Rib, "凸邊", "在板件上銑出一體式承靠邊"),
+        (DatumKind::Pin, "PIN", "在板件上鑽孔，裝入定位銷作為承靠基準"),
+    ]);
+    ui.end_row();
+    ui.label("承靠方向");
+    switch_of(ui, &format!("{plate}承靠方向 "), side, &[
+        (DatumSide::Inward, "靠內", "靠近兩軌之間的一側，單軌時靠螺桿側"),
+        (DatumSide::Outward, "靠外", "靠近板件外緣的一側，單軌時背向螺桿"),
+    ]);
+    ui.end_row();
+}
+
 const EXTENSION_HINT: &str = "從端板內面量到護罩固定面。自動時會扣除擋塊可共用的空間。手動填 0 mm 時該端不裝延伸支架。";
 
 fn cover_kinds(ui: &mut Ui, c: &mut Cover) {
@@ -586,6 +602,8 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             (BaseKind::Extrusion, "鋁擠型", Icon::Extrusion, "歐規或日規鋁擠型當底座，用滑塊螺帽鎖附"),
         ],
     );
+    let can_shoulder = s.supports_rail_shoulder();
+    let single_guide = s.low_load();
     grid(ui, "base", |ui| {
         let b = &mut s.base;
         if b.kind == BaseKind::Plate {
@@ -595,6 +613,23 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             ui.label("安裝孔");
             ui.checkbox(&mut b.mounting_holes, "M6 沉頭孔").on_hover_text("從上方鎖到機台的孔");
             ui.end_row();
+            if can_shoulder {
+                ui.label("底板定位");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut b.rail_shoulder, "導軌承靠邊").on_hover_text("底板上的凸邊或定位銷貼靠導軌側面，導軌安裝面高度保持不變");
+                    ui.weak(if single_guide { "單軌一側" } else { "兩軌各一側" });
+                });
+                ui.end_row();
+                if b.rail_shoulder {
+                    datum_rows(ui, "底板", &mut b.shoulder_kind, &mut b.shoulder_side);
+                    number_row(ui, "承靠邊凸高", &mut b.shoulder_height, " mm", limits::SHOULDER_HEIGHT, 0.1, "從導軌安裝面向上量到凸邊或定位銷頂面");
+                    if b.shoulder_kind == DatumKind::Pin && s.guide.kind == GuideKind::Rail && s.guide.rail == RailModel::Mgn9h {
+                        ui.label("");
+                        ui.weak("MGN9H 定位銷最高凸出 1.8 mm");
+                        ui.end_row();
+                    }
+                }
+            }
         } else {
             series_rows(ui, "series", &mut b.series);
             if let Some(d) = d.as_ref() {
@@ -686,6 +721,31 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
         };
         auto_row(ui, label, &mut g.spacing, " mm", range, d.as_ref().map(|d| d.spacing), hint);
     });
+    if s.supports_block_shoulder() {
+        grid(ui, "block_datum", |ui| {
+            let c = &mut s.carriage;
+            ui.label("滑台底面");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.block_shoulder, "滑塊承靠邊").on_hover_text("只讓一排滑塊貼靠滑台底面的凸邊或定位銷，另一排不設承靠邊");
+                if !single {
+                    ui.weak("只靠一排");
+                }
+            });
+            ui.end_row();
+            if c.block_shoulder {
+                if !single {
+                    ui.label("滑塊承靠排");
+                    switch_of(ui, "滑塊承靠排 ", &mut c.datum_rail, &[
+                        (Face::Front, "前排", faces[0].2),
+                        (Face::Back, "後排", faces[1].2),
+                    ]);
+                    ui.end_row();
+                }
+                datum_rows(ui, "滑台", &mut c.shoulder_kind, &mut c.shoulder_side);
+                number_row(ui, "滑塊有效凸高", &mut c.shoulder_height, " mm", limits::SHOULDER_HEIGHT, 0.1, "從滑塊頂面向下量到凸邊或定位銷末端。若有墊塊，總凸高會自動加上墊塊厚度");
+            }
+        });
+    }
     section(ui, "④", "傳動");
     keep_guide_offset(s, |s| {
         let now = (s.drive.kind, (s.drive.kind == DriveKind::Screw).then(|| s.drive.screw.kind()));

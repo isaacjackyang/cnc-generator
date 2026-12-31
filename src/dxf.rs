@@ -1,7 +1,9 @@
 //! Drawings of the machined plates as DXF files (R12), one plate per file, in mm.
 //!
 //! Every depth has a layer of its own, so that a CAM program can take them apart: OUTLINE, THRU, `BLIND_<depth>` and `CBORE_<depth>`,
-//! with `_BACK` for holes from the lower side.
+//! with `_BACK` for holes from the lower side. Raised guide datums have projection
+//! lines on `SHOULDER_<height>` and a separate YZ end view on `SECTION`.
+//! Edge drilling is located on NOTES, never projected as a face cut.
 
 use crate::asm::Part;
 use crate::catalog::*;
@@ -21,6 +23,8 @@ impl Dxf {
             "OUTLINE" => 7,
             "THRU" => 1,
             "NOTES" => 8,
+            "SECTION" => 6,
+            n if n.starts_with("SHOULDER_") => 4,
             n if n.starts_with("CBORE") => 5,
             _ => 3,
         };
@@ -93,18 +97,35 @@ fn meaning(r: f64) -> String {
     }
 }
 
+/// Entry coordinates in the drawing's own axes, including plates drawn on YZ or XZ.
+fn side_entry(frame: Frame, back: f64, at: V3, dir: V3) -> String {
+    let p = at - frame.o;
+    let (dx, dy) = (dir.dot(frame.x), dir.dot(frame.y));
+    let side = if dx.abs() > 1.0 - 1e-8 {
+        if dx > 0.0 { "左側" } else { "右側" }.to_string()
+    } else if dy.abs() > 1.0 - 1e-8 {
+        if dy > 0.0 { "下側" } else { "上側" }.to_string()
+    } else {
+        format!("鑽向 ({}, {}, {})", plain(dx, 5), plain(dy, 5), plain(dir.dot(frame.z), 5))
+    };
+    format!("{side}  X={}  Y={}  Z={}", plain(p.dot(frame.x), 5), plain(p.dot(frame.y), 5), plain(p.dot(frame.z) - back, 5))
+}
+
 /// Drawing of a machined plate. Nothing for parts that are only cut to length.
 pub fn drawing(part: &Part) -> Option<String> {
     let b = part.body.as_ref().filter(|b| !b.outline.0.is_empty() && b.inner.is_empty())?;
     let mut d = Dxf { entities: String::new(), layers: BTreeMap::new() };
     d.path("OUTLINE", &b.outline);
     let mut notes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut side_holes = Vec::new();
     for c in &b.cuts {
         let along = c.dir.dot(b.frame.z);
         let last = c.steps.len() - 1;
         let describe = |i: usize, (bore, z): &(Bore, [f64; 2])| {
             let deep = z[1];
-            let what = if bore.wide != V3::ZERO {
+            let what = if c.locating_pin {
+                format!("定位銷 PIN Ø{}", plain(2.0 * bore.r, 3))
+            } else if bore.wide != V3::ZERO {
                 format!("{}×{} R{}", plain(2.0 * (bore.half.norm() + bore.r), 2), plain(2.0 * (bore.wide.norm() + bore.r), 2), bore.r)
             } else if bore.half != V3::ZERO {
                 format!("長孔 {}×{}", plain(2.0 * bore.r, 2), plain(2.0 * (bore.half.norm() + bore.r), 2))
@@ -114,16 +135,20 @@ pub fn drawing(part: &Part) -> Option<String> {
             if i == last && c.through { format!("{what} 貫穿") } else { format!("{what} 深 {}", plain(deep, 2)) }
         };
         let text = c.steps.iter().enumerate().map(|(i, s)| describe(i, s)).collect::<Vec<_>>().join(" ＋ ");
-        let side = if along < -0.5 { "" } else if along > 0.5 { "（背面）" } else { "（側面，位置見 STEP）" };
-        *notes.entry(format!("{text}{side}")).or_default() += 1;
         if along.abs() < 0.5 {
+            let entry = side_entry(b.frame, b.z[0], c.at, c.dir);
+            side_holes.push(format!("{entry}  {text}"));
             continue;
         }
+        let side = if along > 0.5 { "（背面）" } else { "" };
+        *notes.entry(format!("{text}{side}")).or_default() += 1;
         let at = c.at - b.frame.o;
         let at = v2(at.dot(b.frame.x), at.dot(b.frame.y));
         let back = if along > 0.0 { "_BACK" } else { "" };
         for (i, (bore, z)) in c.steps.iter().enumerate() {
-            let layer = if i == last && c.through {
+            let layer = if c.locating_pin {
+                format!("PIN_{}{back}", plain(z[1], 3).replace('.', "_"))
+            } else if i == last && c.through {
                 "THRU".into()
             } else {
                 format!("{}_{}{back}", if i == last { "BLIND" } else { "CBORE" }, plain(z[1], 2).replace('.', "_"))
@@ -135,10 +160,53 @@ pub fn drawing(part: &Part) -> Option<String> {
     let left = points.iter().map(|p| p.x).fold(f64::MAX, f64::min);
     let low = points.iter().map(|p| p.y).fold(f64::MAX, f64::min);
     let h = 3.5;
-    let title = format!("{}  {}  厚 {}", part.name, part.spec, plain(b.z[1] - b.z[0], 2));
-    let lines = std::iter::once(title).chain(notes.iter().map(|(t, n)| format!("{n}× {t}")));
+    if let Some(section) = &b.end_section {
+        let right = points.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        let high = points.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+        let top = section.0.iter().map(|s| s.start().y).fold(0.0, f64::max);
+        let layer = format!("SHOULDER_{}", plain(top, 3).replace('.', "_"));
+        // Only project the raised edges, keeping the drill coordinates and outer cut unmodified.
+        let mut edges: Vec<_> = section.0.iter().map(Seg::start).filter(|p| p.y > 0.0).map(|p| p.x).collect();
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        for y in edges {
+            d.path(&layer, &Path(vec![Seg::Line { a: v2(left, y), b: v2(right, y) }]));
+        }
+        let datum = high + 15.0 - b.z[0];
+        d.path("SECTION", &section.clone().moved(v2(0.0, datum)));
+        d.text(v2(low, datum + top + 4.0), h, "底板端面 Y-Z（孔省略）  承靠邊保留凸起，正面孔深自導軌安裝面起算");
+    }
+    if let Some((rib, drop)) = &b.back_rib {
+        let layer = format!("SHOULDER_{}_BACK", plain(*drop, 3).replace('.', "_"));
+        d.path(&layer, rib);
+        let high = points.iter().map(|p| p.y).fold(f64::MIN, f64::max);
+        let y = high + 15.0 + drop;
+        let top = y + b.z[1] - b.z[0];
+        let (a, c) = rib.0.iter().map(|s| s.start().y).fold((high, low), |(a, b), v| (a.min(v), b.max(v)));
+        d.path("SECTION", &Path::polygon(&[v2(low, y), v2(a, y), v2(a, y - drop), v2(c, y - drop),
+            v2(c, y), v2(high, y), v2(high, top), v2(low, top)]));
+        d.text(v2(low, top + 4.0), h, "滑台板 Y-Z 剖面（孔省略）  背面保留滑塊承靠凸邊，背面孔深自滑台底面起算");
+    }
+    let thickness = if b.end_section.is_some() { "安裝面以下厚" } else if b.back_rib.is_some() { "本體厚" } else { "厚" };
+    let title = format!("{}  {}  {thickness} {}", part.name, part.spec, plain(b.z[1] - b.z[0], 2));
+    let datum = (!side_holes.is_empty()).then(|| "側孔入口（mm）  X、Y 採圖面座標，Z 從背面朝正面量".to_string());
+    let lines = std::iter::once(title).chain(notes.iter().map(|(t, n)| format!("{n}× {t}"))).chain(datum).chain(side_holes);
     for (i, line) in lines.enumerate() {
         d.text(v2(left, low - (i as f64 + 2.0) * 1.7 * h), h, &line);
     }
     Some(d.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_tap_entries_use_the_drawing_axes_and_the_back_as_depth_datum() {
+        let xy = across(V3::Z);
+        assert_eq!(side_entry(xy, 38.0, v3(-52.5, -21.25, 43.0), V3::X), "左側  X=-52.5  Y=-21.25  Z=5");
+        assert_eq!(side_entry(xy, 38.0, v3(52.5, 21.25, 43.0), -V3::X), "右側  X=52.5  Y=21.25  Z=5");
+        let yz = across(V3::X);
+        assert_eq!(side_entry(yz, -220.0, v3(-214.0, -16.0, 40.5), -V3::Z), "上側  X=-16  Y=40.5  Z=6");
+    }
 }

@@ -21,6 +21,53 @@ pub fn base_text(s: &AxisSpec, d: &crate::layout::Dims) -> String {
     format!("鋁擠型 {} {}×{}，{} 支（{known}）", s.base.series.label_zh(), g * s.base.high as f64, g * d.cells as f64, d.profiles)
 }
 
+/// Only integral ribs require thicker stock. Separate pins leave the plate dimensions unchanged.
+pub(crate) fn plate_thicknesses(s: &AxisSpec, d: &crate::layout::Dims) -> [f64; 2] {
+    let stock = |plate, kind, rise| if kind == DatumKind::Rib { plate + rise } else { plate };
+    [
+        stock(d.base_height, s.base.shoulder_kind, s.rail_shoulder_height()),
+        stock(d.carriage[2], s.carriage.shoulder_kind, d.block_datum_drop),
+    ]
+}
+
+pub(crate) fn plate_sizes(s: &AxisSpec, d: &crate::layout::Dims) -> [String; 2] {
+    let [base, carriage] = plate_thicknesses(s, d);
+    [plain(base, if s.rail_shoulder_height() > 0.0 { 4 } else { 1 }), plain(carriage, if s.block_shoulder_height() > 0.0 { 4 } else { 1 })]
+}
+
+pub(crate) fn shoulder_rows(s: &AxisSpec, d: &crate::layout::Dims) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let [base, carriage] = plate_sizes(s, d);
+    let diameter = crate::layout::DATUM_PIN_DIAMETER;
+    let rise = s.rail_shoulder_height();
+    if rise > 0.0 {
+        let side = match (s.low_load(), s.base.shoulder_side) {
+            (true, DatumSide::Inward) => "導軌內側（靠螺桿的一側）",
+            (true, DatumSide::Outward) => "導軌外側（遠離螺桿的一側）",
+            (false, DatumSide::Inward) => "兩支導軌內側",
+            (false, DatumSide::Outward) => "兩支導軌外側",
+        };
+        let (kind, thickness) = match s.base.shoulder_kind {
+            DatumKind::Rib => (format!("一體式凸邊 {} 道", s.guide_count()), format!("底面至導軌安裝面 {} mm，含承靠邊總厚 {base} mm", plain(d.base_height, 4))),
+            DatumKind::Pin => (format!("Ø{diameter} mm 定位銷（PIN），每軌 2 支，共 {} 支", s.guide_count() * 2), format!("底板厚 {base} mm")),
+        };
+        rows.push(("導軌承靠邊", format!("{side}，{kind}，凸高 {rise} mm，{thickness}")));
+    }
+    let contact = s.block_shoulder_height();
+    if contact > 0.0 {
+        let rail = if s.block_datum_rail() == Face::Front { "前排" } else { "後排" };
+        let side = if s.carriage.shoulder_side == DatumSide::Inward { "內側" } else { "外側" };
+        let kind = match s.carriage.shoulder_kind {
+            DatumKind::Rib => "一體式凸邊".into(),
+            DatumKind::Pin => format!("Ø{diameter} mm 定位銷（PIN），每個滑塊 2 支，共 {} 支", s.guide.blocks * 2),
+        };
+        let drop = plain(d.block_datum_drop, 4);
+        let spacer = plain((d.block_datum_drop - contact).max(0.0), 4);
+        rows.push(("滑塊承靠邊", format!("僅{rail} {} 個滑塊{side}，{kind}，有效凸高 {contact} mm，墊塊厚 {spacer} mm，向下總凸高 {drop} mm，滑台板總厚 {carriage} mm", s.guide.blocks)));
+    }
+    rows
+}
+
 fn cover_count(c: &Cover, i: usize, count: u32) -> String {
     let (unit, input) = if c.steel(i) { ("節", c.sections_at(i)) } else { ("褶", c.folds_at(i)) };
     let mode = if input == 0 { "自動計算" } else { "手動輸入" };
@@ -107,6 +154,50 @@ fn cover_dimension(input: f64, actual: f64) -> String {
     }
 }
 
+/// A and B are the two tabs on each connection, in the order used by the axis model.
+pub(crate) const COVER_HOLE_IDS: [&str; 4] = ["A1", "A2", "B1", "B2"];
+
+/// Keep the same hole IDs in the drawings summary and the machine-readable report.
+pub(crate) fn cover_holes(k: &crate::layout::CoverDims, i: usize, compact: bool) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let fixed = if k.extension[i] > 0.0 { "延伸支架" } else { "端板" };
+    for (j, label, spacing, target) in [
+        (0, ["尾端固定孔", "馬達端固定孔"][i], ["尾端固定孔距", "馬達端固定孔距"][i], fixed),
+        (1, ["尾端隨動孔", "馬達端隨動孔"][i], ["尾端隨動孔距", "馬達端隨動孔距"][i], "滑台板"),
+    ] {
+        let holes = &k.mounts[i][j];
+        let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+        for (id, hole) in COVER_HOLE_IDS.into_iter().zip(holes) {
+            let Some(b) = hole else { continue };
+            let mut text = format!("Ø{} mm 通孔配 M{}", plain(b.clearance, 3), b.diameter);
+            if !compact {
+                let depth = if b.through { "貫穿".into() } else { format!("底孔深 {} mm", plain(b.depth, 3)) };
+                text += &format!(" 牙孔（{depth}），螺絲 M{}×{} mm", b.diameter, plain(b.length, 3));
+            }
+            if let Some((_, ids)) = groups.iter_mut().find(|(spec, _)| *spec == text) {
+                ids.push(id);
+            } else {
+                groups.push((text, vec![id]));
+            }
+        }
+        let count = holes.iter().flatten().count();
+        let detail = match groups.as_slice() {
+            [] => continue,
+            [(spec, _)] => spec.clone(),
+            _ => groups.iter().map(|(spec, ids)| format!("{} {spec}", ids.join("、"))).collect::<Vec<_>>().join("，"),
+        };
+        rows.push((label, format!("鎖入{target}，共 {count} 孔，{detail}")));
+        if !compact && let [Some(a1), Some(a2), Some(b1), Some(b2)] = holes {
+            let distance = |a: &crate::layout::CoverBolt, b: &crate::layout::CoverBolt| plain((b.at - a.at).norm(), 3);
+            rows.push((spacing, format!(
+                "孔口中心距，同片 A1–A2 {} mm、B1–B2 {} mm，跨片 A1–B1 {} mm、A2–B2 {} mm",
+                distance(a1, a2), distance(b1, b2), distance(a1, b1), distance(a2, b2)
+            )));
+        }
+    }
+    rows
+}
+
 /// Report physical ends independently of the motor's left/right orientation.
 pub(crate) fn cover_mounts(s: &AxisSpec, d: &crate::layout::Dims) -> Vec<(&'static str, String)> {
     let Some(k) = d.cover.as_ref() else { return Vec::new() };
@@ -133,6 +224,7 @@ pub(crate) fn cover_mounts(s: &AxisSpec, d: &crate::layout::Dims) -> Vec<(&'stat
             let label = if i == 0 { "尾端剪刀機構" } else { "馬達端剪刀機構" };
             rows.push((label, format!("單支連桿兩端孔中心距 {} mm", plain(k.scissors_length[i], 4))));
         }
+        rows.extend(cover_holes(k, i, false));
         if !show_lengths { continue; }
         let mount = if s.cover.economy {
             let mode = match input {
@@ -364,11 +456,12 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
         (None, Some(k)) => format!("端板內裝 {} 軸承", k.bearing.name),
         _ => "—".into(),
     };
+    let [base_stock, carriage_stock] = plate_sizes(s, d);
     let mut list = vec![
         ("底座材料", base_text(s, d)),
         ("滑台／其他板件", format!("{}／{}", s.carriage.material.label_zh(), s.plates.label_zh())),
-        ("底座", format!("{} {} × {} × {} mm", s.base.kind.label_zh(), p(d.base_length, 1), p(d.base_width, 1), p(d.base_height, 1))),
-        ("滑台", format!("{} × {} × {} mm", p(d.carriage[0], 1), p(d.carriage[1], 1), p(d.carriage[2], 1))),
+        ("底座", format!("{} {} × {} × {base_stock} mm", s.base.kind.label_zh(), p(d.base_length, 1), p(d.base_width, 1))),
+        ("滑台", format!("{} × {} × {carriage_stock} mm", p(d.carriage[0], 1), p(d.carriage[1], 1))),
         ("導軌", guide),
         ("傳動", drive),
         ("螺桿兩端", ends),
@@ -377,6 +470,7 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
         (if k.stepper() { "保持扭矩" } else { "額定／峰值扭矩" }, if k.stepper() { format!("{} N·m", p(k.torque, 3)) } else { format!("{}／{} N·m", p(k.torque, 3), p(k.peak, 3)) }),
         ("馬達電流", format!("{} A", p(k.current, 2))),
     ];
+    list.extend(shoulder_rows(s, d));
     if s.low_load() {
         let placement = if s.split_guide() {
             format!("分置兩側，螺桿偏{} {} mm", if d.screw_y < 0.0 { "前" } else { "後" }, p(d.screw_y.abs(), 2))
@@ -635,6 +729,7 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
         list.push("螺桿以一端固定、一端支撐計算。".into());
     }
     if d.cover.is_some() {
+        list.push("護罩的固定端與隨動端各有兩片鎖片（A、B），每片鑽兩個通孔。固定端鎖入端板或延伸支架，隨動端鎖入滑台板。孔口中心距量自指定兩個螺牙孔的入口中心，底孔深為攻牙前的鑽孔深度。裝配前請核對廠商孔位及螺絲長度。".into());
         list.push("伸縮護罩為外購件。各端收合長為該端護罩完全收合的尺寸。所需展開長包含過衝及擋塊容許壓縮量。護罩依各節移動比例估算移動質量，風琴罩取一半。固定件與導引機構的細節請向供應商核對。推力計算未計入護罩的摩擦阻力。".into());
         list.push("底部間隙是護罩裙邊下緣至基準底座頂面的垂直距離。調整底部間隙時，自動外高會隨之改變，保持上緣位置。手動外高維持指定高度，整組護罩隨裙邊升降。".into());
         if (0..2).any(|i| s.cover.steel(i)) {

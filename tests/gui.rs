@@ -110,6 +110,9 @@ fn cover_styles_switch_and_keep_the_travel() {
         assert_eq!(base_length(&h) > initial, kind != CoverKind::None);
         assert_eq!(has(&h, "風琴罩"), kind == CoverKind::Bellows);
         assert_eq!(has(&h, "伸縮護罩"), matches!(kind, CoverKind::UShape | CoverKind::Roof));
+        for tab in ["護罩固定端鎖片", "護罩滑台端鎖片"] {
+            assert_eq!(has(&h, tab), kind != CoverKind::None);
+        }
     }
     assert_eq!(base_length(&h), initial);
 }
@@ -1004,6 +1007,87 @@ fn split_guide_is_a_narrower_single_screw_option() {
 }
 
 #[test]
+fn rail_shoulder_follows_plate_and_guide_selection() {
+    let mut h = open(small());
+    let visible = |h: &Window| h.query_by_role_and_label(Role::SpinButton, "承靠邊凸高").is_some();
+    assert!(!h.state().spec().base.rail_shoulder && !visible(&h));
+    toggle_cover(&mut h, "導軌承靠邊");
+    assert!(visible(&h));
+    assert_eq!(h.state().spec().rail_shoulder_height(), 2.0);
+    assert!(h.query_by_label("雙軌靠內，凸邊 2 mm").is_some());
+    assert!(h.query_by_label("底板總高").is_some());
+    enter_cover_value(&mut h, "承靠邊凸高", "1.5");
+    assert_eq!(h.state().spec().rail_shoulder_height(), 1.5);
+    click(&mut h, "SBR 導軌");
+    assert!(visible(&h));
+    assert_eq!(h.state().spec().rail_shoulder_height(), 1.5);
+    click(&mut h, "單軌（低負載）");
+    assert!(h.query_by_label("單軌靠內，凸邊 1.5 mm").is_some());
+    click(&mut h, "雙軌");
+    for (off, on) in [("光軸", "線性滑軌"), ("鋁擠型", "板材")] {
+        click(&mut h, off);
+        assert!(h.query_by_label("導軌承靠邊").is_none() && !visible(&h));
+        assert_eq!(h.state().spec().rail_shoulder_height(), 0.0);
+        click(&mut h, on);
+        assert!(visible(&h));
+        assert_eq!(h.state().spec().rail_shoulder_height(), 1.5);
+    }
+    toggle_cover(&mut h, "導軌承靠邊");
+    assert!(!visible(&h) && h.query_by_label("底板總高").is_none());
+    assert_eq!(h.state().spec().base.shoulder_height, 1.5);
+}
+
+#[test]
+fn rail_shoulder_and_block_shoulder_are_independent() {
+    let mut h = open(small());
+    let choose_row = |h: &Window| h.query_by_role_and_label(Role::RadioButton, "滑塊承靠排 後排").is_some();
+    assert!(!choose_row(&h));
+    toggle_cover(&mut h, "滑塊承靠邊");
+    assert!(choose_row(&h));
+    assert_eq!(h.state().spec().block_shoulder_height(), 2.0);
+    assert_eq!(h.state().spec().rail_shoulder_height(), 0.0);
+    click(&mut h, "滑塊承靠排 後排");
+    click(&mut h, "滑台承靠方向 靠外");
+    click(&mut h, "滑台承靠方式 PIN");
+    enter_cover_value(&mut h, "滑塊有效凸高", "1.5");
+    assert!(h.query_by_label("後排靠外，PIN 有效 1.5 mm").is_some());
+    let upper = h.state().spec().carriage.clone();
+    assert_eq!(upper.datum_rail, Face::Back);
+    assert_eq!(upper.shoulder_kind, DatumKind::Pin);
+    assert_eq!(upper.shoulder_side, DatumSide::Outward);
+    assert_eq!(upper.shoulder_height, 1.5);
+    toggle_cover(&mut h, "導軌承靠邊");
+    assert!(h.query_by_label("雙軌靠內，凸邊 2 mm").is_some());
+    assert!(has(&h, "滑塊定位銷") && !has(&h, "導軌定位銷"));
+    click(&mut h, "底板承靠方式 PIN");
+    click(&mut h, "底板承靠方向 靠外");
+    assert_eq!(h.state().spec().carriage, upper);
+    assert!(has(&h, "滑塊定位銷") && has(&h, "導軌定位銷"));
+    assert!(h.query_by_label("底板含銷總高").is_some());
+    click(&mut h, "單軌（低負載）");
+    assert!(!choose_row(&h));
+    assert_eq!(h.state().spec().block_datum_rail(), Face::Front);
+    click(&mut h, "雙軌");
+    assert_eq!(h.state().spec().block_datum_rail(), Face::Back);
+    click(&mut h, "光軸");
+    assert!(h.query_by_label("滑塊承靠邊").is_none());
+    click(&mut h, "SBR 導軌");
+    assert_eq!(h.state().spec().carriage, upper);
+    toggle_cover(&mut h, "滑塊承靠邊");
+    assert!(!has(&h, "滑塊定位銷") && has(&h, "導軌定位銷"));
+    assert!(!choose_row(&h));
+}
+
+#[test]
+fn rail_shoulder_preview() {
+    draw_windows([
+        ("window_rail_shoulder", Spec::parse(include_str!("../docs/範例/上下承靠_SBR.json")).unwrap()),
+        ("window_block_shoulder", Spec::parse(include_str!("../docs/範例/上下承靠_線性滑軌.json")).unwrap()),
+        ("window_cover_mounts", Spec::parse(include_str!("../docs/範例/護罩鎖付_端板與延伸支架.json")).unwrap()),
+    ], false);
+}
+
+#[test]
 fn sbr_guides_and_matching_blocks_can_be_chosen() {
     let mut h = open(small());
     click(&mut h, "SBR 導軌");
@@ -1424,8 +1508,9 @@ fn draw_windows(all: impl IntoIterator<Item = (&'static str, Spec)>, move_slide:
     for (name, spec) in all {
         let height = if name.starts_with("window_cover") || name == "window_mechanical" { 1600.0 } else { 1420.0 };
         let mut h = Harness::builder().with_size([1480.0, height]).with_theme(eframe::egui::Theme::Light).build_eframe(move |cc| App::new(&cc.egui_ctx, Options { spec: Some(spec.into()), screenshot: None }));
-        wait(&mut h, |a| a.settled() && a.machine().is_some_and(|m| m.known_clashes().is_some()));
-        assert!(h.state().machine().unwrap().clashes().is_empty());
+        wait(&mut h, |a| a.settled() && (a.error().is_some() || a.machine().is_some_and(|m| m.known_clashes().is_some())));
+        assert_eq!(h.state().error(), None, "{name}");
+        assert!(h.state().machine().unwrap().clashes().is_empty(), "{name}");
         if name == "window_cover_linkage" {
             toggle_cover(&mut h, "隱藏罩板");
             // The links travel in the horizontal plane, just below each panel.

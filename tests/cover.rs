@@ -114,11 +114,17 @@ fn check_cover_extremes(m: &Model) {
                 }
                 let axial = l.parts[i.part].solid.vertices.iter().map(|v| to(*v).x * side);
                 if kind == CoverKind::Bellows && x * side == -crash {
-                    // A valley, then one peak and one valley per fold.
+                    // A straight attachment hem at either end, plus one
+                    // peak and one valley per fold.
                     let mut rings: Vec<_> = axial.clone().collect();
                     rings.sort_by(f64::total_cmp);
                     rings.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-                    assert_eq!(rings.len(), 2 * c.counts[index] as usize + 1);
+                    assert_eq!(rings.len(), 2 * c.counts[index] as usize + 3);
+                    let end = rings.len() - 1;
+                    assert!(rings[1] > rings[0] && rings[end] > rings[end - 1]);
+                    let hems = [rings[1], rings[end - 1]];
+                    rings.remove(end - 1);
+                    rings.remove(1);
                     for fold in rings.windows(3).step_by(2) {
                         assert!(fold[2] - fold[0] <= s.cover.pitch_at(index) + 1e-6);
                     }
@@ -134,6 +140,7 @@ fn check_cover_extremes(m: &Model) {
                         (outer, top(outer))
                     };
                     let (valley, peak) = (corner(rings[0]), corner(rings[1]));
+                    assert_eq!(hems.map(corner), [valley; 2]);
                     let depth = s.cover.resolved_depth(index);
                     assert!((peak.0 - valley.0 - depth).abs() < 1e-6);
                     assert!((peak.1 - valley.1 - depth).abs() < 1e-6);

@@ -1,0 +1,14 @@
+{
+  "travel_mode": "usable",
+  "travel": 300,
+  "margin": 10,
+  "base": { "kind": "plate", "rail_shoulder": true, "shoulder_height": 2 },
+  "cover": {
+    "kind_tail": "roof",
+    "scissors_tail": true,
+    "kind_motor": "bellows",
+    "economy": true,
+    "extension_tail": 0,
+    "extension_motor": 20
+  }
+}

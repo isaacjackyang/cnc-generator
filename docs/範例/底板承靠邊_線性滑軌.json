@@ -1,0 +1,4 @@
+{
+  "base": {"kind": "plate", "rail_shoulder": true, "shoulder_height": 2},
+  "guide": {"kind": "rail", "rail": "mgn12h"}
+}

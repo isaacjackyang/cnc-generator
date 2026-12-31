@@ -974,7 +974,11 @@ fn meaning(name: &str) -> &'static str {
         "Z 軸總重（含負載）" => "搭在另一支軸上的 Z 軸總質量，那支軸要推動它",
         "可用／機械行程" => "可用行程是平常能走的距離；機械行程是撞到端板前的總距離",
         "兩端實際預留" => "可用行程的每一端到機械極限保留的距離",
-        "底座 長×寬×高" => "底座外形，長度沿著行程方向",
+        "底座 長×寬×高" => "長度沿著行程方向。板材高度量到導軌安裝面，不含凸邊或定位銷的凸高",
+        "底板承靠" => "每支導軌各靠一側，凸高從底板的導軌安裝面向上量",
+        "底板總高" | "底板含銷總高" => "從底板底面量到凸邊或定位銷頂面，等於板厚加上凸高",
+        "滑塊承靠" => "只選一排滑塊作定位基準，所列有效凸高從滑塊頂面往下量，不含墊塊",
+        "滑台下凸總高" => "從滑台底面量到凸邊或定位銷末端，等於滑塊墊塊厚度加上有效凸高",
         "滑台 長×寬×厚" => "滑台板外形，長度沿著行程方向",
         "滑台頂面高度" => "滑台頂面離底座底面多高",
         "導軌配置" => "導軌與螺桿的數量，以及滑塊總數",
@@ -987,6 +991,8 @@ fn meaning(name: &str) -> &'static str {
         "板厚／搭接" => "每節護罩的板厚，以及展開時相鄰兩節重疊的長度",
         "節間間隙" => "相鄰兩節護罩之間的間隙",
         "內部機構" => "讓各節護罩一起動的機構",
+        "固定孔" => "固定端兩片鎖片各有 2 個通孔，對準端板或延伸支架的螺牙孔。各片孔距、底孔深及螺絲長度見零件表",
+        "隨動孔" => "隨動端兩片鎖片各有 2 個通孔，對準滑台板的螺牙孔。各片孔距、底孔深及螺絲長度見零件表",
         "屋脊高" => "屋脊比兩側簷口高多少",
         "褶距上限" => "風琴罩展開時，每一褶最長多少",
         "膜厚／褶深" => "風琴罩膜材的厚度，以及褶谷到褶峰的深度",
@@ -1125,6 +1131,24 @@ fn axis_sizes(m: &Model) -> Pairs {
         ("滑台 長×寬×厚", format!("{} × {} × {}", plain(d.carriage[0], 1), plain(d.carriage[1], 1), mm(d.carriage[2]))),
         ("滑台頂面高度", mm(d.base_height + d.carriage_z + d.carriage[2])),
     ];
+    let shoulder = m.spec.rail_shoulder_height();
+    if shoulder > 0.0 {
+        let b = &m.spec.base;
+        let rails = if m.spec.low_load() { "單軌" } else { "雙軌" };
+        let total = if b.shoulder_kind == DatumKind::Pin { "底板含銷總高" } else { "底板總高" };
+        rows.push(("底板承靠", format!("{rails}{}，{} {} mm", b.shoulder_side.label_zh(), b.shoulder_kind.label_zh(), plain(shoulder, 3))));
+        rows.push((total, format!("{} mm", plain(d.base_height + shoulder, 3))));
+    }
+    let effective = m.spec.block_shoulder_height();
+    if effective > 0.0 {
+        let c = &m.spec.carriage;
+        let row = if m.spec.block_datum_rail() == Face::Front { "前排" } else { "後排" };
+        rows.push(("滑塊承靠", format!("{row}{}，{} 有效 {} mm", c.shoulder_side.label_zh(), c.shoulder_kind.label_zh(), plain(effective, 3))));
+        let spacer = d.block_datum_drop - effective;
+        if spacer > 1e-6 {
+            rows.push(("滑台下凸總高", format!("{} mm（含墊塊 {} mm）", plain(d.block_datum_drop, 3), plain(spacer, 3))));
+        }
+    }
     if m.spec.low_load() {
         let placement = if m.spec.split_guide() { "分置兩側" } else { "螺桿置中" };
         rows.push(("導軌配置", format!("單軌＋單螺桿，滑塊 {} 個", m.spec.block_count())));
@@ -1175,6 +1199,7 @@ fn axis_sizes(m: &Model) -> Pairs {
             let clearance = ["尾端最小間隙", "馬達端最小間隙"][i];
             rows.push((clearance, format!("左右各 {} mm，上方 {} mm", plain(cover.side_clearance_at(i), 3), plain(cover.top_clearance_at(i), 3))));
             rows.push((["尾端底部間隙", "馬達端底部間隙"][i], format!("{} mm", plain(cover.bottom_clearance_at(i), 3))));
+            rows.extend(crate::book::cover_holes(c, i, true));
             if cover.economy {
                 let bracket = ["尾端外移／補回", "馬達端外移／補回"][i];
                 rows.push((bracket, format!("{} ／ {} mm", plain(c.extension[i], 3), plain(c.extra[i], 3))));

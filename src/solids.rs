@@ -535,6 +535,8 @@ pub struct Cut {
     /// Shape and depths of every step.
     pub steps: Vec<(Bore, [f64; 2])>,
     pub through: bool,
+    /// A precision locating bore, not a clearance or tapping drill.
+    pub locating_pin: bool,
 }
 
 impl Cut {
@@ -578,6 +580,10 @@ pub struct Body {
     pub solid: Solid,
     pub outline: Path,
     pub inner: Vec<Path>,
+    /// Optional YZ end view of a plate profiled along X. The main view and drilling datum stay in XY.
+    pub end_section: Option<Path>,
+    /// Raised strip on the back of a plate, in drawing XY and projection below the seating plane.
+    pub back_rib: Option<(Path, f64)>,
     /// Frame of the outline, whose Z is the direction of the thickness.
     pub frame: Frame,
     pub z: [f64; 2],
@@ -606,7 +612,7 @@ impl Body {
             return Err("零件的厚度或長度太小 (a part is too thin or too short)".into());
         }
         let solid = plate(&outline, &inner, z, tol)?.mapped(&frame);
-        Ok(Body { solid, outline, inner, frame, z, cuts: Vec::new(), tol })
+        Ok(Body { solid, outline, inner, end_section: None, back_rib: None, frame, z, cuts: Vec::new(), tol })
     }
 
     /// The hole that these steps give, or nothing if it does not fit. `through`: the last step goes to the other side.
@@ -632,13 +638,13 @@ impl Body {
         } else if z > depth - WALL {
             return None;
         }
-        let cut = Cut { at, dir, steps: all, through };
+        let cut = Cut { at, dir, steps: all, through, locating_pin: false };
         self.cuts.iter().all(|c| cut.clear_of(c)).then_some((cut, entry, exit))
     }
 
     /// A finished solid that gets holes.
     pub fn of(solid: Solid, tol: f64) -> Body {
-        Body { solid, outline: Path(Vec::new()), inner: Vec::new(), frame: across(V3::Z), z: [0.0; 2], cuts: Vec::new(), tol }
+        Body { solid, outline: Path(Vec::new()), inner: Vec::new(), end_section: None, back_rib: None, frame: across(V3::Z), z: [0.0; 2], cuts: Vec::new(), tol }
     }
 
     /// The next face that looks away from a point, and how far it is. A slanted face counts only if there is no other one, and with

@@ -1,18 +1,32 @@
 //! One independently sized cover at each installed end of the axis.
 //! Local X is across the way, Y is up and Z points from the end plate to the carriage.
 
-use crate::asm::{Asm, Head, Layer, Look, Material, Motion, PLATE};
+use crate::asm::{Asm, Head, Layer, Look, Material, Motion, PLATE, STEEL};
 use crate::brep::{FaceMesh, Solid, Surface};
-use crate::catalog::{M3, M4};
+use crate::catalog::{Metric, M3, M4};
 use crate::geom::*;
 use crate::layout::Dims;
-use crate::params::{AxisSpec, Cover, CoverKind, TravelMode, limits::{COVER_CLOSED, COVER_SECTIONS, TRAVEL}};
-use crate::solids::{Body, Frame, Path, finished, flat, plate, revolve, round};
+use crate::params::{AxisSpec, Cover, CoverKind, Side, TravelMode, limits::{COVER_CLOSED, COVER_SECTIONS, TRAVEL}};
+use crate::solids::{Body, Frame, Path, finished, flat, plate, revolve};
+
+/// One paired clearance hole and tap, in the assembled axis at mid-stroke.
+#[derive(Clone, Copy, Debug)]
+pub struct CoverBolt {
+    pub at: V3,
+    pub dir: V3,
+    pub diameter: f64,
+    pub clearance: f64,
+    pub length: f64,
+    pub depth: f64,
+    pub through: bool,
+}
 
 /// Per-end dimensions include overrun and full stop compression. Pairs are
 /// ordered [tail, motor] before any rotation. Uninstalled ends contribute zero.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CoverDims {
+    /// [tail / motor][fixed / moving][A1, A2 on the first tab, B1, B2 on the second].
+    pub mounts: [[[Option<CoverBolt>; 4]; 2]; 2],
     /// Largest count, packed length and opening among installed ends.
     pub count: u32,
     pub closed: f64,
@@ -291,9 +305,19 @@ fn bellows(half: f64, eave: f64, skin: f64, depth: f64, length: f64, folds: u32)
     let mut s = Solid::default();
     let mut last = Vec::new();
     let mut rim = Vec::new();
-    for k in 0..=2 * folds {
-        let d = if k % 2 == 0 { 0.0 } else { depth };
-        let z = length * (k as f64 / (2 * folds) as f64 - 0.5);
+    // Leave a straight fabric hem inside each terminal half-fold so an
+    // inward-facing tab bears on an area, not just the edge of the valley.
+    let half_pitch = length / (2 * folds) as f64;
+    let hem = (0.25 * half_pitch).min(1.0);
+    let end = 2 * folds + 2;
+    for k in 0..=end {
+        let (z, d) = match k {
+            0 => (-0.5 * length, 0.0),
+            1 => (-0.5 * length + hem, 0.0),
+            _ if k == end - 1 => (0.5 * length - hem, 0.0),
+            _ if k == end => (0.5 * length, 0.0),
+            _ => (half_pitch * (k - 1) as f64 - 0.5 * length, if k % 2 == 0 { depth } else { 0.0 }),
+        };
         let pts: Vec<_> = section(half + d, eave + d, 0.0, skin).into_iter().map(|p| s.vertex(p.with_z(z))).collect();
         let n = pts.len();
         let edges: Vec<_> = (0..n).map(|i| (s.line(pts[i], pts[(i + 1) % n]), true)).collect();
@@ -310,7 +334,7 @@ fn bellows(half: f64, eave: f64, skin: f64, depth: f64, length: f64, folds: u32)
                 s.face(Surface::Plane { origin, normal, xdir }, true, vec![outline], FaceMesh::Planar);
             }
         }
-        if k == 2 * folds {
+        if k == end {
             flat(&mut s, z, true, vec![edges.clone()]);
         }
         (last, rim) = (pts, edges);
@@ -381,6 +405,156 @@ fn scissors(a: &mut Asm, p: Profile, count: u32, length: f64, sheet: f64, mid: f
     Ok(())
 }
 
+const TAB_NAMES: [&str; 2] = ["護罩固定端鎖片", "護罩滑台端鎖片"];
+const RETURN: f64 = 0.8;
+
+/// Check both parallel fasteners before cutting anything. Their spacing
+/// also has to leave clearance between the two low heads.
+fn attach(a: &mut Asm, host: usize, moving: bool, m: Metric, corners: [V3; 2], holes: [V3; 2], dir: V3) -> Result<Option<[CoverBolt; 2]>, String> {
+    let grip = (corners[1] - corners[0]).dot(dir).abs();
+    let thread = Layer::Tap(host, 2.0 * m.d);
+    if (holes[1] - holes[0]).norm() < m.low[0] + 0.5 || holes.iter().any(|&at|
+        a.plan(m, at - dir * grip, dir, &[Layer::Own(grip), thread], Head::LowProud).is_none()
+    ) { return Ok(None); }
+    let tab = a.block(TAB_NAMES[moving as usize], STEEL, dir, corners[0], corners[1], 0.0)?;
+    let layers = [Layer::Clear(tab, V3::ZERO), thread];
+    let mut drill = |at| -> Result<CoverBolt, String> {
+        let length = a.bolt_with_length(m, at - dir * grip, dir, &layers, Head::LowProud)?;
+        let cut = a.body(host).cuts.last().expect("tapped cover screw");
+        Ok(CoverBolt { at, dir, length, diameter: m.d, clearance: m.clear, depth: cut.steps[0].1[1], through: cut.through })
+    };
+    Ok(Some([drill(holes[0])?, drill(holes[1])?]))
+}
+
+/// Find a pair of accessible seats on the real end plate or carriage. The
+/// rigid tabs never stretch with the bellows. Use the last (outer) steel
+/// sheet on the carriage and the first sheet on the stationary plate.
+struct MountFace {
+    host: usize,
+    moving: bool,
+    side: f64,
+    p: Profile,
+    bottom: f64,
+    flexible: bool,
+    linkage: bool,
+    short_stack: bool,
+    center: f64,
+    stroke: f64,
+}
+
+impl MountFace {
+    fn tab(&self, a: &mut Asm, boxes: &[(Motion, V3, V3)], sign: f64) -> Result<[CoverBolt; 2], String> {
+        let (_, mut lo, hi) = boxes[self.host];
+        // The locating rib below a slide does not extend the plate's end face.
+        if self.moving { lo.z = a.body(self.host).z[0]; }
+        let into = if self.moving { -self.side } else { self.side };
+        let x = if into > 0.0 { lo.x } else { hi.x };
+        let wall = if sign > 0.0 { hi.y } else { -lo.y };
+        let p = self.p;
+        let outer = self.moving && !self.flexible;
+        let rim = p.half + if outer { p.out } else { 0.0 };
+        let eave = self.bottom + p.eave + if outer { p.lift } else { 0.0 };
+        let point = |u: f64, y: f64, z: f64| v3(x + into * u, sign * y, z);
+        let clear = |l: V3, h: V3| !boxes.iter().enumerate().any(|(i, &(motion, b, c))| {
+            if i == self.host { return false; }
+            // The carriage starts in its own coordinate frame. Shift only
+            // obstacles on the other frame, including asymmetric overrun.
+            let relative = f64::from(u8::from(motion.rides())) - f64::from(u8::from(self.moving));
+            let dx = relative * self.center;
+            let sweep = relative.abs() * self.stroke;
+            let overlaps = |u: f64, v: f64, lo, hi| u.max(v) > lo + 1e-6 && u.min(v) < hi - 1e-6;
+            overlaps(l.x, h.x, b.x + dx - sweep, c.x + dx + sweep) && overlaps(l.y, h.y, b.y, c.y) && overlaps(l.z, h.z, b.z, c.z)
+        });
+        let pair = |a: &mut Asm, m: Metric, rect: [V3; 2], holes: [V3; 2], dir: V3| {
+            if !clear(rect[0], rect[1]) { return Ok(None); }
+            let grip = (rect[1] - rect[0]).dot(dir).abs();
+            let r = (v3(1.0, 1.0, 1.0) - dir * dir.dot(v3(1.0, 1.0, 1.0))) * (0.5 * m.low[0] + 0.2);
+            for at in holes {
+                let seat = at - dir * grip;
+                if !clear(seat - r, seat + r - dir * m.low[1]) { return Ok(None); }
+            }
+            attach(a, self.host, self.moving, m, rect, holes, dir)
+        };
+        for m in [M4, M3] {
+            let r = 0.5 * m.low[0] + 0.5;
+            let pitches = [10.0, 2.0 * r, 12.0, 16.0];
+            let min_z = (lo.z + r).max(self.bottom + r);
+            // At full compression the last pair of links sweeps under the
+            // carriage-side roof, even when the screw clears the sheet.
+            let keep = if self.linkage && self.moving { LINK_DEPTH } else { 0.0 };
+            let max_z = (hi.z - r).min(self.bottom + p.eave - keep - r);
+            // A thin return at the rim keeps even the one-millimetre terminal
+            // step free to telescope. The head lies inside the smallest skin.
+            for n in 0..=((max_z - min_z) * 2.0).floor() as i32 {
+                let z = if self.short_stack && !self.moving { min_z + 0.5 * n as f64 } else { max_z - 0.5 * n as f64 };
+                let edge = (wall - r - if self.moving { 4.0 } else { 0.5 }).min(p.half - r - 0.5);
+                for j in 0..=(edge - r - 2.0).floor() as i32 {
+                    let y = edge - j as f64;
+                    for pitch in pitches {
+                        // In a narrow plate a vertical pair may be the only
+                        // way past the bearing or motor pilot.
+                        for (y2, z2) in [(y - pitch, z), (y, z - pitch)] {
+                            if y2 < r + 2.0 || z2 < min_z { continue; }
+                            let holes = [point(0.0, y, z), point(0.0, y2, z2)];
+                            let corner = point(-RETURN, y2 - r, z2 - r);
+                            let rect = [corner, point(0.0, rim, z + r)];
+                            if let Some(b) = pair(a, m, rect, holes, V3::X * into)? { return Ok(b); }
+                            if self.flexible {
+                                let rect = [corner, point(0.0, y + r, eave)];
+                                if let Some(b) = pair(a, m, rect, holes, V3::X * into)? { return Ok(b); }
+                            }
+                        }
+                    }
+                }
+            }
+            // A low skirt may finish below the carriage plate. A side shoe
+            // then picks up the skirt on its end face, behind the fold line.
+            if rim + p.t > wall + 0.05 {
+                // A short shoe can bear on the end of the roof instead of
+                // spanning the full width of an oversize cover.
+                let wide = (rim + p.t - wall).clamp(1.5, 6.0);
+                let reach_skirt = wall + wide > rim + 1e-6;
+                let roof = eave + p.rise * (rim - wall - wide * 0.5) / (rim + p.t);
+                // Allow the screw to pass the first row of payload holes,
+                // keeping the two ends on their own halves of the carriage.
+                let room = if self.moving { 0.5 * (hi.x - lo.x) } else { hi.x - lo.x };
+                for n in 0..=(hi.z - lo.z - 2.0 * r).floor() as i32 {
+                    let z = hi.z - r - n as f64;
+                    let contact = if reach_skirt { z.clamp(self.bottom, eave) } else { roof };
+                    for j in 0..=(room - 2.0 * r - 1.0).floor() as i32 {
+                        let u = r + 1.0 + j as f64;
+                        for pitch in pitches {
+                            if u + pitch + r > room { continue; }
+                            let holes = [point(u, wall, z), point(u + pitch, wall, z)];
+                            let rect = [point(0.0, wall, (z - r).min(contact - 1.0)), point(u + pitch + r, wall + wide, (z + r).max(contact + 1.0))];
+                            if let Some(b) = pair(a, m, rect, holes, -V3::Y * sign)? { return Ok(b); }
+                        }
+                    }
+                }
+            }
+            // When both skirts are inboard of the plate, use the upper or
+            // lower rim instead. Keep the footprint near the end, off the payload holes.
+            for up in [-1.0, 1.0] {
+                let surface = if up > 0.0 { hi.z } else { lo.z };
+                for j in 0..=(wall.min(rim) - 2.0 * r - 6.0).floor() as i32 {
+                    let y = (wall.min(rim) - r - 4.0) - j as f64;
+                    let height = eave + p.rise * (rim - y) / (rim + p.t);
+                    let reach = if up > 0.0 { height + p.t - surface } else { surface - height };
+                    if reach < 0.05 { continue; }
+                    let u = r + 0.5;
+                    for pitch in pitches {
+                        if y - pitch < r + 2.0 { continue; }
+                        let holes = [point(u, y, surface), point(u, y - pitch, surface)];
+                        let rect = [point(0.0, y - pitch - r, surface), point(u + r, y + r, surface + up * reach.max(1.5))];
+                        if let Some(b) = pair(a, m, rect, holes, -V3::Z * up)? { return Ok(b); }
+                    }
+                }
+            }
+        }
+        Err("找不到可避開既有螺孔及傳動件的鎖付位置，請調整護罩外寬或外高 (no free tapping position for the cover)".into())
+    }
+}
+
 // Each end has two arms. Where an offset motor blocks a side, rotate that
 // arm onto the top face. The outward ears carry the fixed end of the cover.
 const ARM: f64 = 8.0;
@@ -399,10 +573,21 @@ struct Arm {
 }
 
 impl Arm {
-    fn mount(&self, a: &mut Asm, d: &Dims, extension: f64, profile: Profile, skirt: f64) -> Result<(), String> {
+    fn mount(&self, a: &mut Asm, d: &Dims, extension: f64, profile: Profile, skirt: f64) -> Result<[CoverBolt; 2], String> {
         let (te, xe) = (d.end_thickness, 0.5 * d.base_length);
         let (clearance, rise) = if self.on_top { (skirt + profile.eave, profile.rise) } else { (profile.half, 0.0) };
-        let (outer, tip) = (self.inner + ARM, clearance + rise + 9.0);
+        // Rebate the ear behind the skin's terminal plane. The tab bears on
+        // the rim while the head stays beyond even the outermost fold/sheet.
+        let outer = self.inner + ARM;
+        let span = if self.on_top { profile.lift } else { profile.out };
+        let slope = rise / (profile.half + profile.t);
+        let nearest = self.band[0].abs().min(self.band[1].abs());
+        let land = clearance + (rise - slope * (nearest + profile.t)).max(0.0) + 0.5 * profile.t;
+        // A short offset puts the arm-to-plate screws through the ear.
+        // Keep the two cover holes between those screws in that case.
+        let radial = extension < 9.0 || self.band[1] - self.band[0] < 19.0;
+        let tip = clearance + rise + span + profile.t + if radial { 19.0 } else { 9.0 };
+        let seat = extension + if te < 15.0 && extension < 6.0 { RETURN } else { 1.2 };
         let length = (extension + EAR).max(te);
         let xy = |x: f64, y: f64| v2(self.side * (xe + x), self.front * y);
         let point = |x, y, z| {
@@ -413,21 +598,25 @@ impl Arm {
         if self.inner > self.wall {
             poly.extend([xy(te - 0.5, self.wall), xy(te - 0.5, self.inner)]);
         }
-        poly.extend([xy(length, self.inner), xy(length, tip), xy(extension, tip), xy(extension, outer), xy(0.0, outer)]);
+        poly.extend([xy(length, self.inner), xy(length, tip), xy(seat, tip), xy(seat, land),
+            xy(extension, land), xy(extension, outer), xy(0.0, outer)]);
         if self.side * self.front < 0.0 {
             poly.reverse();
         }
         let axis = if self.on_top { V3::Y } else { V3::Z };
         let body = Body::new(axis, Path::polygon(&poly), Vec::new(), self.band, a.tol)?;
         let [bottom, top] = self.band;
-        let stock = format!("{} {}×{}×{}，外移 {} mm，護罩固定孔 M4", a.plate_name(), plain(length, 3), plain(tip - self.wall, 3), plain(top - bottom, 2), plain(extension, 3));
+        let stock = format!("{} {}×{}×{}，外移 {} mm，護罩固定孔 2×M4", a.plate_name(), plain(length, 3), plain(tip - self.wall, 3), plain(top - bottom, 2), plain(extension, 3));
         let arm = a.made("護罩延伸支架", stock, Look { color: [0.36, 0.54, 0.65], ..PLATE }, body);
-        // A tapped attachment point in the ear. The supplier's end strip and its
-        // screw are not part of the stock cover envelope.
         let center = 0.5 * (bottom + top);
-        let at = if self.on_top { center } else { center.max(skirt + (profile.eave * 0.5).min(4.5)) };
-        let hole = point(extension, tip - 4.5, at);
-        a.drill(arm, hole, V3::X * self.side, &[(round(0.5 * M4.tap), 0.0)], true)?;
+        let holes = if radial {
+            [14.5, 4.5].map(|offset| point(seat, tip - offset, center))
+        } else {
+            [-5.0, 5.0].map(|offset| point(seat, tip - 4.5, center + offset))
+        };
+        let tab = [point(extension, land, bottom), point(seat, tip, top)];
+        let mount = attach(a, arm, false, M4, tab, holes, V3::X * self.side)?
+            .ok_or("延伸支架的端耳放不下護罩鎖片（cover.economy）")?;
 
         // Keep the heads below the skirt. Probe existing holes for the motor,
         // bearings and stops before drilling two separated fasteners per arm.
@@ -440,11 +629,12 @@ impl Arm {
                 // On thin plates a short offset can split the mounting face
                 // in two. A low head avoids needing room for a counterbore.
                 let proud = head == Head::LowProud;
-                let edge = 0.5 * m.head[0] + if proud { 0.25 } else { 1.0 };
+                let edge = if proud { 0.5 * m.low[0] + 0.05 } else { 0.5 * m.head[0] + 1.0 };
+                let pitch = if proud { 0.2 } else { 0.5 };
                 let mut candidates = Vec::new();
-                for i in 0..=((te - 2.0 * edge) * 2.0).floor() as i32 {
-                    let x = edge + i as f64 * 0.5;
-                    if (x - extension).abs() < edge || x > te - 0.5 - 0.5 * m.clear - 0.6 {
+                for i in 0..=((te - 2.0 * edge) / pitch + 1e-8).floor() as i32 {
+                    let x = edge + i as f64 * pitch;
+                    if (x > extension - edge + 1e-8 && x < seat + edge - 1e-8) || x > te - 0.5 - 0.5 * m.clear - 0.6 + 1e-8 {
                         continue;
                     }
                     if proud && x < extension && outer + m.low[1] + 1.0 > clearance {
@@ -465,12 +655,12 @@ impl Arm {
                 return Err(format!("{end}護罩延伸支架無法避開端板既有孔位，請調整護罩收合長度或端板配置 (cover.economy)"));
             }
         }
-        Ok(())
+        Ok(mount)
     }
 }
 
 /// Install after the drive, switches and stops so the inner skin clears their actual extents.
-pub(crate) fn install(a: &mut Asm, s: &AxisSpec, d: &mut Dims, ends: [usize; 2], notes: &mut Vec<String>) -> Result<(), String> {
+pub(crate) fn install(a: &mut Asm, s: &AxisSpec, d: &mut Dims, ends: [usize; 2], slide: usize, notes: &mut Vec<String>) -> Result<(), String> {
     let Some(mut dims) = d.cover else { return Ok(()) };
     let (c, carriage) = (s.cover, 0.5 * d.carriage[0]);
     dims.bottoms = [0, 1].map(|i| if c.enabled(i) { c.bottom_clearance_at(i) } else { 0.0 });
@@ -524,7 +714,7 @@ pub(crate) fn install(a: &mut Asm, s: &AxisSpec, d: &mut Dims, ends: [usize; 2],
             }
         }
     }
-    for (motion, lo, hi) in boxes {
+    for &(motion, lo, hi) in &boxes {
         // Protect the whole drive above the base, independent of where
         // each skirt ends. Raising a skirt must not move the roof down.
         if lo.x >= anchors[1] - 1e-5 || hi.x <= -anchors[0] + 1e-5 || hi.z <= 0.0 {
@@ -542,7 +732,9 @@ pub(crate) fn install(a: &mut Asm, s: &AxisSpec, d: &mut Dims, ends: [usize; 2],
     a.motion = Motion::Fixed;
     for arm in &arms {
         let i = usize::from(arm.side > 0.0);
-        arm.mount(a, d, dims.extension[i], profiles[i], dims.bottoms[i])?;
+        let k = if dims.mounts[i][0][0].is_some() { 2 } else { 0 };
+        let holes = arm.mount(a, d, dims.extension[i], profiles[i], dims.bottoms[i])?;
+        dims.mounts[i][0][k..k + 2].copy_from_slice(&holes.map(Some));
     }
     if arms.iter().any(|b| b.on_top) {
         notes.push("為避開側面傳動件，受阻的護罩延伸支架改鎖在端板頂面。".into());
@@ -559,6 +751,30 @@ pub(crate) fn install(a: &mut Asm, s: &AxisSpec, d: &mut Dims, ends: [usize; 2],
         (kinds[i], dims.closed_lengths[i], dims.openings[i], dims.counts[i], sheet, p.rise, pleat, p.width, p.height)
     };
     let distinct = geometry(0) != geometry(1);
+    let k = if s.motor.side == Side::Right { 1.0 } else { -1.0 };
+    // Fit both pairs before adding any moving sheets. The bounding box of
+    // the opposite bellows includes empty space inside its folded profile.
+    for (i, side) in [-1.0, 1.0].into_iter().enumerate() {
+        let kind = kinds[i];
+        if kind == CoverKind::None { continue; }
+        let flexible = kind == CoverKind::Bellows;
+        // If two proud heads can meet, stagger their heights and include
+        // the fixed screws and tabs in the carriage's swept clearance test.
+        let short_stack = dims.closed_lengths[i] < 2.0 * (RETURN + M4.low[1]);
+        for (joint, host) in [ends[i], slide].into_iter().enumerate() {
+            if joint == 0 && dims.extension[i] > 0.0 { continue; }
+            let moving = joint == 1;
+            a.motion = if moving { Motion::Slide } else { Motion::Fixed };
+            let fitted = (moving && short_stack && dims.extension[i] == 0.0).then(|| a.boxes());
+            let mounting = MountFace { host, moving, side, p: profiles[i], bottom: dims.bottoms[i], flexible, short_stack,
+                linkage: dims.scissors_length[i] > 0.0, center: d.travel_center * k, stroke: 0.5 * d.usable_travel + s.crash() };
+            for (k, sign) in [-1.0, 1.0].into_iter().enumerate() {
+                let holes = mounting.tab(a, fitted.as_deref().unwrap_or(&boxes), sign)
+                    .map_err(|e| format!("{}{}：{e}", ENDS[i], TAB_NAMES[joint]))?;
+                dims.mounts[i][joint][2 * k..2 * k + 2].copy_from_slice(&holes.map(Some));
+            }
+        }
+    }
     for (i, side) in [-1.0, 1.0].into_iter().enumerate() {
         let kind = kinds[i];
         if kind == CoverKind::None { continue; }
@@ -650,7 +866,16 @@ pub(crate) fn install(a: &mut Asm, s: &AxisSpec, d: &mut Dims, ends: [usize; 2],
             check += &format!("{end}{}收合 {} mm（{mode}），所需展開 {} mm。", kinds[i].label_zh(), plain(dims.closed_lengths[i], 3), plain(dims.openings[i], 3));
         }
     }
-    notes.push(format!("{effect}護罩為外購件參考外形，未含廠商端條、導引與摩擦阻力。請核對廠商規格。{check}"));
+    notes.push(format!("{effect}每組護罩的固定端及滑台端各有 4 孔，每端兩片鎖片，每片 2 孔。鎖片須與罩端接合，請依廠商端框核對接合方式、孔距及導引阻力。{check}"));
+    for pair in &mut dims.mounts {
+        for (joint, tabs) in pair.iter_mut().enumerate() {
+            for b in tabs.iter_mut().flatten() {
+                b.dir = v3(k * b.dir.x, k * b.dir.y, b.dir.z);
+                b.at = v3(k * b.at.x, k * b.at.y, b.at.z);
+                if joint == 0 { b.at.x -= d.travel_center; }
+            }
+        }
+    }
     d.cover = Some(dims);
     Ok(())
 }
