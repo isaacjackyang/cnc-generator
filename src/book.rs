@@ -21,7 +21,7 @@ pub fn base_text(s: &AxisSpec, d: &crate::layout::Dims) -> String {
     format!("鋁擠型 {} {}×{}，{} 支（{known}）", s.base.series.label_zh(), g * s.base.high as f64, g * d.cells as f64, d.profiles)
 }
 
-/// Only integral ribs require thicker stock. Separate pins leave the plate dimensions unchanged.
+/// Add only integral projections to the plate dimensions, which already allow for any pin holes.
 pub(crate) fn plate_thicknesses(s: &AxisSpec, d: &crate::layout::Dims) -> [f64; 2] {
     let stock = |plate, kind, rise| if kind == DatumKind::Rib { plate + rise } else { plate };
     [
@@ -35,10 +35,64 @@ pub(crate) fn plate_sizes(s: &AxisSpec, d: &crate::layout::Dims) -> [String; 2] 
     [plain(base, if s.rail_shoulder_height() > 0.0 { 4 } else { 1 }), plain(carriage, if s.block_shoulder_height() > 0.0 { 4 } else { 1 })]
 }
 
+/// Use the actual setbacks in all three report formats, including in automatic mode.
+pub(crate) fn rib_span_text(mode: RibMode, k: crate::layout::RibDims) -> String {
+    let setting = mode.label_zh();
+    let shift = 0.5 * (k.tail - k.motor);
+    let center = if shift.abs() < 1e-6 {
+        "置中".into()
+    } else {
+        format!("中心向{}偏移 {} mm", if shift > 0.0 { "馬達端" } else { "尾端" }, plain(shift.abs(), 4))
+    };
+    format!("{setting}，長 {} mm，{center}，尾端退縮 {} mm，馬達端退縮 {} mm", plain(k.length, 4), plain(k.tail, 4), plain(k.motor, 4))
+}
+
+pub(crate) fn rail_relief_height(s: &AxisSpec) -> Option<f64> {
+    if s.guide.kind != GuideKind::Rail || s.base.shoulder_kind != DatumKind::Rib || s.rail_shoulder_height() == 0.0 { return None; }
+    let height = rail(s.guide.rail).h1 - s.base.shoulder_clearance;
+    (height < s.rail_shoulder_height() - 1e-9).then_some(height)
+}
+
+pub(crate) fn rail_relief_text(s: &AxisSpec) -> Option<String> {
+    if s.guide.kind != GuideKind::Rail { return None; }
+    let b = &s.base;
+    let cut = if let Some(height) = rail_relief_height(s) {
+        format!("避讓面高 {} mm", plain(height, 4))
+    } else {
+        "間隙足夠，無須降面".into()
+    };
+    Some(format!("貼軌保留寬 {} mm，滑塊底部間隙至少 {} mm，{cut}", b.shoulder_land, b.shoulder_clearance))
+}
+
+pub(crate) fn pin_offsets_text(s: &AxisSpec, d: &crate::layout::Dims, blocks: bool) -> Vec<String> {
+    let (positions, tail, motor) = if blocks {
+        (&d.block_pin_offsets, s.carriage.pin_tail, s.carriage.pin_motor)
+    } else {
+        (&d.rail_pin_offsets, s.base.pin_tail, s.base.pin_motor)
+    };
+    let mode = |input: f64| if input == 0.0 { "自動" } else { "指定" };
+    positions.iter().enumerate().map(|(i, [a, b])| {
+        let origin = if blocks {
+            format!("從尾端起第 {} 個滑塊，從滑塊兩端量至銷心", i + 1)
+        } else {
+            let row = if s.low_load() { "單軌" } else if i == 0 { "左軌" } else { "右軌" };
+            format!("{row}，從底板兩端量至銷心")
+        };
+        format!("{origin}，尾端 {} mm（{}），馬達端 {} mm（{}）", plain(*a, 4), mode(tail), plain(*b, 4), mode(motor))
+    }).collect()
+}
+
+pub(crate) fn pin_hole_text(depth: f64, clearance: f64) -> String {
+    format!("孔底間隙 {clearance} mm，銷孔深 {} mm", plain(depth + clearance, 4))
+}
+
 pub(crate) fn shoulder_rows(s: &AxisSpec, d: &crate::layout::Dims) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let [base, carriage] = plate_sizes(s, d);
-    let diameter = crate::layout::DATUM_PIN_DIAMETER;
+    let pin_spec = |diameter: f64, depth: f64, clearance: f64, projection: f64| {
+        let length = plain(depth + projection, 4);
+        format!("Ø{diameter} mm，全長 {length} mm，埋入 {depth} mm，{}", pin_hole_text(depth, clearance))
+    };
     let rise = s.rail_shoulder_height();
     if rise > 0.0 {
         let side = match (s.low_load(), s.base.shoulder_side) {
@@ -48,22 +102,39 @@ pub(crate) fn shoulder_rows(s: &AxisSpec, d: &crate::layout::Dims) -> Vec<(&'sta
             (false, DatumSide::Outward) => "兩支導軌外側",
         };
         let (kind, thickness) = match s.base.shoulder_kind {
-            DatumKind::Rib => (format!("一體式凸邊 {} 道", s.guide_count()), format!("底面至導軌安裝面 {} mm，含承靠邊總厚 {base} mm", plain(d.base_height, 4))),
-            DatumKind::Pin => (format!("Ø{diameter} mm 定位銷（PIN），每軌 2 支，共 {} 支", s.guide_count() * 2), format!("底板厚 {base} mm")),
+            DatumKind::Rib => (format!("一體式凸邊 {} 道，寬 {} mm", s.guide_count(), s.base.shoulder_width), format!("底面至導軌安裝面 {} mm，含承靠邊總厚 {base} mm", plain(d.base_height, 4))),
+            DatumKind::Pin => (format!("定位銷（PIN），每軌 2 支，共 {} 支", s.guide_count() * 2), format!("底板厚 {base} mm")),
         };
         rows.push(("導軌承靠邊", format!("{side}，{kind}，凸高 {rise} mm，{thickness}")));
+        if let Some(span) = d.rail_rib {
+            rows.push(("底板凸邊長度", rib_span_text(s.base.rib.mode, span)));
+            if let Some(text) = rail_relief_text(s) {
+                rows.push(("底板凸邊避讓", text));
+            }
+        } else if s.base.shoulder_kind == DatumKind::Pin {
+            rows.push(("導軌定位銷", pin_spec(s.base.pin_diameter, s.base.pin_depth, s.base.pin_clearance, rise)));
+            rows.extend(pin_offsets_text(s, d, false).into_iter().map(|text| ("導軌銷位置", text)));
+        }
     }
     let contact = s.block_shoulder_height();
     if contact > 0.0 {
-        let rail = if s.block_datum_rail() == Face::Front { "前排" } else { "後排" };
+        let row = s.block_datum_rail();
+        let rail = row.label_zh();
+        let face = row.contact_side(s.carriage.shoulder_side).label_zh();
         let side = if s.carriage.shoulder_side == DatumSide::Inward { "內側" } else { "外側" };
         let kind = match s.carriage.shoulder_kind {
-            DatumKind::Rib => "一體式凸邊".into(),
-            DatumKind::Pin => format!("Ø{diameter} mm 定位銷（PIN），每個滑塊 2 支，共 {} 支", s.guide.blocks * 2),
+            DatumKind::Rib => format!("一體式凸邊，寬 {} mm", s.carriage.shoulder_width),
+            DatumKind::Pin => format!("定位銷（PIN），每個滑塊 2 支，共 {} 支", s.guide.blocks * 2),
         };
         let drop = plain(d.block_datum_drop, 4);
         let spacer = plain((d.block_datum_drop - contact).max(0.0), 4);
-        rows.push(("滑塊承靠邊", format!("僅{rail} {} 個滑塊{side}，{kind}，有效凸高 {contact} mm，墊塊厚 {spacer} mm，向下總凸高 {drop} mm，滑台板總厚 {carriage} mm", s.guide.blocks)));
+        rows.push(("滑塊承靠邊", format!("從 +X 端看，僅{rail}一排 {} 個滑塊{side}（接觸滑塊{face}），{kind}，有效凸高 {contact} mm，墊塊厚 {spacer} mm，向下總凸高 {drop} mm，滑台板總厚 {carriage} mm", s.guide.blocks)));
+        if let Some(span) = d.block_rib {
+            rows.push(("滑台凸邊長度", rib_span_text(s.carriage.rib.mode, span)));
+        } else if s.carriage.shoulder_kind == DatumKind::Pin {
+            rows.push(("滑塊定位銷", pin_spec(s.carriage.pin_diameter, s.carriage.pin_depth, s.carriage.pin_clearance, d.block_datum_drop)));
+            rows.extend(pin_offsets_text(s, d, true).into_iter().map(|text| ("滑塊銷位置", text)));
+        }
     }
     rows
 }
@@ -326,7 +397,7 @@ pub fn checks(m: &Model) -> Vec<Check> {
         add("聯軸器扭矩", nm(t), format!("≤ {}", nm(d.coupler[2])), d.coupler[2] / t, t <= d.coupler[2]);
     }
     if c.block_load > 0.0 {
-        let life = if s.low_load() { "滑塊壽命（僅直接負荷）" } else { "滑塊壽命" };
+        let life = if s.low_load() { "滑塊壽命（滾轉另計）" } else { "滑塊壽命" };
         add(life, km(c.block_life), format!("≥ {LIFE:.0} km"), c.block_life / LIFE, c.block_life >= LIFE);
     }
     if c.deflection > 0.0 {
@@ -343,6 +414,7 @@ pub fn checks(m: &Model) -> Vec<Check> {
     if let Some(all) = m.known_clashes() {
         add("零件干涉", format!("{} 處", all.len()), "0 處".into(), 0.0, all.is_empty());
     }
+    all.extend(c.engineering.checks());
     all
 }
 
@@ -433,7 +505,8 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
         ("單端預留", format!("{} mm（不含護罩）", p(s.room(), 2))),
         ("護罩預留", format!("底座內兩端合計 {} mm", p(d.cover_extra, 2))),
         ("負載質量", format!("{} kg", p(s.load.mass, 2))),
-        ("額外推力 Fe", format!("{} N", p(s.load.force, 1))),
+        ("加工推力 Fe", format!("{} N", p(c.force_work, 1))),
+        ("護罩阻力 Fc", format!("{} N", p(c.force_cover, 2))),
         ("最高速度 v", format!("{} mm/s", p(s.load.speed, 1))),
         ("加速度 a", format!("{} mm/s²", p(s.load.acceleration, 1))),
     ]));
@@ -539,15 +612,15 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
     if vertical {
         rows.push(row("重力 Fg", "Fg = M · g", format!("{mass} kg × {G} m/s²"), format!("{:.2} N", c.force_weight)));
     }
-    rows.push(row("加速時總推力 F", "F = Fa + Ff + Fg + Fe", format!("{:.2} N + {:.2} N + {:.2} N + {:.2} N", c.force_inertia, c.force_friction, c.force_weight, s.load.force), format!("{:.2} N", c.force)));
+    rows.push(row("加速時總推力 F", "F = Fa + Ff + Fg + Fe + Fc", format!("{:.2} N + {:.2} N + {:.2} N + {:.2} N + {:.2} N", c.force_inertia, c.force_friction, c.force_weight, c.force_work, c.force_cover), format!("{:.2} N", c.force)));
     let twin = c.twin_mass > 0.0;
     let both = p(c.moving_mass + c.twin_mass, 3);
     if twin {
         let m2 = p(c.twin_mass, 3);
         rows.push(row(
             "馬達總推力 FΣ",
-            "FΣ = F + M2 · a + μ · M2 · g + 滑塊數 · fs",
-            format!("{:.2} N + {m2} kg × {} m/s² + {FRICTION} × {m2} kg × {G} m/s² + {seals} 個 × {SEAL} N（M2：另一支 X 軸推動的質量）", c.force, p(1e-3 * s.load.acceleration, 4)),
+            "FΣ = F + M2 · a + μ · M2 · g + 滑塊數 · fs + Fc",
+            format!("{:.2} N + {m2} kg × {} m/s² + {FRICTION} × {m2} kg × {G} m/s² + {seals} 個 × {SEAL} N + {:.2} N（M2 是另一支 X 軸推動的質量）", c.force, p(1e-3 * s.load.acceleration, 4), c.force_cover),
             format!("{:.2} N", c.motor_force),
         ));
         rows.push(row("其中加速力 FΣa", "FΣa = (M + M2) · a", format!("{both} kg × {} m/s²", p(1e-3 * s.load.acceleration, 4)), format!("{:.2} N", c.motor_inertia_force)));
@@ -655,31 +728,37 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
     out.push(Block::Heading("9. 導軌".into()));
     if c.block_load > 0.0 {
         let rating = rating(s);
-        let press = (c.block_load / SHOCK - c.rack_tilt) * seals;
-        let load = if vertical { "Fe" } else { "(M · g + Fe)" };
-        let first = if c.rack_tilt > 0.0 {
-            row("單一滑塊負荷 P", &format!("P = fw · ({load} / 滑塊數 + 齒條偏心推力的分量)"), format!("{SHOCK} × ({press:.1} N / {seals} 個 + {:.1} N)，推力線離滑台中心 {} mm", c.rack_tilt, p(d.rack.as_ref().map_or(0.0, |r| r.offset), 1)), format!("{:.1} N", c.block_load))
-        } else {
-            row("單一滑塊負荷 P", &format!("P = fw · {load} / 滑塊數"), format!("{SHOCK} × {press:.1} N / {seals} 個"), format!("{:.1} N", c.block_load))
-        };
+        let first = row("單一滑塊負荷 P", "P = fw · max(滑塊橫向與法向負荷絕對值之和 + 局部力矩與傳動分量)",
+            format!("{SHOCK} × {:.3} N，含齒條分量 {:.2} N", c.block_load / SHOCK, c.rack_tilt), format!("{:.1} N", c.block_load));
         let mut rows: Rows = vec![
             first,
             row("額定壽命 Lh", "Lh = 50 · (C / P)³", format!("50 km × ({:.0} N / {:.1} N)³", 1e3 * rating, c.block_load), km(c.block_life)),
         ];
         if c.deflection > 0.0 {
             let dia = s.guide.shaft_diameter;
-            rows.push(row("光軸中央下垂 δ", "δ = (W / n) · Lf³ / (48 · E · I)，I = π · D⁴ / 64", format!("W = {press:.1} N，n = {} 支，D = {dia} mm，Lf = {free} mm", s.guide_count()), format!("{} mm", p(c.deflection, 4))));
+            let press = c.engineering.worst_rail(s);
+            rows.push(row("光軸中央下垂 δ", "δ = Wmax · Lf³ / (48 · E · I)，I = π · D⁴ / 64", format!("單軌最大合計 Wmax = {press:.1} N，D = {dia} mm，Lf = {free} mm"), format!("{} mm", p(c.deflection, 4))));
         }
         out.push(formulas(rows));
         let note = if s.low_load() {
-            "單軌偏離滑台中心，即使負載置中也可能產生滾轉力矩。上列壽命只計直接負荷，請另核對滑塊容許力矩及防轉設計。"
+            "單軌可能產生滾轉力矩。另以每顆滑塊的容許力矩檢核，未折算為壽命負荷。單支圓軸仍需獨立防轉。"
         } else {
-            "負載視為壓在滑台正中央。負載偏心或懸臂時，要另外加上力矩造成的滑塊負荷。"
+            "滑台視為剛體。假設滑塊剛性相同，依各滑塊與中心距離分配偏心力矩，取每顆最不利負荷。"
         };
         out.push(Block::Text(note.into()));
     } else {
-        out.push(Block::Text("垂直安裝而且沒有額外推力：滑塊只承受負載偏心造成的力矩，要依實際重心位置另外計算。".into()));
+        out.push(Block::Text("依目前的重心與作用力，滑塊等效負荷為零，未推估壽命。".into()));
     }
+    out.push(pairs(crate::engineering::summary(m)));
+    out.push(Block::Table {
+        widths: vec![16, 28, 28, 28],
+        head: ["此軸滑塊", "X (mm)", "Y (mm)", "峰值負荷 (N)"].map(String::from).into(),
+        rows: c.engineering.blocks.iter().enumerate().map(|(i, b)| {
+            vec![(format!("{}", i+1), Tone::Plain), (p(b.x_mm, 3), Tone::Plain),
+                (p(b.y_mm, 3), Tone::Plain), (p(b.equivalent_n, 3), Tone::Strong)]
+        }).collect(),
+    });
+    if !alone { out.push(Block::Text("各軸局部值僅供對照。裝配後的滑塊壽命請參照整機檢核。".into())); }
 
     out.push(Block::Heading("10. 可用推力與變形".into()));
     let extra = steady - (c.force - c.force_inertia);
@@ -692,7 +771,7 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
             format!("{:.0} N", c.thrust_motor),
         ),
         row("傳動件容許的力 Fd", "各傳動件容許值中最小的", c.thrust_part.into(), format!("{:.0} N", c.thrust_drive)),
-        row("等速時可用於加工的推力", "min(Fm, Fd) − Ff − Fg", format!("{:.1} N − {:.1} N − {:.1} N", c.thrust_motor.min(c.thrust_drive), c.force_friction, c.force_weight), format!("{:.0} N", c.thrust_free)),
+        row("等速時可用於加工的推力", "min(Fm, Fd) − Ff − Fg − Fc", format!("{:.1} N − {:.1} N − {:.1} N − {:.1} N", c.thrust_motor.min(c.thrust_drive), c.force_friction, c.force_weight, c.force_cover), format!("{:.0} N", c.thrust_free)),
     ];
     if let Some(k) = &screw_model {
         rows.push(row("螺桿伸縮量 δs", "δs = F · Lf / (E · A)，A = π · d1² / 4", format!("{:.1} N × {free} mm / ({E_STEEL:.0} N/mm² × π × ({} mm)² / 4)", c.force, p(k.root, 3)), format!("{} mm", p(c.screw_stretch, 4))));
@@ -711,6 +790,9 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
         text += "底座整支貼著平整的機台鎖固時，不會有上列的底座下垂。";
     }
     out.push(Block::Text(text));
+    if c.engineering.position_error_mm.is_some() {
+        out.push(Block::Text("精度另以輸入剛性串聯。1/K = Σ(1/Ki)，彈性位移為 F/K。定位誤差估計為彈性位移、按可用行程等比換算的導程誤差、熱伸長絕對值、背隙及實測重複定位偏差的總和。未輸入項目略過，可能低估誤差。".into()));
+    }
 
     out.push(Block::Heading("11. 警告與注意事項".into()));
     let remarks: Vec<&String> = c.warnings.iter().chain(&m.layout.notes).collect();
@@ -730,7 +812,7 @@ pub(crate) fn axis_blocks(m: &Model, picture: Option<(Vec<u8>, (usize, usize))>,
     }
     if d.cover.is_some() {
         list.push("護罩的固定端與隨動端各有兩片鎖片（A、B），每片鑽兩個通孔。固定端鎖入端板或延伸支架，隨動端鎖入滑台板。孔口中心距量自指定兩個螺牙孔的入口中心，底孔深為攻牙前的鑽孔深度。裝配前請核對廠商孔位及螺絲長度。".into());
-        list.push("伸縮護罩為外購件。各端收合長為該端護罩完全收合的尺寸。所需展開長包含過衝及擋塊容許壓縮量。護罩依各節移動比例估算移動質量，風琴罩取一半。固定件與導引機構的細節請向供應商核對。推力計算未計入護罩的摩擦阻力。".into());
+        list.push("伸縮護罩為外購件。各端收合長為該端護罩完全收合的尺寸。所需展開長包含過衝及擋塊容許壓縮量。護罩依各節移動比例估算移動質量，風琴罩取一半。推力計入已安裝端的輸入阻力，未填時按 0 N 計。固定件、阻力與導引機構請向供應商核對。".into());
         list.push("底部間隙是護罩裙邊下緣至基準底座頂面的垂直距離。調整底部間隙時，自動外高會隨之改變，保持上緣位置。手動外高維持指定高度，整組護罩隨裙邊升降。".into());
         if (0..2).any(|i| s.cover.steel(i)) {
             list.push("硬式護罩的節間間隙是相鄰兩節在側邊水平方向與頂部垂直方向各自的預留量。調整間隙會改變所需外寬與外高，軸向搭接長度維持原設定。".into());

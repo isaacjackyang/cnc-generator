@@ -1,0 +1,17 @@
+{
+  "travel": 120,
+  "guide": { "kind": "rail", "rail": "mgn9h" },
+  "base": {
+    "kind": "plate", "rail_shoulder": true,
+    "shoulder_kind": "rib", "shoulder_side": "inward",
+    "shoulder_height": 2, "shoulder_width": 3,
+    "shoulder_land": 0.25, "shoulder_clearance": 0.3,
+    "rib": { "mode": "ends", "tail": 10, "motor": 15 }
+  },
+  "carriage": {
+    "length": 105, "block_shoulder": true, "datum_rail": "right",
+    "shoulder_kind": "rib", "shoulder_side": "inward",
+    "shoulder_height": 2, "shoulder_width": 4,
+    "rib": { "mode": "length", "length": 80, "offset": 3 }
+  }
+}

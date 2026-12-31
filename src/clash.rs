@@ -5,7 +5,7 @@ use crate::geom::*;
 use std::borrow::Cow;
 
 /// Rays in both directions through the space that two boxes share.
-const RAYS: usize = 26;
+pub(crate) const RAYS: usize = 26;
 /// Fits and the chords of curved faces overlap by less than this [mm].
 const DEPTH: f64 = 0.08;
 
@@ -18,23 +18,23 @@ pub struct Clash {
 }
 
 #[derive(Clone)]
-struct Shape {
-    tris: Vec<[V3; 3]>,
-    lo: V3,
-    hi: V3,
+pub(crate) struct Shape {
+    pub(crate) tris: Vec<[V3; 3]>,
+    pub(crate) lo: V3,
+    pub(crate) hi: V3,
 }
 
-fn get(p: V3, k: usize) -> f64 {
+pub(crate) fn get(p: V3, k: usize) -> f64 {
     [p.x, p.y, p.z][k]
 }
 
 impl Shape {
-    fn moved(&self, d: V3) -> Shape {
+    pub(crate) fn moved(&self, d: V3) -> Shape {
         Shape { tris: self.tris.iter().map(|t| t.map(|p| p + d)).collect(), lo: self.lo + d, hi: self.hi + d }
     }
 }
 
-fn shape(part: &Part, item: &Item, pos: Spot) -> Shape {
+pub(crate) fn shape(part: &Part, item: &Item, pos: Spot) -> Shape {
     let to = item.mover(pos);
     let tris: Vec<[V3; 3]> = part.slim.as_ref().unwrap_or(&part.mesh).triangles().map(|t| t.map(&to)).collect();
     let (mut lo, mut hi) = (v3(f64::MAX, f64::MAX, f64::MAX), v3(f64::MIN, f64::MIN, f64::MIN));
@@ -46,7 +46,7 @@ fn shape(part: &Part, item: &Item, pos: Spot) -> Shape {
 }
 
 /// Distance of a point to a triangle.
-fn distance(p: V3, [a, b, c]: &[V3; 3]) -> f64 {
+pub(crate) fn distance(p: V3, [a, b, c]: &[V3; 3]) -> f64 {
     let n = (*b - *a).cross(*c - *a);
     let edge = |a: V3, b: V3| {
         let d = b - a;
@@ -59,7 +59,7 @@ fn distance(p: V3, [a, b, c]: &[V3; 3]) -> f64 {
 }
 
 /// Ranges inside of a shape along the axis `w` for every ray.
-fn inside(s: &Shape, u: usize, v: usize, w: usize, lo: [f64; 2], step: [f64; 2]) -> Vec<Vec<(f64, f64)>> {
+pub(crate) fn inside(s: &Shape, u: usize, v: usize, w: usize, lo: [f64; 2], step: [f64; 2]) -> Vec<Vec<(f64, f64)>> {
     let mut hits: Vec<Vec<(f64, f64)>> = vec![Vec::new(); RAYS * RAYS];
     for t in &s.tris {
         let p = t.map(|q| (get(q, u), get(q, v)));
@@ -72,7 +72,7 @@ fn inside(s: &Shape, u: usize, v: usize, w: usize, lo: [f64; 2], step: [f64; 2])
             let at = |x: f64| (x - lo[k]) / step[k] - 0.5;
             let from = at(c(0).min(c(1)).min(c(2))).ceil().max(0.0) as usize;
             let to = at(c(0).max(c(1)).max(c(2))).floor();
-            from..if to < 0.0 { 0 } else { (to as usize + 1).min(RAYS) }
+            from..if to < 0.0 { 0 } else { (to as usize).saturating_add(1).min(RAYS) }
         };
         for i in range(0) {
             for k in range(1) {
@@ -108,10 +108,14 @@ fn inside(s: &Shape, u: usize, v: usize, w: usize, lo: [f64; 2], step: [f64; 2])
 
 /// A point inside of both shapes that is not just at their surfaces.
 fn common(a: &Shape, b: &Shape) -> Option<V3> {
+    common_at_depth(a, b, DEPTH)
+}
+
+pub(crate) fn common_at_depth(a: &Shape, b: &Shape, depth: f64) -> Option<V3> {
     let lo = [0, 1, 2].map(|k| get(a.lo, k).max(get(b.lo, k)));
     let hi = [0, 1, 2].map(|k| get(a.hi, k).min(get(b.hi, k)));
     let size = [0, 1, 2].map(|k| hi[k] - lo[k]);
-    if size.iter().any(|s| *s < 2.0 * DEPTH) {
+    if size.iter().any(|s| *s < 2.0 * depth) {
         return None;
     }
     // along the longest side the rays are closest to each other
@@ -125,7 +129,7 @@ fn common(a: &Shape, b: &Shape) -> Option<V3> {
         for x in &ra[i] {
             for y in &rb[i] {
                 let (z0, z1) = (x.0.max(y.0), x.1.min(y.1));
-                if z1 - z0 < 2.0 * DEPTH {
+                if z1 - z0 < 2.0 * depth {
                     continue;
                 }
                 let mut c = [0.0; 3];
@@ -133,7 +137,7 @@ fn common(a: &Shape, b: &Shape) -> Option<V3> {
                 c[v] = from[1] + ((i % RAYS) as f64 + 0.5) * step[1];
                 c[w] = 0.5 * (z0 + z1);
                 let p = v3(c[0], c[1], c[2]);
-                if a.tris.iter().chain(&b.tris).all(|t| distance(p, t) > DEPTH) {
+                if a.tris.iter().chain(&b.tris).all(|t| distance(p, t) > depth) {
                     return Some(p);
                 }
             }

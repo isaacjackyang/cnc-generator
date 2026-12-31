@@ -247,10 +247,12 @@ fn way(s: &AxisSpec) -> f64 {
 
 /// What stands between the face of the Y carriage and the plate on it, so that this plate passes all that stands still of the Y axis.
 /// `half`: half of the length of the plate along Y. `wide`: the same for the carriage of Z if it is wider, and how far that is in front of the plate.
-fn riser(s: &XyzSpec, st: &Host, half: f64, wide: Option<[f64; 2]>) -> Result<f64, String> {
+fn riser(st: &Host, half: f64, wide: Option<[f64; 2]>) -> Result<f64, String> {
     let own = edges(st.y, &Frame::new(V3::ZERO, V3::Z, V3::X));
     let still = |half: f64| {
-        let pass = way(s.beam().0) + half;
+        // The portal may have lengthened this beam to clear its columns.
+        // Use the assembled stroke including the extra distance to the stops.
+        let pass = st.y.dims.reach + half;
         most(own.iter().filter(|e| !e.0).filter_map(|e| between(e.1, V3::X, [-pass, pass])).flatten().map(|p| p.z))
     };
     let fixed = wide.map_or(f64::NEG_INFINITY, |[half, front]| still(half) - front).max(still(half));
@@ -352,7 +354,7 @@ fn on_side(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
     let (d, face) = (&st.y.dims, st.at.o.x + st.y.dims.carriage_z + st.y.dims.carriage[2]);
     let Some(first) = st.y.links.payload.first() else { return Err(NO_PAYLOAD.into()) };
     let (wide, high) = ((first.x.abs() + 10.0).max(0.5 * p.dims.base_width), 0.5 * d.carriage[1] + 24.0);
-    let r = riser(s, st, wide, Some([p.side, t + p.dims.base_height + p.beside]).filter(|v| v[1].is_finite()))?;
+    let r = riser(st, wide, Some([p.side, t + p.dims.base_height + p.beside]).filter(|v| v[1].is_finite()))?;
     let back = face + r;
     let zc = st.at.o.z;
     // what the Z axis passes over
@@ -386,7 +388,7 @@ fn on_side(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
             (lo - V3::Y * along, hi + V3::Y * along)
         }).collect()
     };
-    let own = still(st.y, &st.at, way(s.beam().0));
+    let own = still(st.y, &st.at, st.y.dims.reach);
     let meets = |a: &(V3, V3), b: &(V3, V3)| a.0.x < b.1.x && b.0.x < a.1.x && a.0.y < b.1.y && b.0.y < a.1.y && a.0.z < b.1.z && b.0.z < a.1.z;
     if still(&l, &at, 0.0).iter().any(|q| own.iter().any(|o| meets(q, o))) {
         return Err("Y 軸走到底時，Z 軸底座旁的極限開關座會撞到 Y 軸的馬達；請把 Z 的極限開關換到另一面，或把 Y 馬達改到另一端 (the limit switches of Z hit the motor of Y: change the face of the switches or the side of the motor)".into());
@@ -424,7 +426,7 @@ fn on_flat(s: &XyzSpec, tol: f64, t: f64, p: &Probe, st: &Host) -> Result<Result
         return Err(format!("Z 連接板 {} mm 太薄，直立板的螺絲頭放不下；至少要 12 mm (plate must be at least 12 for a Z axis on a flat axis)", plain(t, 1)));
     }
     let half = (first.x.abs() + 10.0).max(0.5 * p.dims.base_width).max(40.0);
-    let r = riser(s, st, half, None)?;
+    let r = riser(st, half, None)?;
     let face = st.at.o.z + d.carriage_z + d.carriage[2];
     let (z0, z1) = (face + r, face + r + t);
     let rows = down((0.18 * p.dims.base_length).clamp(25.0, 60.0).floor(), 18.0, 1.0);
@@ -1522,7 +1524,10 @@ impl Xyz {
 
     /// Parts that take up the same space. The first call has to look for them.
     pub fn clashes(&self) -> &[Clash] {
-        let ends = [&self.spec.table.x, &self.spec.table.y, &self.spec.z].map(|s| 0.5 * s.usable_travel() + s.overrun() - 0.2);
+        let ends = [0, 1, 3].map(|k| {
+            let s = &self.nth(k).expect("assembled XYZ axis").spec;
+            0.5 * s.usable_travel() + (s.overrun() - 0.2).max(0.0)
+        });
         self.clashes.get_or_init(|| clashes(&self.parts, &self.items, ends))
     }
     pub fn known_clashes(&self) -> Option<&[Clash]> {

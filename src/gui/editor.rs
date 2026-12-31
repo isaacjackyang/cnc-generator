@@ -4,7 +4,7 @@ use super::icons::{self, Icon};
 use super::{ACCENT, App, Page, WARN};
 use crate::catalog;
 use crate::geom::plain;
-use crate::layout::Dims;
+use crate::layout::{Dims, RibDims};
 use crate::params::*;
 use crate::catalog::shaft_sizes;
 use crate::table::TableDims;
@@ -108,12 +108,14 @@ fn auto_count(ui: &mut Ui, label: &str, v: &mut u32, unit: &str, range: RangeInc
 /// Drop-down list.
 fn list<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, v: &mut T, all: &[T], text: impl Fn(T) -> String) {
     ui.label(label);
-    let r = egui::ComboBox::from_id_salt(id).selected_text(text(*v)).width(190.0).show_ui(ui, |ui| {
+    let selected = text(*v);
+    let r = egui::ComboBox::from_id_salt(id).selected_text(&selected).width(190.0).truncate().show_ui(ui, |ui| {
         for x in all {
             ui.selectable_value(v, *x, text(*x));
         }
     });
     r.response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, label));
+    r.response.on_hover_text(selected);
     ui.end_row();
 }
 
@@ -192,7 +194,10 @@ fn series_rows(ui: &mut Ui, id: &str, v: &mut Series) {
 /// Choices with pictures.
 fn cards<T: Copy + PartialEq>(ui: &mut Ui, v: &mut T, all: &[(T, &str, Icon, &str)]) {
     let gap = 6.0;
-    let w = (ui.available_width() - (all.len() - 1) as f32 * gap) / all.len() as f32;
+    // A wide row above may have enlarged the scrollable content. Keep even
+    // the last choice inside the viewport without horizontal scrolling.
+    let width = ui.available_width().min(ui.clip_rect().width() - 16.0).max(1.0);
+    let w = ((width - (all.len() - 1) as f32 * gap) / all.len() as f32).max(1.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for (x, label, icon, hint) in all {
@@ -298,19 +303,83 @@ fn keep_guide_offset(s: &mut AxisSpec, change: impl FnOnce(&mut AxisSpec)) {
 }
 
 /// The guide and the blocks have independent locating features.
-fn datum_rows(ui: &mut Ui, plate: &str, kind: &mut DatumKind, side: &mut DatumSide) {
+fn datum_rows(ui: &mut Ui, plate: &str, kind: &mut DatumKind, side: &mut DatumSide, row: Option<DatumRail>) {
     ui.label("承靠方式");
     switch_of(ui, &format!("{plate}承靠方式 "), kind, &[
         (DatumKind::Rib, "凸邊", "在板件上銑出一體式承靠邊"),
         (DatumKind::Pin, "PIN", "在板件上鑽孔，裝入定位銷作為承靠基準"),
     ]);
     ui.end_row();
-    ui.label("承靠方向");
-    switch_of(ui, &format!("{plate}承靠方向 "), side, &[
-        (DatumSide::Inward, "靠內", "靠近兩軌之間的一側，單軌時靠螺桿側"),
-        (DatumSide::Outward, "靠外", "靠近板件外緣的一側，單軌時背向螺桿"),
+    if let Some(row) = row {
+        ui.label("滑塊承靠面");
+        let inward = (DatumSide::Inward, "靠內", "朝向兩軌之間，單軌時朝向螺桿");
+        let outward = (DatumSide::Outward, "靠外", "朝向板件外緣，單軌時背向螺桿");
+        let [left, right] = if row.contact_side(DatumSide::Inward) == DatumRail::Left {
+            [inward, outward]
+        } else {
+            [outward, inward]
+        };
+        switch_of(ui, "滑塊承靠面 ", side, &[
+            (left.0, &format!("左面（{}）", left.1), left.2),
+            (right.0, &format!("右面（{}）", right.1), right.2),
+        ]);
+    } else {
+        ui.label("承靠方向");
+        switch_of(ui, &format!("{plate}承靠方向 "), side, &[
+            (DatumSide::Inward, "靠內", "靠近兩軌之間的一側，單軌時靠螺桿側"),
+            (DatumSide::Outward, "靠外", "靠近板件外緣的一側，單軌時背向螺桿"),
+        ]);
+    }
+    ui.end_row();
+}
+
+fn rib_rows(ui: &mut Ui, plate: &str, width: &mut f64, rib: &mut RibSpan, resolved: Option<RibDims>) {
+    number_row(ui, &format!("{plate}凸邊寬度"), width, " mm", limits::SHOULDER_WIDTH, 0.1, "從承靠面沿垂直於導軌的方向量到凸邊另一側");
+    let before = rib.mode;
+    ui.label("凸邊範圍");
+    switch_of(ui, &format!("{plate}凸邊範圍 "), &mut rib.mode, &[
+        (RibMode::Auto, "自動", "依底板或滑塊所在範圍決定長度"),
+        (RibMode::Length, "指定長度", "設定凸邊長度及中心相對於板件中心的偏移量"),
+        (RibMode::Ends, "兩端退縮", "尾端及馬達端分別指定從板端往內退縮的距離"),
     ]);
     ui.end_row();
+    if before != rib.mode && let Some(actual) = resolved {
+        // Carry over the physical span without rounding or changing inactive settings.
+        match rib.mode {
+            RibMode::Length => (rib.length, rib.offset) = (actual.length, 0.5 * (actual.tail - actual.motor)),
+            RibMode::Ends => (rib.tail, rib.motor) = (actual.tail, actual.motor),
+            RibMode::Auto => {}
+        }
+    }
+    match rib.mode {
+        RibMode::Auto => {}
+        RibMode::Length => {
+            number_row(ui, &format!("{plate}凸邊長度"), &mut rib.length, " mm", limits::RIB_LENGTH, 0.5, "沿著導軌量取的凸邊全長");
+            number_row(ui, &format!("{plate}中心偏移"), &mut rib.offset, " mm", limits::RIB_OFFSET, 0.1, "凸邊中心相對於板件中心的偏移量，正值往馬達端，負值往尾端");
+        }
+        RibMode::Ends => {
+            for (end, v) in [("尾端", &mut rib.tail), ("馬達端", &mut rib.motor)] {
+                number_row(ui, &format!("{plate}{end}退縮"), v, " mm", limits::RIB_END, 0.1, "從該端的板件邊緣往內量到凸邊端面");
+            }
+        }
+    }
+}
+
+fn pin_rows(ui: &mut Ui, plate: &str, [diameter, depth, clearance]: [&mut f64; 3], ends: [&mut f64; 2], offsets: &[[f64; 2]]) {
+    number_row(ui, &format!("{plate} PIN 直徑"), diameter, " mm", limits::PIN_DIAMETER, 0.1, "定位銷的外徑，調整時銷孔中心會跟著移動，保持貼靠");
+    number_row(ui, &format!("{plate} PIN 埋入深度"), depth, " mm", limits::PIN_DEPTH, 0.1, "定位銷埋入板件的深度，不含露出長度及孔底間隙");
+    number_row(ui, &format!("{plate} PIN 孔底間隙"), clearance, " mm", limits::PIN_CLEARANCE, 0.1, "銷底與孔底之間的預留量，銷孔深度為埋入深度加上間隙");
+    let (default, hint) = if plate == "底板" {
+        (18.0, "由底板端面量至定位銷軸心。取消自動會帶入第一軌的端距")
+    } else {
+        (5.0, "由每個滑塊的端面量至定位銷軸心。取消自動會帶入第一個滑塊的端距")
+    };
+    for (i, v) in ends.into_iter().enumerate() {
+        let end = ["尾端", "馬達端"][i];
+        let present = offsets.first().map(|pair| pair[i]);
+        let start = present.unwrap_or(default).max(*diameter * 0.5);
+        auto_size(ui, &format!("{plate} PIN {end}距"), v, " mm", limits::PIN_OFFSET, (present, Some(start)), hint);
+    }
 }
 
 const EXTENSION_HINT: &str = "從端板內面量到護罩固定面。自動時會扣除擋塊可共用的空間。手動填 0 mm 時該端不裝延伸支架。";
@@ -611,7 +680,11 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
             number_row(ui, "板厚", &mut b.thickness, " mm", limits::THICKNESS, 0.1, "底板厚度");
             auto_row(ui, "板寬", &mut b.width, " mm", limits::WIDTH, d.as_ref().map(|d| d.base_width), "依導軌與傳動零件的位置自動決定");
             ui.label("安裝孔");
-            ui.checkbox(&mut b.mounting_holes, "M6 沉頭孔").on_hover_text("從上方鎖到機台的孔");
+            if s.machining.base.grid.replaces_auto() {
+                ui.weak("自訂孔陣（⑩ 加工細節）");
+            } else {
+                ui.checkbox(&mut b.mounting_holes, "M6 沉頭孔").on_hover_text("從上方鎖到機台的孔");
+            }
             ui.end_row();
             if can_shoulder {
                 ui.label("底板定位");
@@ -621,12 +694,25 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
                 });
                 ui.end_row();
                 if b.rail_shoulder {
-                    datum_rows(ui, "底板", &mut b.shoulder_kind, &mut b.shoulder_side);
+                    datum_rows(ui, "底板", &mut b.shoulder_kind, &mut b.shoulder_side, None);
                     number_row(ui, "承靠邊凸高", &mut b.shoulder_height, " mm", limits::SHOULDER_HEIGHT, 0.1, "從導軌安裝面向上量到凸邊或定位銷頂面");
-                    if b.shoulder_kind == DatumKind::Pin && s.guide.kind == GuideKind::Rail && s.guide.rail == RailModel::Mgn9h {
-                        ui.label("");
-                        ui.weak("MGN9H 定位銷最高凸出 1.8 mm");
-                        ui.end_row();
+                    match b.shoulder_kind {
+                        DatumKind::Rib => {
+                            rib_rows(ui, "底板", &mut b.shoulder_width, &mut b.rib, d.as_ref().and_then(|d| d.rail_rib));
+                            if s.guide.kind == GuideKind::Rail {
+                                number_row(ui, "貼軌保留寬", &mut b.shoulder_land, " mm", limits::SHOULDER_LAND, 0.05, "避讓滑塊時，從貼軌面起保留全高的寬度");
+                                number_row(ui, "滑塊底部間隙", &mut b.shoulder_clearance, " mm", limits::SHOULDER_CLEARANCE, 0.05, "凸邊避讓面與滑塊底面之間要保留的最小垂直間隙");
+                            }
+                        }
+                        DatumKind::Pin => {
+                            let pins = d.as_ref().map_or(&[][..], |d| d.rail_pin_offsets.as_slice());
+                            pin_rows(ui, "底板", [&mut b.pin_diameter, &mut b.pin_depth, &mut b.pin_clearance], [&mut b.pin_tail, &mut b.pin_motor], pins);
+                            if s.guide.kind == GuideKind::Rail && s.guide.rail == RailModel::Mgn9h {
+                                ui.label("");
+                                ui.weak("MGN9H 定位銷最高凸出 1.8 mm");
+                                ui.end_row();
+                            }
+                        }
                     }
                 }
             }
@@ -690,7 +776,24 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
         match mount {
             None => list(ui, "rail", "型號", &mut g.rail, RailModel::ALL, |x| x.label_zh().into()),
             Some(ShaftMount::Ends) => list(ui, "shaft", "直徑", &mut g.shaft_diameter, shaft_sizes(ShaftMount::Ends), |x| format!("Ø{x} mm")),
-            Some(ShaftMount::Supported) => list(ui, "sbr", "SBR 型號", &mut g.shaft_diameter, shaft_sizes(ShaftMount::Supported), |x| format!("SBR{x}　Ø{x} mm")),
+            Some(ShaftMount::Supported) => {
+                list(ui, "sbr", "SBR 型號", &mut g.shaft_diameter, shaft_sizes(ShaftMount::Supported), |x| format!("SBR{x}　Ø{x} mm"));
+                let catalog = catalog::support(g.shaft_diameter);
+                if g.shaft_diameter == 25.0 {
+                    ui.label("SBR25 橫距快選");
+                    ui.horizontal(|ui| {
+                        for c in [35.0, 40.0] {
+                            if ui.selectable_label(g.sbr_support().c == c, format!("{c} mm")).clicked() {
+                                g.sbr_hole_spacing = if c == catalog.c { 0.0 } else { c };
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+                auto_row(ui, "SBR 橫向孔距", &mut g.sbr_hole_spacing, " mm", 20.0..=110.0, Some(catalog.c), "支撐座同一截面兩安裝孔的中心距，自動時採型錄值");
+                auto_row(ui, "SBR 縱向孔距", &mut g.sbr_hole_pitch, " mm", limits::SBR_PITCH, Some(catalog.pitch), "同一側相鄰安裝孔的中心距，兩端對稱留邊");
+                auto_row(ui, "SBR 支撐座寬", &mut g.sbr_width, " mm", limits::SBR_WIDTH, Some(catalog.b), "支撐座最下方外寬，連動底板寬、承靠位置和支撐座斷面");
+            }
         }
         let l = ui.label(if single { "滑塊數量" } else { "每軌滑塊" });
         ui.horizontal(|ui| {
@@ -722,13 +825,14 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
         auto_row(ui, label, &mut g.spacing, " mm", range, d.as_ref().map(|d| d.spacing), hint);
     });
     if s.supports_block_shoulder() {
+        let active_rail = s.block_datum_rail();
         grid(ui, "block_datum", |ui| {
             let c = &mut s.carriage;
             ui.label("滑台底面");
             ui.horizontal(|ui| {
                 ui.checkbox(&mut c.block_shoulder, "滑塊承靠邊").on_hover_text("只讓一排滑塊貼靠滑台底面的凸邊或定位銷，另一排不設承靠邊");
-                if !single {
-                    ui.weak("只靠一排");
+                if c.block_shoulder {
+                    ui.weak("從此軸 +X 端看");
                 }
             });
             ui.end_row();
@@ -736,13 +840,21 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
                 if !single {
                     ui.label("滑塊承靠排");
                     switch_of(ui, "滑塊承靠排 ", &mut c.datum_rail, &[
-                        (Face::Front, "前排", faces[0].2),
-                        (Face::Back, "後排", faces[1].2),
+                        (DatumRail::Left, "左側", "從本軸 +X 端看，只靠左排滑塊（−Y）。單軸可按預覽的「右」查看"),
+                        (DatumRail::Right, "右側", "從本軸 +X 端看，只靠右排滑塊（+Y）。單軸可按預覽的「右」查看"),
                     ]);
                     ui.end_row();
                 }
-                datum_rows(ui, "滑台", &mut c.shoulder_kind, &mut c.shoulder_side);
+                let row = if single { active_rail } else { c.datum_rail };
+                datum_rows(ui, "滑台", &mut c.shoulder_kind, &mut c.shoulder_side, Some(row));
                 number_row(ui, "滑塊有效凸高", &mut c.shoulder_height, " mm", limits::SHOULDER_HEIGHT, 0.1, "從滑塊頂面向下量到凸邊或定位銷末端。若有墊塊，總凸高會自動加上墊塊厚度");
+                match c.shoulder_kind {
+                    DatumKind::Rib => rib_rows(ui, "滑台", &mut c.shoulder_width, &mut c.rib, d.as_ref().and_then(|d| d.block_rib)),
+                    DatumKind::Pin => {
+                        let pins = d.as_ref().map_or(&[][..], |d| d.block_pin_offsets.as_slice());
+                        pin_rows(ui, "滑台", [&mut c.pin_diameter, &mut c.pin_depth, &mut c.pin_clearance], [&mut c.pin_tail, &mut c.pin_motor], pins);
+                    }
+                }
             }
         });
     }
@@ -1071,6 +1183,7 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
     if role == Role::Alone {
         cutting(ui, &mut s.cutting, false);
     }
+    crate::engineering::editor(ui, s, role == Role::Alone);
     section(ui, "⑨", "滑台");
     grid(ui, "carriage", |ui| {
         let size = d.as_ref().map(|d| d.carriage);
@@ -1081,11 +1194,12 @@ fn axis_editor(ui: &mut Ui, s: &mut AxisSpec, d: Option<Dims>, current: bool, ro
         stock_row(ui, "carriage_stock", "滑台材質", &mut c.material);
         stock_row(ui, "plates_stock", "其他板件材質", &mut s.plates);
     });
+    crate::machining::editor(ui, s);
 }
 
 impl App {
     pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt(("editor", self.page as usize)).auto_shrink([false, false]).show(ui, |ui| {
             // keep the content clear of the floating scroll bar
             ui.set_max_width(ui.available_width() - 8.0);
             let shown = self.shown().cloned();
@@ -1142,10 +1256,11 @@ fn axes_editor(ui: &mut Ui, chosen: &mut usize, t: &mut TableSpec, z: Option<(&m
         switch(ui, chosen, &all);
     });
     if *chosen != 3 {
-        let copy = ui.button(if *chosen != 1 { "把 X 軸的機構套用到 Y 軸" } else { "把 Y 軸的機構套用到 X 軸" }).on_hover_text("套用底座、導軌、傳動、伸縮護罩、馬達、極限開關、擋塊與滑台。保留目標軸的行程輸入模式、行程值與負載").clicked();
+        let copy = ui.button(match *chosen { 2 => "把 X2 軸的機構套用到 Y 軸", 1 => "把 Y 軸的機構套用到 X 軸", _ => "把 X 軸的機構套用到 Y 軸" }).on_hover_text("套用底座、導軌、傳動、伸縮護罩、馬達、極限開關、擋塊與滑台。保留目標軸的行程輸入模式、行程值與負載").clicked();
         if copy {
-            let (from, to) = if *chosen != 1 { (&t.x, &mut t.y) } else { (&t.y, &mut t.x) };
-            *to = AxisSpec { travel_mode: to.travel_mode, travel: to.travel, load: to.load.clone(), ..from.clone() };
+            let from = match *chosen { 2 => t.second().0, 1 => t.y.clone(), _ => t.x.clone() };
+            let to = if *chosen == 1 { &mut t.x } else { &mut t.y };
+            *to = AxisSpec { travel_mode: to.travel_mode, travel: to.travel, load: to.load.clone(), ..from };
         }
     }
     let [x_load, y_load] = match mount {

@@ -25,8 +25,10 @@ pub struct Capacity {
     /// Recommended load [kg], rounded down: all checks pass, and the load of a stepper has not more than ten times the inertia of its rotor.
     /// None: it has more even without a load, so that only `most` can be given.
     pub advised: Option<f64>,
-    /// Largest load with which all checks pass [kg], rounded down. 0: even without a load there is one that fails.
+    /// Largest load [kg], rounded down. Even a passing load can round to zero.
     pub most: f64,
+    /// A load-dependent check failed already at zero. There is no usable limit.
+    pub no_load_failed: bool,
     /// The check that fails first with more load, or that fails already.
     pub limit: String,
     /// What has to be there besides.
@@ -35,14 +37,15 @@ pub struct Capacity {
 
 impl Capacity {
     pub fn ok(&self) -> bool {
-        self.now.is_none_or(|v| v <= self.most + 1e-9)
+        !self.no_load_failed && self.now.is_none_or(|v| v <= self.most + 1e-9)
     }
     /// Not more than recommended.
     pub fn easy(&self) -> bool {
-        self.ok() && self.now.is_none_or(|v| self.advised.is_some_and(|a| v <= a + 1e-9))
+        self.ok() && self.advised.is_some_and(|a| self.now.is_none_or(|v| v <= a + 1e-9))
     }
     /// Recommended and largest load as text.
     pub fn texts(&self) -> [String; 2] {
+        if self.no_load_failed { return ["空載不合格".into(), "—".into()]; }
         let text = |v: f64| if v >= MOST { format!("> {MOST:.0} kg") } else { format!("{} kg", plain(v, 2)) };
         [self.advised.map_or("—".into(), text), text(self.most)]
     }
@@ -61,14 +64,14 @@ fn round_down(v: f64) -> f64 {
 }
 
 /// `at`: all checks with this load [kg].
-fn largest(at: &dyn Fn(f64) -> Vec<Check>) -> (f64, String) {
+fn largest(at: &dyn Fn(f64) -> Vec<Check>) -> (Option<f64>, String) {
     let empty = at(0.0);
     let heavy = at(MOST);
     // what is wrong for another reason says nothing about the load
     let known = |c: &Check| empty.iter().any(|e| e.name == c.name && !e.ok && heavy.iter().any(|h| h.name == c.name && (h.margin - e.margin).abs() <= 1e-9 * e.margin.abs()));
     let bad = |v: f64| at(v).into_iter().filter(|c| !c.ok && !known(c)).min_by(|a, b| a.margin.total_cmp(&b.margin));
     if let Some(c) = bad(0.0) {
-        return (0.0, format!("{}（空載就不通過：{}，容許 {}）", c.name, c.value, c.limit));
+        return (None, format!("{}（空載就不通過：{}，容許 {}）", c.name, c.value, c.limit));
     }
     // upwards until something fails, then between both
     let (mut good, mut fails) = (0.0, None);
@@ -80,7 +83,7 @@ fn largest(at: &dyn Fn(f64) -> Vec<Check>) -> (f64, String) {
         }
         v = (v * 2.0).min(MOST);
     }
-    let Some((mut high, mut first)) = fails else { return (MOST, String::new()) };
+    let Some((mut high, mut first)) = fails else { return (Some(MOST), String::new()) };
     while high - good > 0.002 * high.max(1.0) {
         let mid = 0.5 * (good + high);
         match bad(mid) {
@@ -88,12 +91,15 @@ fn largest(at: &dyn Fn(f64) -> Vec<Check>) -> (f64, String) {
             None => good = mid,
         }
     }
-    (round_down(good), first.name)
+    (Some(round_down(good)), first.name)
 }
 
 /// `at`: all checks and how many times the inertia of its rotor each stepper moves.
 fn one(name: &'static str, hint: &'static str, now: Option<f64>, at: &dyn Fn(f64) -> (Vec<Check>, f64)) -> Capacity {
     let (most, limit) = largest(&|v| at(v).0);
+    let Some(most) = most else {
+        return Capacity { name, hint, now, advised: None, most: 0.0, no_load_failed: true, limit, note: String::new() };
+    };
     let ratio = |v: f64| at(v).1;
     let mut note = String::new();
     let advised = if most == 0.0 || ratio(most) <= INERTIA_RATIO {
@@ -110,7 +116,7 @@ fn one(name: &'static str, hint: &'static str, now: Option<f64>, at: &dyn Fn(f64
         }
         Some(round_down(good))
     };
-    Capacity { name, hint, now, advised, most, limit, note }
+    Capacity { name, hint, now, advised, most, no_load_failed: false, limit, note }
 }
 
 fn join(notes: [&str; 2]) -> String {
@@ -124,7 +130,7 @@ fn steppers(axes: &[(&str, &Model)]) -> f64 {
 
 /// A single axis that lies flat, on something even or held only at both ends, and the same one upright.
 pub(crate) fn of_axis(m: &Model) -> Vec<Capacity> {
-    let mut all: Vec<Capacity> = [(Mounting::Horizontal, "水平安裝", "滑台朝上，負載壓在滑台正中央；底座整支貼平鎖在機台上"), (Mounting::Vertical, "垂直安裝", "滑台上下移動，像 Z 軸；沒有算負載偏心的力矩")]
+    let mut all: Vec<Capacity> = [(Mounting::Horizontal, "水平安裝", "滑台朝上，底座整支貼平鎖在機台上"), (Mounting::Vertical, "垂直安裝", "滑台上下移動，像 Z 軸")]
         .into_iter()
         .map(|(mounting, name, hint)| {
             let used = m.spec.load.mounting == mounting;
@@ -151,6 +157,11 @@ pub(crate) fn of_axis(m: &Model) -> Vec<Capacity> {
         }
         (all, steppers(&[("", &m)]))
     }));
+    if m.spec.low_load() && m.spec.load.engineering.roll_limit_nm == 0.0 {
+        for c in &mut all {
+            c.note = join(["單軌容許滾轉力矩未填，數值不含該項檢核", &c.note]);
+        }
+    }
     all
 }
 
@@ -269,7 +280,7 @@ pub fn bridge(m: &Model) -> Option<Bridge> {
         return None;
     }
     let still: f64 = l.items.iter().map(|i| l.parts[i.part].mass() * (1.0 - i.motion.follow())).sum();
-    let (span, force, line) = (d.base_length, m.calc.moving_mass * G + s.load.force, still * G / d.base_length);
+    let (span, force, line) = (d.base_length, m.calc.moving_mass * G + s.load.force + s.cutting.z.abs(), still * G / d.base_length);
     let (section, young) = (crate::table::section(s, d)[0], crate::tablecalc::young(s));
     let bend = |force: f64| force * span.powi(3) / (48.0 * young * section) + 5.0 * line * span.powi(4) / (384.0 * young * section);
     let stress = (0.25 * force * span + 0.125 * line * span * span) * 0.5 * d.base_height / section;

@@ -830,10 +830,16 @@ fn from_structure(m: &Machine) -> Vec<Weak> {
         Some((b, n, (lo + hi) * 0.5 + out * out.dot(half).abs(), out, lo))
     };
     let faces: Vec<_> = (0..3).map(carriage).collect();
+    let (load_offset, point_offset) = if let Machine::Axis(a) = m {
+        let input = a.spec.load.engineering;
+        let [x, y, z] = input.center_mm;
+        let [u, v] = input.point_xy_mm;
+        (v3(x, y, z), v3(u, v, 0.0))
+    } else { (V3::ZERO, V3::ZERO) };
     let mut payloads = Vec::new();
     for k in 0..3 {
         if let Some((body, node, p, out, _)) = faces[k].filter(|_| loads[k] > 0.0) {
-            payloads.push(Payload { body, node, p: p + out * heights[k], mass: loads[k] });
+            payloads.push(Payload { body, node, p: p + out * heights[k] + load_offset, mass: loads[k] });
         }
     }
     // the tool, and what it cuts
@@ -847,7 +853,7 @@ fn from_structure(m: &Machine) -> Vec<Weak> {
             ZMount::Apart | ZMount::XzApart => faces[1],
         },
     }
-    .map(|(b, n, p, out, _)| (b, n, p + out * cutting.height));
+    .map(|(b, n, p, out, _)| (b, n, p + out * cutting.height + point_offset));
 
     let rush = (0..3).fold(V3::ZERO, |s, k| s + m.nth(if k == 2 { 3 } else { k }).map_or(V3::ZERO, |a| axis(k) * a.spec.load.acceleration));
     let cut = v3(cutting.x, cutting.y, cutting.z);
@@ -1025,12 +1031,7 @@ fn from_structure(m: &Machine) -> Vec<Weak> {
 fn from_checks(m: &Machine) -> Vec<Weak> {
     let push = |a: &mut AxisSpec, f: f64| a.load.force = a.load.force.max(f.abs());
     let (all, cut): (Vec<Check>, bool) = match m {
-        Machine::Axis(a) => {
-            let mut s = a.spec.clone();
-            let c = s.cutting;
-            push(&mut s, c.x);
-            (crate::book::checks(&a.loaded(s)), c.any())
-        }
+        Machine::Axis(a) => (crate::book::checks(a), a.spec.cutting.any()),
         Machine::Table(t) => {
             let mut s = t.spec.clone();
             let c = s.cutting;
@@ -1073,6 +1074,10 @@ fn from_checks(m: &Machine) -> Vec<Weak> {
                 ("跳齒或斷裂", if has("長皮帶") { &["長皮帶"] } else { &["同步帶"] })
             } else if has("聯軸器") {
                 ("聯軸器打滑或損壞", &["聯軸器"])
+            } else if has("滾轉力矩") {
+                ("超出滑塊容許滾轉力矩", &["滑塊", "直線軸承"])
+            } else if has("定位誤差") {
+                ("超過指定定位誤差", &["螺桿", "皮帶", "齒條"])
             } else if has("滑塊壽命") {
                 ("提早磨損、間隙變大", &["滑塊", "直線軸承"])
             } else if has("擋塊") {

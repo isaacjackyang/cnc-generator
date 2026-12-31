@@ -1,0 +1,19 @@
+{
+  "travel": 120,
+  "cover": { "kind": "bellows", "sides": "both" },
+  "cutting": { "x": 8.0, "y": 4.0, "z": 3.0, "height": 25.0 },
+  "load": {
+    "mass": 2.0,
+    "engineering": {
+      "center_mm": [10.0, 5.0, 20.0],
+      "point_xy_mm": [-8.0, 5.0],
+      "cover_drag_n": [3.0, 5.0],
+      "accuracy": {
+        "lead_um_per_300": 15.0, "backlash_um": 8.0, "repeatability_um": 3.0,
+        "temperature_delta_k": 5.0, "expansion_ppm_k": 12.0,
+        "nut_n_per_um": 50.0, "bearing_n_per_um": 60.0, "joint_n_per_um": 80.0,
+        "limit_mm": 0.08
+      }
+    }
+  }
+}

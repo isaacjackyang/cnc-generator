@@ -1,0 +1,14 @@
+{
+  "travel": 120,
+  "guide": { "kind": "rail", "rail": "mgn12h" },
+  "base": {
+    "kind": "plate", "rail_shoulder": true,
+    "shoulder_kind": "pin", "shoulder_side": "outward",
+    "pin_diameter": 5, "pin_depth": 7, "shoulder_height": 2
+  },
+  "carriage": {
+    "block_shoulder": true, "datum_rail": "right",
+    "shoulder_kind": "pin", "shoulder_side": "inward",
+    "pin_diameter": 6, "pin_depth": 10, "shoulder_height": 2
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "travel": 120,
+  "guide": { "kind": "rail", "rail": "mgn9h" },
+  "base": {
+    "kind": "plate", "rail_shoulder": true,
+    "shoulder_land": 0.25, "shoulder_clearance": 0.3,
+    "rib": { "mode": "ends", "tail": 10, "motor": 15 }
+  },
+  "carriage": {
+    "length": 105, "block_shoulder": true, "datum_rail": "right",
+    "shoulder_width": 4,
+    "rib": { "mode": "length", "length": 80, "offset": 3 }
+  },
+  "machining": {
+    "base": {
+      "corner": { "kind": "chamfer", "size": 2 },
+      "root": { "enabled": true, "inset": 0.4, "height": 0.35 },
+      "grid": { "enabled": true, "kind": "counterbore", "count": [3, 2], "pitch": [92, 30],
+                "diameter": 6.6, "counterbore_diameter": 11, "counterbore_depth": 6.4 },
+      "tolerances": { "enabled": true, "linear": 0.1, "parallelism": 0.03, "perpendicularity": 0.03, "roughness_ra": 1.6 }
+    },
+    "carriage": {
+      "corner": { "kind": "round", "size": 3.5 },
+      "root": { "enabled": true, "inset": 0.65, "height": 0.45 },
+      "grid": { "enabled": true, "kind": "tapped", "thread": 5, "depth": 7, "count": [2, 2], "pitch": [76, 20] },
+      "tolerances": { "enabled": true, "linear": 0.05, "parallelism": 0.015, "perpendicularity": 0.02, "roughness_ra": 0.8 }
+    }
+  }
+}

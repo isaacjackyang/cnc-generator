@@ -8,6 +8,14 @@ use crate::params::{Series, Stock};
 use crate::parts;
 use crate::solids::*;
 
+/// Dimensions of a seated locating pin. The projection includes any spacer.
+pub(crate) struct LocatingPin {
+    pub diameter: f64,
+    pub depth: f64,
+    pub projection: f64,
+    pub clearance: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Material {
     /// Bought parts, and the plate that is chosen for what is machined.
@@ -391,7 +399,7 @@ pub struct Bolt {
     dir: V3,
     seat: f64,
     length: f64,
-    holes: Vec<(usize, V3, Vec<(Bore, f64)>, bool)>,
+    holes: Vec<(usize, V3, Vec<(Bore, f64)>, bool, Option<f64>)>,
     /// Start of what comes behind the parts, and what it is.
     end: Option<(f64, Layer)>,
 }
@@ -490,20 +498,31 @@ impl Asm {
         &self.works[i].body
     }
 
-    /// Try the candidate positions in order. A dowel is seated 6 mm into
-    /// its mounting plate with 0.5 mm to spare at the bottom of the bore.
-    pub(crate) fn locating_pin(&mut self, host: usize, name: &str, points: impl Iterator<Item = V3>, dir: V3, diameter: f64, projection: f64) -> Result<(), String> {
-        let steps = [(round(0.5 * diameter), 6.5)];
+    pub(crate) fn body_mut(&mut self, i: usize) -> &mut Body {
+        &mut self.works[i].body
+    }
+
+    pub(crate) fn tap(&mut self, i: usize, at: V3, dir: V3, m: Metric, depth: f64) -> Result<(), String> {
+        self.drill(i, at, dir, &[(round(0.5 * m.tap), depth)], false)?;
+        self.body_mut(i).cuts.last_mut().unwrap().thread_mm = Some(m.d);
+        Ok(())
+    }
+
+    /// Try the candidate positions in order. Only the bore gets bottom clearance.
+    pub(crate) fn locating_pin(&mut self, host: usize, name: &str, points: impl Iterator<Item = V3>, dir: V3, pin: &LocatingPin) -> Result<V3, String> {
+        let LocatingPin { diameter, depth, projection, clearance } = *pin;
+        let steps = [(round(0.5 * diameter), depth + clearance)];
         let Some(at) = points.into_iter().find(|p| self.body(host).can_drill(*p, dir, &steps, false)) else {
-            return Err(format!("{}找不到可避開既有孔位的{name}安裝位置，請調整軌距或板寬。", self.works[host].name));
+            return Err(format!("{}找不到可避開既有孔位的{name}安裝位置（Ø{diameter}，埋入 {depth} mm），請減小銷徑、縮短埋入深度或調整板件尺寸。", self.works[host].name));
         };
         self.drill(host, at, dir, &steps, false)?;
         self.works[host].body.cuts.last_mut().unwrap().locating_pin = true;
-        let length = projection + 6.0;
-        let spec = format!("PIN Ø{diameter}×{}，埋入 6 mm", plain(length, 8));
+        let length = projection + depth;
+        let spec = format!("PIN Ø{diameter}×{}，埋入 {depth} mm，孔底間隙 {clearance} mm", plain(length, 8));
         let origin = Frame::new(at - dir * projection, dir, V3::X);
         let tol = self.tol;
-        self.bought(name, &spec, STEEL, &origin, || parts::turned(&[(diameter, length)], [None, None], tol))
+        self.bought(name, &spec, STEEL, &origin, || parts::turned(&[(diameter, length)], [None, None], tol))?;
+        Ok(at)
     }
 
     pub fn drill(&mut self, i: usize, at: V3, dir: V3, steps: &[(Bore, f64)], through: bool) -> Result<(), String> {
@@ -617,18 +636,18 @@ impl Asm {
                     .map(|(i, (b, p, half, _))| {
                         let hole = (slotted(0.5 * m.clear, *half), 0.0);
                         let steps = if i == 0 && flush { vec![(slotted(0.5 * dk + 0.4, *half), seat), hole] } else { vec![hole] };
-                        (*b, *p, steps, true)
+                        (*b, *p, steps, true, None)
                     })
                     .collect();
                 if let Layer::Tap(b, _) = end {
                     let depth = length - reach + 1.5;
                     let through = depth > room - 1.0;
-                    holes.push((*b, from, vec![(round(0.5 * m.tap), if through { 0.0 } else { depth })], through));
+                    holes.push((*b, from, vec![(round(0.5 * m.tap), if through { 0.0 } else { depth })], through, Some(m.d)));
                 }
                 if let Layer::StopPost(plate, long, _) = end {
-                    holes.push((*plate, from + dir * *long, vec![(round(0.5 * m.tap), m.d + 1.5)], false));
+                    holes.push((*plate, from + dir * *long, vec![(round(0.5 * m.tap), m.d + 1.5)], false, Some(m.d)));
                 }
-                if holes.iter().all(|(b, p, steps, through)| self.body(*b).can_drill(*p, dir, steps, *through)) {
+                if holes.iter().all(|(b, p, steps, through, _)| self.body(*b).can_drill(*p, dir, steps, *through)) {
                     let end = matches!(end, Layer::Nut | Layer::SlotNut(_) | Layer::StopPost(..)).then_some((grip, *end));
                     return Some(Bolt { m, low, at, dir, seat, length, holes, end });
                 }
@@ -642,8 +661,9 @@ impl Asm {
 
     /// Drills the holes of a planned screw and puts it in.
     pub fn put(&mut self, b: Bolt) -> Result<(), String> {
-        for (i, p, steps, through) in &b.holes {
+        for (i, p, steps, through, thread) in &b.holes {
             self.drill(*i, *p, b.dir, steps, *through)?;
+            self.body_mut(*i).cuts.last_mut().unwrap().thread_mm = *thread;
         }
         let tol = self.tol;
         let (x, m) = (if b.dir.x.abs() > 0.5 { V3::Y } else { V3::X }, b.m);
